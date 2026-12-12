@@ -1,0 +1,371 @@
+use crate::git::Comparison;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Focus {
+    Files,
+    Old,
+    New,
+    Diff,
+}
+
+impl Focus {
+    pub fn source(side: usize) -> Self {
+        if side == 0 { Self::Old } else { Self::New }
+    }
+}
+
+#[derive(Default)]
+pub struct Document {
+    pub text: Arc<str>,
+    pub present: bool,
+    starts: Vec<usize>,
+    pub row: usize,
+    pub col: usize,
+}
+impl Document {
+    fn new(text: Option<String>) -> Self {
+        let present = text.is_some();
+        let text: Arc<str> = text.unwrap_or_default().into();
+        let starts = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+            .take_while(|i| *i < text.len())
+            .collect();
+        Self {
+            text,
+            present,
+            starts,
+            row: 0,
+            col: 0,
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.starts.len()
+    }
+    pub fn line(&self, row: usize) -> &str {
+        let Some(&start) = self.starts.get(row) else {
+            return "";
+        };
+        let end = self.starts.get(row + 1).copied().unwrap_or(self.text.len());
+        self.text[start..end].trim_end_matches(['\n', '\r'])
+    }
+    pub fn cursor_line(&self) -> &str {
+        self.line(self.row)
+    }
+    pub fn utf16(&self) -> usize {
+        self.cursor_line()
+            .chars()
+            .take(self.col)
+            .map(char::len_utf16)
+            .sum()
+    }
+    pub fn set(&mut self, row: usize, col: usize) {
+        self.row = row.min(self.len().saturating_sub(1));
+        self.col = col.min(self.cursor_line().chars().count().saturating_sub(1));
+    }
+    pub fn jump(&mut self, row: usize, utf16: usize) {
+        let mut units = 0;
+        let column = self
+            .line(row)
+            .chars()
+            .take_while(|c| {
+                units += c.len_utf16();
+                units <= utf16
+            })
+            .count();
+        self.set(row, column);
+    }
+    pub fn word(&mut self, forward: bool) {
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut row = self.row;
+        while row < self.len() {
+            let mut prev = false;
+            let mut found = None;
+            for (idx, c) in self.line(row).chars().enumerate() {
+                if !prev
+                    && is_word(c)
+                    && (row != self.row
+                        || if forward {
+                            idx > self.col
+                        } else {
+                            idx < self.col
+                        })
+                {
+                    found = Some(idx);
+                    if forward {
+                        break;
+                    }
+                }
+                prev = is_word(c);
+            }
+            if let Some(col) = found {
+                self.set(row, col);
+                break;
+            }
+            if !forward && row == 0 {
+                break;
+            }
+            row = row.saturating_add_signed(if forward { 1 } else { -1 });
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Row {
+    pub lines: [Option<usize>; 2],
+    pub hunk: Option<usize>,
+    pub change: bool,
+}
+
+#[derive(Default)]
+pub struct Review {
+    pub syntax: [crate::highlight::Syntax; 2],
+    pub docs: [Document; 2],
+    pub patch: Document,
+    pub rows: Vec<Row>,
+    pub hunks: Vec<usize>,
+    // Pair adjacent removed and added runs in order without inventing patch rows.
+    paired: Vec<Option<usize>>,
+    words: std::collections::HashMap<usize, std::cell::OnceCell<crate::highlight::Words>>,
+    // Sparse per-side anchors allow navigation through unchanged regions outside hunks.
+    anchors: [Vec<(usize, usize)>; 2],
+    pub mark: Option<usize>,
+}
+
+fn header(line: &str) -> Option<[usize; 2]> {
+    let mut parts = line.strip_prefix("@@ -")?.split_whitespace();
+    let start = |s: &str| {
+        s.split(',')
+            .next()?
+            .parse::<usize>()
+            .ok()
+            .map(|n| n.saturating_sub(1))
+    };
+    Some([
+        start(parts.next()?)?,
+        start(parts.next()?.strip_prefix('+')?)?,
+    ])
+}
+
+impl Review {
+    pub fn highlight(&mut self, old: &str, new: &str) {
+        self.syntax = std::array::from_fn(|s| {
+            crate::highlight::Syntax::start([old, new][s], self.docs[s].text.clone())
+        });
+    }
+    pub fn poll_colors(&mut self) -> bool {
+        self.syntax[0].poll() | self.syntax[1].poll()
+    }
+    pub fn source_row(&self, focus: Focus, n: usize) -> Option<(usize, usize)> {
+        if focus != Focus::Diff {
+            return Some((self.side(focus), n));
+        }
+        let [old, new] = self.rows[n].lines;
+        new.map(|row| (1, row)).or_else(|| old.map(|row| (0, row)))
+    }
+    pub fn new(c: Comparison) -> Self {
+        let mut r = Self {
+            docs: [Document::new(c.old), Document::new(c.new)],
+            patch: Document::new(Some(c.patch)),
+            ..Self::default()
+        };
+        let mut next = [0; 2];
+        let mut hunk = None;
+        let mut first_change = false;
+        for (i, line) in r.patch.text.lines().enumerate() {
+            if let Some(at) = header(line) {
+                next = at;
+                hunk = Some(r.hunks.len());
+                r.hunks.push(i);
+                first_change = true;
+            }
+            let mut row = Row {
+                hunk,
+                ..Row::default()
+            };
+            if hunk.is_some() && line.starts_with([' ', '+', '-']) {
+                row.change = !line.starts_with(' ');
+                if row.change && first_change {
+                    *r.hunks.last_mut().unwrap() = i;
+                    first_change = false;
+                }
+                for (s, n) in next.iter_mut().enumerate() {
+                    if !line.starts_with(['+', '-'][s]) {
+                        row.lines[s] = Some(*n);
+                        r.anchors[s].push((*n, i));
+                        *n += 1;
+                    }
+                }
+            }
+            r.rows.push(row);
+        }
+        r.paired.resize(r.rows.len(), None);
+        let mut i = 0;
+        while i < r.rows.len() {
+            if !r.rows[i].change {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < r.rows.len() && r.rows[i].change && r.rows[i].lines[0].is_some() {
+                i += 1;
+            }
+            let split = i;
+            // Git annotates a missing final newline between the - and + runs.
+            if r.patch.line(i).starts_with('\\') {
+                i += 1;
+            }
+            let added = i;
+            while i < r.rows.len() && r.rows[i].change && r.rows[i].lines[1].is_some() {
+                i += 1;
+            }
+            for (del, add) in (start..split).zip(added..i) {
+                r.words
+                    .insert(r.rows[del].lines[0].unwrap(), Default::default());
+                r.paired[del] = r.rows[add].lines[1];
+                r.paired[add] = r.rows[del].lines[0];
+            }
+        }
+        r.from_patch_row(r.hunks.first().copied().unwrap_or(0));
+        r
+    }
+    pub fn changed_words(&self, side: usize, row: usize) -> &[std::ops::Range<usize>] {
+        let Some(other) = self.patch_at(side, row).and_then(|p| self.paired[p]) else {
+            return &[];
+        };
+        let (old, new) = if side == 0 {
+            (row, other)
+        } else {
+            (other, row)
+        };
+        &self.words[&old].get_or_init(|| {
+            crate::highlight::changed_words(self.docs[0].line(old), self.docs[1].line(new))
+        })[side]
+    }
+    pub fn preferred(&self) -> Focus {
+        if self.docs[1].present {
+            Focus::New
+        } else {
+            Focus::Old
+        }
+    }
+    pub fn side(&self, focus: Focus) -> usize {
+        match focus {
+            Focus::Old => 0,
+            Focus::New => 1,
+            Focus::Diff
+                if self
+                    .rows
+                    .get(self.patch.row)
+                    .is_some_and(|r| r.lines[0].is_some() && r.lines[1].is_none()) =>
+            {
+                0
+            }
+            _ => usize::from(self.docs[1].present),
+        }
+    }
+    pub fn from_patch_row(&mut self, i: usize) {
+        self.patch.set(i, 0);
+        let i = self.patch.row;
+        for (s, doc) in self.docs.iter_mut().enumerate() {
+            if let Some(n) = self.rows.get(i).and_then(|r| r.lines[s].or(self.paired[i])) {
+                doc.set(n, 0);
+                continue;
+            }
+            let anchors = &self.anchors[s];
+            let k = anchors.partition_point(|&(_, p)| p < i);
+            if let Some(&(n, _)) = anchors.get(k).or_else(|| anchors.last()) {
+                doc.set(n, 0);
+            }
+        }
+    }
+    pub fn patch_at(&self, s: usize, row: usize) -> Option<usize> {
+        let anchors = &self.anchors[s];
+        anchors
+            .binary_search_by_key(&row, |a| a.0)
+            .ok()
+            .map(|i| anchors[i].1)
+    }
+    pub fn sync(&mut self, s: usize) {
+        let row = self.docs[s].row;
+        let anchors = &self.anchors[s];
+        let k = anchors.partition_point(|&(n, _)| n < row);
+        let Some(&(n, p)) = anchors.get(k).or_else(|| anchors.last()) else {
+            return;
+        };
+        self.patch.set(p, 0);
+        if n == row
+            && let Some(m) = self.paired[p]
+        {
+            self.docs[1 - s].set(m, self.docs[1 - s].col);
+            return;
+        }
+        let other = &self.anchors[1 - s];
+        let j = other.partition_point(|&(_, i)| i < p);
+        if let Some(&(m, _)) = other.get(j).or_else(|| other.last()) {
+            self.docs[1 - s].set((m + row).saturating_sub(n), self.docs[1 - s].col);
+        }
+    }
+    pub fn hunk(&mut self, forward: bool) {
+        let Some(current) = self.rows.get(self.patch.row).and_then(|r| r.hunk) else {
+            self.from_patch_row(self.hunks.first().copied().unwrap_or(0));
+            return;
+        };
+        let i = if forward {
+            (current + 1) % self.hunks.len()
+        } else {
+            (current + self.hunks.len() - 1) % self.hunks.len()
+        };
+        self.from_patch_row(self.hunks[i]);
+    }
+    pub fn selected(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        self.mark
+            .map(|a| a.min(self.patch.row)..=a.max(self.patch.row))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn utf16_after_non_bmp() {
+        let mut doc = Document::new(Some("\t𐐀name\r\n".into()));
+        doc.jump(0, 3);
+        assert_eq!((doc.col, doc.utf16(), doc.cursor_line()), (2, 3, "\t𐐀name"));
+    }
+    #[test]
+    fn inline_diff_skips_git_eof_metadata() {
+        let review=Review::new(Comparison{old:Some("call(one)".into()),new:Some("call(two)".into()),patch:"@@ -1 +1 @@\n-call(one)\n\\ No newline at end of file\n+call(two)\n\\ No newline at end of file\n".into()});
+        assert_eq!(review.source_row(Focus::Diff, 2), None);
+        assert_eq!(review.source_row(Focus::Diff, 3), Some((1, 0)));
+        for s in 0..2 {
+            assert_eq!(review.changed_words(s, 0), &[5..8]);
+        }
+    }
+    #[test]
+    fn paired_replacements_align_in_both_directions() {
+        let mut r = Review::new(Comparison {
+            old: Some("a\nb\nc\n".into()),
+            new: Some("x\ny\nc\n".into()),
+            patch: "@@ -1,3 +1,3 @@\n-a\n-b\n+x\n+y\n c\n".into(),
+        });
+        r.from_patch_row(4);
+        assert_eq!(r.docs[0].cursor_line(), "b");
+        r.docs[0].set(0, 0);
+        r.sync(0);
+        assert_eq!(r.docs[1].cursor_line(), "x");
+    }
+    #[test]
+    fn insertion_keeps_unchanged_tail_aligned() {
+        let mut review = Review::new(Comparison {
+            old: Some("a\nb\nc\nd\n".into()),
+            new: Some("a\nx\nb\nc\nd\n".into()),
+            patch: "@@ -1,2 +1,3 @@\n a\n+x\n b\n".into(),
+        });
+        assert_eq!(review.docs[1].row, 1);
+        review.docs[1].set(4, 0);
+        review.sync(1);
+        assert_eq!(review.docs[0].row, 3);
+        assert_eq!(review.patch_at(0, 1), Some(3));
+    }
+}

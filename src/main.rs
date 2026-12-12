@@ -1,0 +1,95 @@
+mod app;
+mod git;
+mod highlight;
+mod lsp;
+mod review;
+mod semantic;
+mod ui;
+mod workspace;
+
+use anyhow::{Context, Result, bail};
+use crossterm::{
+    event::{
+        self, Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
+    },
+    execute,
+};
+use git::{Mode, Repo};
+use std::{env, io, path::PathBuf, time::Duration};
+
+const USAGE: &str = "difflsp [-C DIR] [--staged | BASE TIP] [--no-diff] [--no-lsp | --trust]
+
+Review working changes (index to disk), staged changes (HEAD to index),
+or two Git revisions. Git and language servers are discovered on PATH.
+--trust permits language servers, which may run project code, for this session.
+Press ? for keys. Cmd+R requires terminal Super-key forwarding; Ctrl+R also works.";
+
+fn main() -> Result<()> {
+    let mut args = env::args().skip(1);
+    let mut root = PathBuf::from(".");
+    let mut revisions = vec![];
+    let mut staged = false;
+    let mut show_diff = true;
+    let mut trust = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            "-C" => root = args.next().context("-C requires a directory")?.into(),
+            "--staged" | "--cached" => staged = true,
+            "--no-diff" => show_diff = false,
+            "--trust" => trust = Some(true),
+            "--no-lsp" => trust = Some(false),
+            _ if arg.starts_with('-') => bail!("Unknown option: {arg}\n{USAGE}"),
+            _ => revisions.push(arg),
+        }
+    }
+    let repo = Repo::open(&root)?;
+    let mode = match (staged, revisions.as_slice()) {
+        (true, []) => Mode::Staged,
+        (false, []) => Mode::Working,
+        (false, [base, tip]) => app::between(&repo, base, tip)?,
+        _ => bail!(USAGE),
+    };
+    let mut app = app::App::new(repo, mode, show_diff, trust)?;
+    let mut terminal = ratatui::try_init()?;
+    // Kitty disambiguation makes Super+R distinguishable from plain 'r'.
+    let enhanced = execute!(
+        io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+    .is_ok();
+    let result = run(&mut terminal, &mut app);
+    if enhanced {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    }
+    ratatui::restore();
+    result
+}
+
+fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App) -> Result<()> {
+    let mut dirty = true;
+    loop {
+        if app.tick() || dirty {
+            terminal.draw(|f| ui::draw(f, app))?;
+            dirty = false;
+        }
+        if event::poll(Duration::from_millis(50))? {
+            match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    match app.key(key) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(e) => app.notice = format!("{e:#}"),
+                    }
+                    dirty = true;
+                }
+                Event::Resize(..) => dirty = true,
+                _ => {}
+            }
+        }
+    }
+}
