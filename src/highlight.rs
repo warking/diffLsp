@@ -5,44 +5,16 @@ use std::{
 };
 
 use ratatui::style::Color;
-use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
+use syntect::{easy::HighlightLines, highlighting::Theme, parsing::SyntaxSet};
+use two_face::theme::EmbeddedThemeName;
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
-static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
-
-pub type Words = [Vec<std::ops::Range<usize>>; 2];
-
-// Return source byte ranges, not terminal columns or patch offsets.
-pub fn changed_words(old: &str, new: &str) -> Words {
-    use similar::{ChangeTag, TextDiff};
-    let mut words: Words = Default::default();
-    let mut offsets = [0; 2];
-    let diff = TextDiff::configure()
-        .timeout(std::time::Duration::from_millis(10))
-        .diff_unicode_words(old, new);
-    for change in diff.iter_all_changes() {
-        let len = change.value().len();
-        let side = match change.tag() {
-            ChangeTag::Equal => {
-                offsets[0] += len;
-                offsets[1] += len;
-                continue;
-            }
-            ChangeTag::Delete => 0,
-            ChangeTag::Insert => 1,
-        };
-        let start = offsets[side];
-        offsets[side] += len;
-        if let Some(last) = words[side].last_mut()
-            && last.end == start
-        {
-            last.end += len;
-        } else {
-            words[side].push(start..start + len);
-        }
-    }
-    words
-}
+/// Only this theme is deserialized; the rest of the embedded set is dropped.
+static THEME: LazyLock<Theme> = LazyLock::new(|| {
+    two_face::theme::extra()
+        .get(EmbeddedThemeName::Base16OceanDark)
+        .clone()
+});
 
 pub struct Token {
     pub end: usize,
@@ -61,7 +33,7 @@ fn find_syntax(path: &Path, text: &str) -> Option<&'static syntect::parsing::Syn
 }
 
 fn parser(syntax: &syntect::parsing::SyntaxReference) -> HighlightLines<'static> {
-    HighlightLines::new(syntax, &THEMES.themes["base16-ocean.dark"])
+    HighlightLines::new(syntax, &THEME)
 }
 
 fn line_tokens(parser: &mut HighlightLines<'_>, line: &str) -> Vec<Token> {
@@ -151,20 +123,6 @@ impl Syntax {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn punctuation_and_unicode_offsets() {
-        let old = "café.call(foo, 1);";
-        let new = "café.call(bar, 2);";
-        let [removed, added] = changed_words(old, new);
-        assert_eq!(
-            removed.into_iter().map(|r| &old[r]).collect::<Vec<_>>(),
-            ["foo", "1"]
-        );
-        assert_eq!(
-            added.into_iter().map(|r| &new[r]).collect::<Vec<_>>(),
-            ["bar", "2"]
-        );
-    }
     #[test]
     fn multiline_comment_retains_grammar_state() {
         let mut syntax = Syntax::start("test.rs", "/*\nlet a = 2;\n*/\nlet a = 2;\n".into());

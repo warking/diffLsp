@@ -19,6 +19,13 @@ pub(super) enum Event {
     Failed(anyhow::Error),
 }
 
+pub(super) enum Protocol {
+    /// JSON-RPC both ways; server requests are answered for this workspace folder.
+    Lsp { folder: Value },
+    /// One JSON request per line in; framed responses and events out.
+    TsServer,
+}
+
 fn read_message(input: &mut impl BufRead) -> Result<Value> {
     let mut headers = (&mut *input).take(8192);
     let mut length = None;
@@ -27,7 +34,7 @@ fn read_message(input: &mut impl BufRead) -> Result<Value> {
         line.clear();
         ensure!(
             headers.read_line(&mut line)? > 0,
-            "LSP server closed stdout or sent oversized headers"
+            "server closed stdout or sent oversized headers"
         );
         if line == "\r\n" || line == "\n" {
             break;
@@ -38,28 +45,28 @@ fn read_message(input: &mut impl BufRead) -> Result<Value> {
         }
     }
     let len = length.context("Missing LSP Content-Length")?;
-    ensure!(len <= 32 * 1024 * 1024, "LSP message exceeds 32 MiB");
+    ensure!(len <= 32 * 1024 * 1024, "message exceeds 32 MiB");
     let mut body = vec![0; len];
     input.read_exact(&mut body)?;
     Ok(serde_json::from_slice(&body)?)
 }
 
-fn write_message(output: &mut impl Write, message: &Value) -> Result<()> {
-    if message["type"] == "request" && message.get("seq").is_some() {
+fn write_message(output: &mut impl Write, message: &Value, lines: bool) -> Result<()> {
+    if lines {
         serde_json::to_writer(&mut *output, message)?;
         output.write_all(b"\n")?;
-        output.flush()?;
-        return Ok(());
+    } else {
+        let body = serde_json::to_vec(message)?;
+        write!(output, "Content-Length: {}\r\n\r\n", body.len())?;
+        output.write_all(&body)?;
     }
-    let body = serde_json::to_vec(message)?;
-    write!(output, "Content-Length: {}\r\n\r\n", body.len())?;
-    output.write_all(&body)?;
     output.flush()?;
     Ok(())
 }
 
 pub(super) struct Server {
     child: Child,
+    protocol: Protocol,
     incoming: Receiver<Event>,
     outgoing: SyncSender<Value>,
 }
@@ -67,6 +74,7 @@ pub(super) struct Server {
 impl Server {
     pub fn spawn(
         mut command: Command,
+        protocol: Protocol,
         events: SyncSender<Event>,
         incoming: Receiver<Event>,
     ) -> Result<Self> {
@@ -82,8 +90,10 @@ impl Server {
             .spawn()
             .with_context(|| format!("Starting {}", command.get_program().to_string_lossy()))?;
         let (outgoing, messages) = mpsc::sync_channel(32);
+        let tsserver = matches!(protocol, Protocol::TsServer);
         let mut server = Self {
             child,
+            protocol,
             incoming,
             outgoing,
         };
@@ -94,8 +104,8 @@ impl Server {
             .name("lsp-stdin".into())
             .spawn(move || {
                 for message in messages {
-                    if let Err(err) = write_message(&mut output, &message) {
-                        let _ = errors.send(Event::Failed(err.context("Writing to LSP server")));
+                    if let Err(err) = write_message(&mut output, &message, tsserver) {
+                        let _ = errors.send(Event::Failed(err.context("Writing to server")));
                         break;
                     }
                 }
@@ -105,22 +115,19 @@ impl Server {
             .spawn(move || {
                 loop {
                     match read_message(&mut input) {
-                        Ok(mut message) => {
-                            if message["type"] == "response"
-                                && let Some(id) = message["request_seq"].as_u64()
-                            {
-                                message["id"] = id.into();
-                            }
-                            // Ignore diagnostics, logs and progress notifications.
-                            if message.get("id").is_some()
-                                && events.send(Event::Message(message)).is_err()
-                            {
+                        Ok(message) => {
+                            // Ignore diagnostics, logs, progress and other events.
+                            let wanted = if tsserver {
+                                message["type"] == "response"
+                            } else {
+                                message.get("id").is_some()
+                            };
+                            if wanted && events.send(Event::Message(message)).is_err() {
                                 break;
                             }
                         }
                         Err(err) => {
-                            let _ =
-                                events.send(Event::Failed(err.context("Reading from LSP server")));
+                            let _ = events.send(Event::Failed(err.context("Reading from server")));
                             break;
                         }
                     }
@@ -132,29 +139,36 @@ impl Server {
     pub fn send(&self, message: Value) -> Result<()> {
         self.outgoing
             .try_send(message)
-            .map_err(|_| anyhow!("LSP server not reading stdin"))
+            .map_err(|_| anyhow!("server not reading stdin"))
     }
 
-    pub fn receive(&self, deadline: Instant, folder: &Value) -> Result<Option<Value>> {
+    /// The next response; None on a wake-up, at the deadline, or after
+    /// answering a request from the server.
+    pub fn receive(&self, deadline: Instant) -> Result<Option<Value>> {
         match self
             .incoming
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
-            Ok(Event::Message(msg)) if msg.get("method").is_some() => {
-                self.send(protocol::answer(&msg, folder))?;
-                Ok(None)
-            }
-            Ok(Event::Message(msg)) => Ok(Some(msg)),
+            Ok(Event::Message(msg)) => match &self.protocol {
+                Protocol::Lsp { folder } if msg.get("method").is_some() => {
+                    self.send(protocol::answer(&msg, folder))?;
+                    Ok(None)
+                }
+                _ => Ok(Some(msg)),
+            },
             Ok(Event::Failed(err)) => Err(err),
             Ok(Event::Wake) | Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => bail!("LSP disconnected"),
+            Err(RecvTimeoutError::Disconnected) => bail!("server disconnected"),
         }
     }
 
+    /// Asks a language server to exit, briefly; tsserver has no handshake and
+    /// is killed with its process group on drop.
     pub fn shutdown(&self) {
-        if self
-            .send(json!({"jsonrpc":"2.0", "id":0, "method":"shutdown", "params":null}))
-            .is_err()
+        if matches!(self.protocol, Protocol::TsServer)
+            || self
+                .send(json!({"jsonrpc":"2.0", "id":0, "method":"shutdown", "params":null}))
+                .is_err()
         {
             return;
         }
@@ -203,10 +217,24 @@ mod tests {
     #[test]
     fn byte_length_and_optional_headers_preserve_next_frame() {
         let mut bytes = "content-length: 4\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n\"λ\"".as_bytes().to_vec();
-        write_message(&mut bytes, &json!({"id":2})).unwrap();
+        write_message(&mut bytes, &json!({"id":2}), false).unwrap();
         let mut stream = bytes.as_slice();
         assert_eq!(read_message(&mut stream).unwrap(), "λ");
         assert_eq!(read_message(&mut stream).unwrap()["id"], 2);
         assert!(read_message(&mut &b"Content-Length: 9999999999\r\n\r\n"[..]).is_err());
+    }
+
+    #[test]
+    fn tsserver_requests_are_one_line_each() {
+        let mut bytes = Vec::new();
+        let request = json!({"seq":2,"type":"request","command":"navtree"});
+        write_message(&mut bytes, &request, true).unwrap();
+        write_message(&mut bytes, &json!({"seq":3}), true).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines, [request, json!({"seq":3})]);
     }
 }

@@ -1,7 +1,7 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-use super::{Location, Lookup, Query, Range, Summary, Symbol, sorted_locations};
+use super::{Location, Lookup, Query, Range, Reply, Request, Summary, Symbol, sorted_locations};
 use url::Url;
 
 pub(super) fn initialize(folder: &Value, deno: bool) -> Value {
@@ -25,6 +25,35 @@ pub(super) fn initialize(folder: &Value, deno: bool) -> Value {
         params["initializationOptions"] = json!({"enable":true});
     }
     json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":params})
+}
+
+/// Checks the initialize response; true when highlights must use references.
+pub(super) fn highlight_via_references(message: &Value) -> Result<bool> {
+    let caps = &result(message)?["capabilities"];
+    ensure!(
+        caps["positionEncoding"]
+            .as_str()
+            .is_none_or(|s| s.eq_ignore_ascii_case("utf-16")),
+        "server must support UTF-16"
+    );
+    let provider = &caps["documentHighlightProvider"];
+    let refs = &caps["referencesProvider"];
+    Ok(provider.as_bool() == Some(false)
+        || (provider.is_null() && (refs.is_object() || refs.as_bool() == Some(true))))
+}
+
+pub(super) fn initialized() -> Value {
+    json!({"jsonrpc":"2.0", "method":"initialized", "params":{}})
+}
+
+pub(super) fn did_open(uri: &str, language: &str, text: &str) -> Value {
+    json!({"jsonrpc":"2.0", "method":"textDocument/didOpen", "params":{
+        "textDocument":{"uri":uri, "version":1, "languageId":language, "text":text}
+    }})
+}
+
+pub(super) fn cancel(id: u64) -> Value {
+    json!({"jsonrpc":"2.0", "method":"$/cancelRequest", "params":{"id":id}})
 }
 
 pub(super) fn query(id: u64, query: Query, uri: &str, references: bool) -> Value {
@@ -67,17 +96,35 @@ pub(super) fn answer(request: &Value, folder: &Value) -> Value {
     json!({"jsonrpc":"2.0", "id":id, "result":result})
 }
 
-pub(super) fn result(message: &Value) -> Result<&Value> {
-    if let Some(error) = message.get("error") {
-        bail!(
-            "LSP: {}",
-            error["message"].as_str().unwrap_or("request failed")
-        );
-    }
-    message.get("result").context("LSP response missing result")
+/// Decodes the response to `request`; None when the server lacks
+/// documentHighlight, so highlights must be reissued as references.
+pub(super) fn reply(
+    request: Request,
+    message: &Value,
+    uri: &str,
+    references: bool,
+) -> Option<Reply> {
+    let id = request.id;
+    let response = result(message);
+    Some(match request.query {
+        Query::Highlights(..) if !references && unsupported(message) => return None,
+        Query::Highlights(..) => {
+            Reply::Highlights(id, response.map(|raw| ranges(raw, uri, references)))
+        }
+        Query::Symbols => Reply::Symbols(id, response.map(|raw| symbols(raw, uri))),
+        Query::Lookup(..) => Reply::Locations(id, response.map(locations)),
+        Query::Hover(..) => Reply::Hover(id, response.map(hover)),
+    })
 }
 
-pub(super) fn unsupported(message: &Value) -> bool {
+fn result(message: &Value) -> Result<&Value> {
+    if let Some(error) = message.get("error") {
+        bail!("{}", error["message"].as_str().unwrap_or("request failed"));
+    }
+    message.get("result").context("response missing result")
+}
+
+fn unsupported(message: &Value) -> bool {
     let error = &message["error"];
     if error["code"] == -32601 {
         return true;
@@ -101,7 +148,7 @@ fn position(pos: &Value) -> Option<(usize, usize)> {
     Some((number("line")?, number("character")?))
 }
 
-pub(super) fn locations(raw: &Value) -> Vec<Location> {
+fn locations(raw: &Value) -> Vec<Location> {
     let items = match raw {
         Value::Null => return Vec::new(),
         Value::Array(items) => items.as_slice(),
@@ -124,7 +171,7 @@ pub(super) fn locations(raw: &Value) -> Vec<Location> {
     }))
 }
 
-pub(super) fn ranges(raw: &Value, uri: &str, references: bool) -> Vec<Range> {
+fn ranges(raw: &Value, uri: &str, references: bool) -> Vec<Range> {
     raw.as_array()
         .into_iter()
         .flatten()
@@ -164,13 +211,13 @@ fn symbol(item: &Value, uri: &str) -> Option<Symbol> {
         .or_else(|| position(&item["range"]["start"]))?;
     Some(Symbol {
         name: name.into(),
-        kind: kind.into(),
+        kind,
         line,
         column,
     })
 }
 
-pub(super) fn symbols(raw: &Value, uri: &str) -> Vec<Symbol> {
+fn symbols(raw: &Value, uri: &str) -> Vec<Symbol> {
     fn visit(items: &Value, uri: &str, out: &mut Vec<Symbol>) {
         for item in items.as_array().into_iter().flatten() {
             if let Some(symbol) = symbol(item, uri) {
@@ -281,7 +328,7 @@ fn marked(item: &Value, out: &mut Summary) {
     }
 }
 
-pub(super) fn hover(raw: &Value) -> Option<Summary> {
+fn hover(raw: &Value) -> Option<Summary> {
     let mut summary = Summary::default();
     match &raw["contents"] {
         Value::Array(items) => items.iter().for_each(|item| marked(item, &mut summary)),
@@ -334,6 +381,28 @@ mod tests {
             hover(&json!({"contents":{"kind":"markdown","value":"\n---\n"}})),
             None
         );
+    }
+
+    #[test]
+    fn unsupported_highlights_fall_back_once_and_errors_are_unprefixed() {
+        let request = |query| Request {
+            id: 7,
+            query,
+            generation: 1,
+        };
+        let missing = json!({"id":2, "error":{"code":-32601, "message":"Unhandled method"}});
+        let highlights = request(Query::Highlights(0, 0));
+        assert!(reply(highlights, &missing, "file:///x", false).is_none());
+        let Some(Reply::Highlights(7, Err(e))) = reply(highlights, &missing, "file:///x", true)
+        else {
+            panic!()
+        };
+        assert_eq!(format!("{e:#}"), "Unhandled method");
+        let Some(Reply::Hover(7, Err(e))) = reply(request(Query::Hover(0, 0)), &missing, "", false)
+        else {
+            panic!()
+        };
+        assert_eq!(format!("{e:#}"), "Unhandled method");
     }
 
     #[test]
@@ -414,13 +483,13 @@ mod tests {
             [
                 Symbol {
                     name: "Thing".into(),
-                    kind: "struct".into(),
+                    kind: "struct",
                     line: 2,
                     column: 4
                 },
                 Symbol {
                     name: "run".into(),
-                    kind: "function".into(),
+                    kind: "function",
                     line: 1,
                     column: 3
                 },

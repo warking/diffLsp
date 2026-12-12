@@ -1,7 +1,11 @@
 //! Bracket pair matching for `()`, `[]` and `{}` that skips strings and
 //! comments, plus the data needed to render VS Code-style bracket pair guides.
 
+use std::ffi::OsStr;
 use std::ops::Range;
+use std::path::Path;
+
+use crate::text::{indent, is_ident};
 
 /// Zero-based (line, column) with column counted in Rust chars of the line (the editor cursor's unit).
 pub type Pos = (usize, usize);
@@ -29,8 +33,8 @@ pub struct Brackets {
     by_open: Vec<Pair>,
     /// Index (into `by_open`) of the innermost pair enclosing each pair.
     parent: Vec<u32>,
-    /// All pairs sorted by `close`.
-    by_close: Vec<Pair>,
+    /// Indices into `by_open`, ordered by `close`.
+    by_close: Vec<u32>,
     /// Guides sorted by `pair.open` (so by `lines.start`, parents first).
     guides: Vec<Guide>,
     /// `guide_max_end[i]` = max `lines.end` over `guides[..=i]`.
@@ -38,7 +42,6 @@ pub struct Brackets {
 }
 
 const NO_PARENT: u32 = u32::MAX;
-const TAB_WIDTH: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LineComment {
@@ -52,8 +55,37 @@ enum LineComment {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SingleQuote {
     Ordinary,
-    Str,
+    /// A string; `escapes` says whether `\` escapes the next character
+    /// (false for shell, SQL, YAML and TOML literal strings).
+    Str {
+        escapes: bool,
+    },
     CharLit,
+}
+
+/// A block comment: `open ... close`, optionally nesting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BlockComment {
+    open: [char; 2],
+    close: [char; 2],
+    nested: bool,
+}
+
+impl BlockComment {
+    const C: BlockComment = BlockComment {
+        open: ['/', '*'],
+        close: ['*', '/'],
+        nested: false,
+    };
+    const C_NESTED: BlockComment = BlockComment {
+        nested: true,
+        ..BlockComment::C
+    };
+    const HASKELL: BlockComment = BlockComment {
+        open: ['{', '-'],
+        close: ['-', '}'],
+        nested: true,
+    };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,8 +102,7 @@ enum Backtick {
 #[derive(Clone, Copy)]
 struct Lang {
     line_comment: LineComment,
-    block_c: bool,
-    nested_block: bool,
+    block: Option<BlockComment>,
     single_quote: SingleQuote,
     backtick: Backtick,
     /// `"` strings may span lines without a trailing backslash.
@@ -79,100 +110,148 @@ struct Lang {
     triple_quotes: bool,
     rust_raw: bool,
     lua_long: bool,
-    hs_block: bool,
 }
+
+const ESCAPED: SingleQuote = SingleQuote::Str { escapes: true };
+const RAW: SingleQuote = SingleQuote::Str { escapes: false };
 
 impl Lang {
     const C: Lang = Lang {
         line_comment: LineComment::Slash,
-        block_c: true,
-        nested_block: false,
+        block: Some(BlockComment::C),
         single_quote: SingleQuote::CharLit,
         backtick: Backtick::Ordinary,
         multiline_dquote: false,
         triple_quotes: false,
         rust_raw: false,
         lua_long: false,
-        hs_block: false,
     };
 
-    fn hash(single_quote: SingleQuote) -> Lang {
+    const fn hash(single_quote: SingleQuote) -> Lang {
         Lang {
             line_comment: LineComment::Hash,
-            block_c: false,
+            block: None,
             single_quote,
             ..Lang::C
         }
     }
 
-    fn dash(single_quote: SingleQuote) -> Lang {
+    const fn dash(single_quote: SingleQuote) -> Lang {
         Lang {
             line_comment: LineComment::DashDash,
-            block_c: false,
+            block: None,
             single_quote,
             ..Lang::C
         }
     }
 
-    fn for_path(path: &str) -> Lang {
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        let starts = |prefix: &str| {
-            name.len() >= prefix.len() && name[..prefix.len()].eq_ignore_ascii_case(prefix)
-        };
-        if starts("makefile") || starts("gnumakefile") || starts("dockerfile") {
-            return Lang::hash(SingleQuote::Ordinary);
-        }
-        let ext = match name.rfind('.') {
-            Some(dot) => name[dot + 1..].to_ascii_lowercase(),
-            None => String::new(),
-        };
-        match ext.as_str() {
-            "rs" => Lang {
-                nested_block: true,
+    /// Languages by (case-insensitive) file extension; anything else lexes as C.
+    const BY_EXTENSION: &[(&[&str], Lang)] = &[
+        (
+            &["rs"],
+            Lang {
+                block: Some(BlockComment::C_NESTED),
                 multiline_dquote: true,
                 rust_raw: true,
                 ..Lang::C
             },
-            "swift" | "kt" | "kts" | "scala" | "dart" => Lang {
-                nested_block: true,
+        ),
+        (
+            &["swift", "kt", "kts", "scala", "dart"],
+            Lang {
+                block: Some(BlockComment::C_NESTED),
                 ..Lang::C
             },
-            "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" => Lang {
-                single_quote: SingleQuote::Str,
+        ),
+        (
+            &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"],
+            Lang {
+                single_quote: ESCAPED,
                 backtick: Backtick::Template,
                 ..Lang::C
             },
-            "php" => Lang {
-                single_quote: SingleQuote::Str,
+        ),
+        (
+            &["php"],
+            Lang {
+                single_quote: ESCAPED,
                 ..Lang::C
             },
-            "go" => Lang {
+        ),
+        (
+            &["go"],
+            Lang {
                 backtick: Backtick::Raw,
                 ..Lang::C
             },
-            "py" | "pyi" | "toml" => Lang {
+        ),
+        (
+            &["py", "pyi"],
+            Lang {
                 triple_quotes: true,
-                ..Lang::hash(SingleQuote::Str)
+                ..Lang::hash(ESCAPED)
             },
-            "rb" | "yaml" | "yml" | "r" | "pl" => Lang::hash(SingleQuote::Str),
-            "sh" | "bash" | "zsh" => Lang {
+        ),
+        // `'...'` and `'''...'''` are literal strings.
+        (
+            &["toml"],
+            Lang {
+                triple_quotes: true,
+                ..Lang::hash(RAW)
+            },
+        ),
+        (&["rb", "r", "pl"], Lang::hash(ESCAPED)),
+        // `''` inside a single-quoted scalar reads as close + reopen.
+        (&["yaml", "yml"], Lang::hash(RAW)),
+        (
+            &["sh", "bash", "zsh"],
+            Lang {
                 line_comment: LineComment::HashWord,
                 backtick: Backtick::Shell,
                 multiline_dquote: true,
-                ..Lang::hash(SingleQuote::Str)
+                ..Lang::hash(RAW)
             },
-            "cmake" | "mk" => Lang::hash(SingleQuote::Ordinary),
-            "lua" => Lang {
+        ),
+        (&["cmake", "mk"], Lang::hash(SingleQuote::Ordinary)),
+        (
+            &["lua"],
+            Lang {
                 lua_long: true,
-                ..Lang::dash(SingleQuote::Str)
+                ..Lang::dash(ESCAPED)
             },
-            "sql" => Lang::dash(SingleQuote::Str),
-            "hs" => Lang {
-                hs_block: true,
+        ),
+        (&["sql"], Lang::dash(RAW)),
+        (
+            &["hs"],
+            Lang {
+                block: Some(BlockComment::HASKELL),
                 ..Lang::dash(SingleQuote::CharLit)
             },
-            _ => Lang::C,
+        ),
+    ];
+
+    fn for_path(path: &str) -> Lang {
+        let path = Path::new(path);
+        let name = path.file_name().map_or(&[][..], OsStr::as_encoded_bytes);
+        let starts = |prefix: &str| {
+            name.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+        };
+        if starts("makefile") || starts("gnumakefile") || starts("dockerfile") {
+            return Lang::hash(SingleQuote::Ordinary);
         }
+        let Some(ext) = path.extension().and_then(OsStr::to_str) else {
+            return Lang::C;
+        };
+        Lang::BY_EXTENSION
+            .iter()
+            .find(|(exts, _)| exts.iter().any(|e| e.eq_ignore_ascii_case(ext)))
+            .map_or(Lang::C, |&(_, lang)| lang)
+    }
+
+    /// Whether `\` escapes inside single-quoted strings.
+    fn single_quote_escapes(&self) -> bool {
+        matches!(self.single_quote, SingleQuote::Str { escapes: true })
     }
 }
 
@@ -185,15 +264,23 @@ enum State {
         escapes: bool,
         multiline: bool,
     },
-    Triple(char),
+    Triple {
+        quote: char,
+        escapes: bool,
+    },
     RustRaw(usize),
-    Block(usize),
-    HsBlock(usize),
+    Block(BlockComment, usize),
     LuaLong(usize),
 }
 
-fn is_ident(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+/// Number of consecutive `c` starting at `i`.
+fn run_len(chars: &[char], i: usize, c: char) -> usize {
+    chars
+        .get(i..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|&&x| x == c)
+        .count()
 }
 
 /// Length of a Lua long bracket opener `[=*[` at `i`, with its level.
@@ -201,11 +288,8 @@ fn lua_long_open(chars: &[char], i: usize) -> Option<(usize, usize)> {
     if chars.get(i) != Some(&'[') {
         return None;
     }
-    let mut j = i + 1;
-    while chars.get(j) == Some(&'=') {
-        j += 1;
-    }
-    (chars.get(j) == Some(&'[')).then_some((j + 1 - i, j - i - 1))
+    let level = run_len(chars, i + 1, '=');
+    (chars.get(i + 1 + level) == Some(&'[')).then_some((level + 2, level))
 }
 
 fn matches_at(chars: &[char], i: usize, pat: &[char]) -> bool {
@@ -249,20 +333,10 @@ impl Matcher {
     }
 }
 
-fn indent_width(chars: &[char]) -> usize {
-    chars
-        .iter()
-        .map_while(|&c| match c {
-            ' ' => Some(1),
-            '\t' => Some(TAB_WIDTH),
-            _ => None,
-        })
-        .sum()
-}
-
 impl Brackets {
     /// `path` selects lexing rules by file name/extension. Linear time; the
-    /// only allocations are one reused line buffer and the result vectors.
+    /// allocations are one reused line buffer, the matcher's bracket stack,
+    /// the per-line indent widths, and the result vectors.
     pub fn scan(path: &str, text: &str) -> Self {
         let lang = Lang::for_path(path);
         let mut matcher = Matcher {
@@ -278,7 +352,7 @@ impl Brackets {
             let line = line.strip_suffix('\r').unwrap_or(line);
             chars.clear();
             chars.extend(line.chars());
-            indents.push(indent_width(&chars));
+            indents.push(indent(chars.iter().copied()));
             let len = chars.len();
             let mut continued = false;
             let mut i = 0;
@@ -300,8 +374,8 @@ impl Brackets {
                         }
                         continue;
                     }
-                    State::Triple(q) => {
-                        if c == '\\' {
+                    State::Triple { quote: q, escapes } => {
+                        if escapes && c == '\\' {
                             i += 2;
                         } else if matches_at(&chars, i, &[q, q, q]) {
                             state = State::Code;
@@ -313,41 +387,22 @@ impl Brackets {
                     }
                     State::RustRaw(hashes) => {
                         i += 1;
-                        if c == '"'
-                            && chars.len() >= i + hashes
-                            && chars[i..i + hashes].iter().all(|&h| h == '#')
-                        {
+                        if c == '"' && run_len(&chars, i, '#') >= hashes {
                             state = State::Code;
                             i += hashes;
                         }
                         continue;
                     }
-                    State::Block(depth) => {
-                        if matches_at(&chars, i, &['*', '/']) {
+                    State::Block(block, depth) => {
+                        if matches_at(&chars, i, &block.close) {
                             state = if depth == 1 {
                                 State::Code
                             } else {
-                                State::Block(depth - 1)
+                                State::Block(block, depth - 1)
                             };
                             i += 2;
-                        } else if lang.nested_block && matches_at(&chars, i, &['/', '*']) {
-                            state = State::Block(depth + 1);
-                            i += 2;
-                        } else {
-                            i += 1;
-                        }
-                        continue;
-                    }
-                    State::HsBlock(depth) => {
-                        if matches_at(&chars, i, &['-', '}']) {
-                            state = if depth == 1 {
-                                State::Code
-                            } else {
-                                State::HsBlock(depth - 1)
-                            };
-                            i += 2;
-                        } else if matches_at(&chars, i, &['{', '-']) {
-                            state = State::HsBlock(depth + 1);
+                        } else if block.nested && matches_at(&chars, i, &block.open) {
+                            state = State::Block(block, depth + 1);
                             i += 2;
                         } else {
                             i += 1;
@@ -357,13 +412,10 @@ impl Brackets {
                     State::LuaLong(level) => {
                         i += 1;
                         if c == ']' {
-                            let mut j = i;
-                            while j < len && chars[j] == '=' {
-                                j += 1;
-                            }
-                            if j - i == level && j < len && chars[j] == ']' {
+                            let run = run_len(&chars, i, '=');
+                            if run == level && chars.get(i + run) == Some(&']') {
                                 state = State::Code;
-                                i = j + 1;
+                                i += run + 1;
                             }
                         }
                         continue;
@@ -395,13 +447,10 @@ impl Brackets {
                     }
                     _ => {}
                 }
-                if lang.block_c && c == '/' && next == Some('*') {
-                    state = State::Block(1);
-                    i += 2;
-                    continue;
-                }
-                if lang.hs_block && c == '{' && next == Some('-') {
-                    state = State::HsBlock(1);
+                if let Some(block) = lang.block
+                    && matches_at(&chars, i, &block.open)
+                {
+                    state = State::Block(block, 1);
                     i += 2;
                     continue;
                 }
@@ -414,7 +463,10 @@ impl Brackets {
                 }
                 match c {
                     '"' | '\'' if lang.triple_quotes && matches_at(&chars, i, &[c, c, c]) => {
-                        state = State::Triple(c);
+                        state = State::Triple {
+                            quote: c,
+                            escapes: c == '"' || lang.single_quote_escapes(),
+                        };
                         i += 3;
                         continue;
                     }
@@ -428,10 +480,10 @@ impl Brackets {
                         continue;
                     }
                     '\'' => match lang.single_quote {
-                        SingleQuote::Str => {
+                        SingleQuote::Str { escapes } => {
                             state = State::Str {
                                 close: '\'',
-                                escapes: lang.backtick != Backtick::Shell,
+                                escapes,
                                 multiline: false,
                             };
                             i += 1;
@@ -465,13 +517,10 @@ impl Brackets {
                     'r' if lang.rust_raw => {
                         let word_start = |k: usize| k == 0 || !is_ident(chars[k - 1]);
                         if word_start(i) || (chars[i - 1] == 'b' && word_start(i - 1)) {
-                            let mut j = i + 1;
-                            while j < len && chars[j] == '#' {
-                                j += 1;
-                            }
-                            if j < len && chars[j] == '"' {
-                                state = State::RustRaw(j - i - 1);
-                                i = j + 1;
+                            let hashes = run_len(&chars, i + 1, '#');
+                            if chars.get(i + 1 + hashes) == Some(&'"') {
+                                state = State::RustRaw(hashes);
+                                i += hashes + 2;
                                 continue;
                             }
                         }
@@ -492,9 +541,10 @@ impl Brackets {
         Self::build(matcher.pairs, &indents)
     }
 
-    fn build(by_close: Vec<Pair>, indents: &[usize]) -> Self {
-        let mut by_open = by_close.clone();
+    fn build(mut by_open: Vec<Pair>, indents: &[usize]) -> Self {
         by_open.sort_unstable_by_key(|p| p.open);
+        let mut by_close: Vec<u32> = (0..by_open.len() as u32).collect();
+        by_close.sort_unstable_by_key(|&i| by_open[i as usize].close);
 
         // Pairs never cross, so a stack over open order yields each parent.
         let mut parent = Vec::with_capacity(by_open.len());
@@ -552,9 +602,9 @@ impl Brackets {
             return Some(self.by_open[i].close);
         }
         self.by_close
-            .binary_search_by_key(&at, |p| p.close)
+            .binary_search_by_key(&at, |&i| self.by_open[i as usize].close)
             .ok()
-            .map(|i| self.by_close[i].open)
+            .map(|k| self.by_open[self.by_close[k] as usize].open)
     }
 
     /// The innermost pair with open <= at <= close (inclusive, lexicographic by (line, column)).
@@ -687,6 +737,52 @@ mod tests {
         assert_eq!(pairs("a.rs", ") (x) ]"), vec![pair((0, 2), (0, 4))]);
         assert_eq!(pairs("a.rs", "{ ( }"), vec![pair((0, 0), (0, 4))]);
         assert!(pairs("a.rs", "((").is_empty());
+    }
+
+    #[test]
+    fn non_ascii_file_names() {
+        assert_eq!(pairs("日本語.rs", "()"), vec![pair((0, 0), (0, 1))]);
+        assert_eq!(pairs("dir/日本", "()"), vec![pair((0, 0), (0, 1))]);
+        assert_eq!(pairs("MAKEFILE", "$(a) # ("), vec![pair((0, 1), (0, 3))]);
+        assert_eq!(pairs("A.PY", "f() # ("), vec![pair((0, 1), (0, 2))]);
+    }
+
+    #[test]
+    fn single_quote_escapes_follow_the_language() {
+        // SQL, YAML, TOML literal strings and shell have no backslash escapes.
+        let sql = "VALUES ('C:\\', (1));";
+        assert_eq!(
+            pairs("a.sql", sql),
+            vec![pair((0, 7), (0, 18)), pair((0, 15), (0, 17))]
+        );
+        assert_eq!(
+            pairs("a.yaml", "k: 'C:\\' [1]"),
+            vec![pair((0, 9), (0, 11))]
+        );
+        assert_eq!(
+            pairs("a.toml", "k = 'C:\\' (x)"),
+            vec![pair((0, 10), (0, 12))]
+        );
+        assert_eq!(
+            pairs("a.toml", "k = '''C:\\''' (x)"),
+            vec![pair((0, 14), (0, 16))]
+        );
+        assert_eq!(
+            pairs("a.sh", "echo 'C:\\' (x)"),
+            vec![pair((0, 11), (0, 13))]
+        );
+        // Escaping languages still skip `\'`.
+        assert_eq!(pairs("a.py", "f('\\'(')"), vec![pair((0, 1), (0, 7))]);
+    }
+
+    #[test]
+    fn partner_uses_close_order_across_nesting() {
+        let b = Brackets::scan("a.rs", "(a)[{b}(c)]");
+        for p in &b.by_open {
+            assert_eq!(b.partner(p.open), Some(p.close));
+            assert_eq!(b.partner(p.close), Some(p.open));
+        }
+        assert_eq!(b.by_open.len(), 4);
     }
 
     #[test]

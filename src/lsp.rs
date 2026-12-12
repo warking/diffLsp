@@ -9,7 +9,7 @@ use discovery::Backend;
 use std::{
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::workspace::Workspace;
-use transport::{Event, Server};
+use transport::{Event, Protocol, Server};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Range {
@@ -32,7 +32,7 @@ pub struct Range {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Symbol {
     pub name: String,
-    pub kind: String,
+    pub kind: &'static str,
     pub line: usize,
     pub column: usize,
 }
@@ -52,7 +52,7 @@ pub struct Summary {
 }
 
 /// An absolute file path and a zero-based position in UTF-16 code units.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Location {
     pub path: PathBuf,
     pub line: usize,
@@ -61,11 +61,8 @@ pub struct Location {
 
 fn sorted_locations(items: impl Iterator<Item = Location>) -> Vec<Location> {
     let mut locations: Vec<_> = items.collect();
-    fn key(item: &Location) -> (&Path, usize, usize) {
-        (&item.path, item.line, item.column)
-    }
-    locations.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
-    locations.dedup_by(|a, b| key(a) == key(b));
+    locations.sort_unstable();
+    locations.dedup();
     locations
 }
 
@@ -83,6 +80,20 @@ enum Query {
     Symbols,
     Lookup(Lookup, usize, usize),
     Hover(usize, usize),
+}
+
+/// Each slot holds at most one request: highlights, symbols or lookups, and hover.
+const SLOTS: usize = 3;
+
+impl Query {
+    /// Symbols and lookups replace each other; nothing else does.
+    const fn slot(self) -> usize {
+        match self {
+            Self::Highlights(..) => 0,
+            Self::Symbols | Self::Lookup(..) => 1,
+            Self::Hover(..) => 2,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -106,17 +117,52 @@ impl Request {
 #[derive(Default)]
 struct Mailbox {
     generation: u64,
-    wanted: [Option<Request>; 3],
-    ready: [Option<Reply>; 3],
+    wanted: [Option<Request>; SLOTS],
+    ready: [Option<Reply>; SLOTS],
     failure: Option<String>,
     stop: bool,
 }
 
 impl Mailbox {
-    fn finish(&mut self, slot: usize, request: Request, reply: Reply) {
+    fn finish(&mut self, request: Request, reply: Reply) {
+        let slot = request.query.slot();
         if self.wanted[slot].is_some_and(|r| r.generation == request.generation) {
             self.wanted[slot] = None;
             self.ready[slot] = Some(reply);
+        }
+    }
+}
+
+/// Workers of closed clients. Closing a client never waits for its worker (a
+/// snapshot checkout or a server shutdown); the last owner of the reaper joins
+/// the rest, so every server process group is killed before the program exits.
+#[derive(Default)]
+pub struct Reaper(Mutex<Vec<JoinHandle<()>>>);
+
+impl Reaper {
+    fn adopt(&self, worker: JoinHandle<()>) {
+        self.0.lock().unwrap().push(worker);
+    }
+
+    /// Joins the workers that have already finished.
+    pub fn reap(&self) {
+        let finished: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .extract_if(.., |worker| worker.is_finished())
+            .collect();
+        for worker in finished {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        let workers = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for worker in workers.drain(..) {
+            let _ = worker.join();
         }
     }
 }
@@ -125,13 +171,19 @@ pub struct Client {
     mailbox: Arc<Mutex<Mailbox>>,
     wake: SyncSender<Event>,
     worker: Option<JoinHandle<()>>,
+    reaper: Arc<Reaper>,
 }
 
 impl Client {
-    pub fn start(workspace: Workspace, path: &str, text: Arc<str>) -> Result<Self> {
+    pub fn start(
+        workspace: Workspace,
+        path: &str,
+        text: Arc<str>,
+        reaper: &Arc<Reaper>,
+    ) -> Result<Self> {
         ensure!(
             std::env::var("DIFFLSP_NO_LSP").as_deref() != Ok("1"),
-            "LSP disabled"
+            "disabled by DIFFLSP_NO_LSP"
         );
         let path = Path::new(path).to_path_buf();
         ensure!(
@@ -146,16 +198,35 @@ impl Client {
         let tx = wake.clone();
         let worker = thread::Builder::new().name("lsp".into()).spawn(move || {
             let run = || -> Result<()> {
+                let stopped = || shared.lock().unwrap().stop;
                 let candidates = lang.discover(workspace.checkout(), &path)?;
-                if shared.lock().unwrap().stop { return Ok(()); }
+                if stopped() {
+                    return Ok(());
+                }
                 let repo = workspace.prepare()?;
-                if shared.lock().unwrap().stop { return Ok(()); }
+                if stopped() {
+                    return Ok(());
+                }
                 let (command, root, backend) = lang.select(candidates, &repo, &path)?;
-                let uri = |path: &Path| Url::from_file_path(path).ok().context("Invalid LSP file path").map(String::from);
+                let uri = |path: &Path| {
+                    Url::from_file_path(path)
+                        .ok()
+                        .context("Invalid file path")
+                        .map(String::from)
+                };
                 let document = uri(&repo.join(path))?;
-                let folder = json!({"uri":uri(&root)?, "name":root.file_name().unwrap_or(root.as_os_str()).to_string_lossy()});
-                let server = Server::spawn(command, tx, events)?;
-                run_server(&server, &shared, folder, &document, lang.id, text, backend)
+                let name = root.file_name().unwrap_or(root.as_os_str());
+                let folder = json!({"uri":uri(&root)?, "name":name.to_string_lossy()});
+                let protocol = match backend {
+                    Backend::TsServer(_) => Protocol::TsServer,
+                    _ => Protocol::Lsp {
+                        folder: folder.clone(),
+                    },
+                };
+                let server = Server::spawn(command, protocol, tx, events)?;
+                run_server(
+                    &server, &shared, &folder, &document, lang.id, text, &backend,
+                )
             };
             if let Err(err) = run() {
                 shared.lock().unwrap().failure = Some(format!("{err:#}"));
@@ -167,25 +238,29 @@ impl Client {
             mailbox,
             wake,
             worker: Some(worker),
+            reaper: Arc::clone(reaper),
         })
     }
 
     fn request(&self, id: u64, query: Query) {
-        let slot = match query {
-            Query::Highlights(..) => 0,
-            Query::Symbols | Query::Lookup(..) => 1,
-            Query::Hover(..) => 2,
-        };
-        let mut state = self.mailbox.lock().unwrap();
-        state.generation += 1;
-        state.ready[slot] = None;
-        state.wanted[slot] = Some(Request {
-            id,
-            query,
-            generation: state.generation,
-        });
+        let slot = query.slot();
+        {
+            let mut state = self.mailbox.lock().unwrap();
+            state.generation += 1;
+            state.ready[slot] = None;
+            state.wanted[slot] = Some(Request {
+                id,
+                query,
+                generation: state.generation,
+            });
+        }
         // A full channel already guarantees a wake-up.
         let _ = self.wake.try_send(Event::Wake);
+    }
+
+    /// Whether the worker gave up; every request then fails with its reason.
+    pub fn failed(&self) -> bool {
+        self.mailbox.lock().unwrap().failure.is_some()
     }
 
     pub fn highlight(&self, id: u64, line: usize, column: usize) {
@@ -212,20 +287,27 @@ impl Client {
             return Some(result);
         }
         let Mailbox {
-            failure, wanted, ..
-        } = &mut *state;
-        let reason = failure.as_deref()?;
+            failure: Some(reason),
+            wanted,
+            ..
+        } = &mut *state
+        else {
+            return None;
+        };
         let request = wanted.iter_mut().find_map(Option::take)?;
-        Some(request.error(anyhow!("{reason}")))
+        let reason = reason.clone();
+        drop(state);
+        Some(request.error(anyhow!(reason)))
     }
 }
 
 impl Drop for Client {
+    /// Never blocks: the worker notices `stop` and the reaper joins it later.
     fn drop(&mut self) {
         self.mailbox.lock().unwrap().stop = true;
         let _ = self.wake.try_send(Event::Wake);
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            self.reaper.adopt(worker);
         }
     }
 }
@@ -236,63 +318,116 @@ struct Pending {
     deadline: Instant,
 }
 
-fn run_server(
-    server: &Server,
-    mailbox: &Mutex<Mailbox>,
-    folder: Value,
-    uri: &str,
-    language: &str,
-    text: Arc<str>,
-    backend: Backend,
-) -> Result<()> {
-    let timeout_ms = std::env::var("DIFFLSP_TIMEOUT_MS")
+/// How the worker talks about the open document once the server is ready.
+enum Dialect<'a> {
+    /// `references`: highlights are answered by textDocument/references.
+    Lsp {
+        uri: &'a str,
+        references: bool,
+    },
+    TsServer {
+        file: &'a Path,
+    },
+}
+
+impl Dialect<'_> {
+    fn query(&self, id: u64, query: Query) -> Value {
+        match self {
+            Self::Lsp { uri, references } => protocol::query(id, query, uri, *references),
+            Self::TsServer { file } => tsserver::query(id, query, file),
+        }
+    }
+
+    /// The wire ID of the request a response answers.
+    fn id<'m>(&self, message: &'m Value) -> &'m Value {
+        match self {
+            Self::Lsp { .. } => &message["id"],
+            Self::TsServer { .. } => &message["request_seq"],
+        }
+    }
+
+    fn cancel(&self, server: &Server, wire_id: u64) -> Result<()> {
+        match self {
+            Self::Lsp { .. } => server.send(protocol::cancel(wire_id)),
+            // tsserver only cancels through a separate pipe; let the reply arrive and be ignored.
+            Self::TsServer { .. } => Ok(()),
+        }
+    }
+
+    /// None when the request must be reissued (with a fresh wire ID) as references.
+    fn reply(&mut self, request: Request, message: &Value) -> Option<Reply> {
+        match self {
+            Self::Lsp { uri, references } => {
+                let reply = protocol::reply(request, message, uri, *references);
+                *references |= reply.is_none();
+                reply
+            }
+            Self::TsServer { file } => Some(tsserver::reply(request, message, file)),
+        }
+    }
+}
+
+fn timeout() -> Duration {
+    let ms = std::env::var("DIFFLSP_TIMEOUT_MS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(30_000_u64);
-    let timeout = Duration::from_millis(timeout_ms.clamp(1, 300_000));
-    let mut references = false;
-    if let Backend::TsServer(file) = &backend {
-        server.send(json!({"type":"request","seq":1,"command":"open","arguments":{"file":file,"fileContent":text.as_ref()}}))?;
-    } else {
-        let mut init = protocol::initialize(&folder, matches!(backend, Backend::Deno));
-        if let Backend::TypeScript(path) = &backend {
-            init["params"]["initializationOptions"] = json!({"tsserver":{"path":path}});
-        }
-        server.send(init)?;
-        let deadline = Instant::now() + timeout;
-        references = loop {
-            if mailbox.lock().unwrap().stop {
-                return Ok(());
-            }
-            ensure!(Instant::now() < deadline, "LSP initialize timed out");
-            let Some(message) = server.receive(deadline, &folder)? else {
-                continue;
-            };
-            if message["id"] != 1 {
-                continue;
-            }
-            let caps = &protocol::result(&message)?["capabilities"];
-            ensure!(
-                caps["positionEncoding"]
-                    .as_str()
-                    .is_none_or(|s| s.eq_ignore_ascii_case("utf-16")),
-                "LSP server must support UTF-16"
-            );
-            let provider = &caps["documentHighlightProvider"];
-            let refs = &caps["referencesProvider"];
-            break provider.as_bool() == Some(false)
-                || (provider.is_null() && (refs.is_object() || refs.as_bool() == Some(true)));
-        };
-        server.send(json!({"jsonrpc":"2.0", "method":"initialized", "params":{}}))?;
-        server.send(
-            json!({"jsonrpc":"2.0", "method":"textDocument/didOpen", "params":{
-                "textDocument":{"uri":uri, "version":1, "languageId":language, "text":text.as_ref()}
-            }}),
-        )?;
-    }
-    drop(text);
+    Duration::from_millis(ms.clamp(1, 300_000))
+}
 
-    let mut pending: [Option<Pending>; 3] = [None, None, None];
+/// Opens the document; None when the client closed during initialization.
+fn open<'a>(
+    server: &Server,
+    mailbox: &Mutex<Mailbox>,
+    folder: &Value,
+    uri: &'a str,
+    language: &str,
+    text: &str,
+    backend: &'a Backend,
+) -> Result<Option<Dialect<'a>>> {
+    if let Backend::TsServer(file) = backend {
+        server.send(tsserver::open(file, text))?;
+        return Ok(Some(Dialect::TsServer { file }));
+    }
+    let mut init = protocol::initialize(folder, matches!(backend, Backend::Deno));
+    if let Backend::TypeScript(path) = backend {
+        init["params"]["initializationOptions"] = json!({"tsserver":{"path":path}});
+    }
+    server.send(init)?;
+    let deadline = Instant::now() + timeout();
+    let references = loop {
+        if mailbox.lock().unwrap().stop {
+            return Ok(None);
+        }
+        ensure!(Instant::now() < deadline, "initialize timed out");
+        let Some(message) = server.receive(deadline)? else {
+            continue;
+        };
+        if message["id"] == 1 {
+            break protocol::highlight_via_references(&message)?;
+        }
+    };
+    server.send(protocol::initialized())?;
+    server.send(protocol::did_open(uri, language, text))?;
+    Ok(Some(Dialect::Lsp { uri, references }))
+}
+
+fn run_server(
+    server: &Server,
+    mailbox: &Mutex<Mailbox>,
+    folder: &Value,
+    uri: &str,
+    language: &str,
+    text: Arc<str>,
+    backend: &Backend,
+) -> Result<()> {
+    let Some(mut dialect) = open(server, mailbox, folder, uri, language, &text, backend)? else {
+        return Ok(());
+    };
+    drop(text);
+    let timeout = timeout();
+
+    let mut pending: [Option<Pending>; SLOTS] = Default::default();
     let mut next_id = 2;
     loop {
         let wanted = {
@@ -303,8 +438,8 @@ fn run_server(
             state.wanted
         };
         let mut deadline = Instant::now() + timeout;
-        for (i, active) in pending.iter_mut().enumerate() {
-            let Some(request) = wanted[i] else {
+        for (active, request) in pending.iter_mut().zip(wanted) {
+            let Some(request) = request else {
                 continue;
             };
             if let Some(prev) = active {
@@ -312,91 +447,40 @@ fn run_server(
                     deadline = deadline.min(prev.deadline);
                     continue;
                 }
-                if !matches!(backend, Backend::TsServer(_)) {
-                    server.send(json!({"jsonrpc":"2.0", "method":"$/cancelRequest", "params":{"id":prev.wire_id}}))?;
-                }
+                dialect.cancel(server, prev.wire_id)?;
                 if prev.request.generation == request.generation {
-                    let reply = request.error(anyhow!("LSP request timed out"));
-                    mailbox.lock().unwrap().finish(i, request, reply);
+                    let reply = request.error(anyhow!("request timed out"));
+                    mailbox.lock().unwrap().finish(request, reply);
                     *active = None;
                     continue;
                 }
             }
             let wire_id = next_id;
             next_id += 1;
-            let query = match &backend {
-                Backend::TsServer(file) => tsserver::query(wire_id, request.query, file),
-                _ => protocol::query(wire_id, request.query, uri, references),
-            };
-            server.send(query)?;
+            server.send(dialect.query(wire_id, request.query))?;
             *active = Some(Pending {
                 request,
                 wire_id,
                 deadline: Instant::now() + timeout,
             });
         }
-        let Some(message) = server.receive(deadline, &folder)? else {
+        let Some(message) = server.receive(deadline)? else {
             continue;
         };
-        let Some(i) = pending
-            .iter()
-            .position(|p| p.as_ref().is_some_and(|p| message["id"] == p.wire_id))
+        let id = dialect.id(&message);
+        let Some(active) = pending
+            .iter_mut()
+            .find(|p| p.as_ref().is_some_and(|p| *id == p.wire_id))
         else {
             continue;
         };
-        let request = pending[i].take().unwrap().request;
-        if let Backend::TsServer(file) = &backend {
-            let reply = if message["success"] != true {
-                // quickinfo fails with "No content available" when there is nothing to show.
-                if let Query::Hover(..) = request.query {
-                    Reply::Hover(request.id, Ok(None))
-                } else {
-                    request.error(anyhow!("tsserver: {}", message["message"]))
-                }
-            } else {
-                match request.query {
-                    Query::Highlights(..) => {
-                        Reply::Highlights(request.id, Ok(tsserver::ranges(&message["body"], file)))
-                    }
-                    Query::Symbols => {
-                        Reply::Symbols(request.id, Ok(tsserver::symbols(&message["body"])))
-                    }
-                    Query::Lookup(kind, ..) => Reply::Locations(
-                        request.id,
-                        Ok(tsserver::locations(&message["body"], kind)),
-                    ),
-                    Query::Hover(..) => {
-                        Reply::Hover(request.id, Ok(tsserver::summary(&message["body"])))
-                    }
-                }
-            };
-            mailbox.lock().unwrap().finish(i, request, reply);
-            continue;
+        let request = active.take().unwrap().request;
+        // Otherwise the same, still wanted, request goes out again on the next pass.
+        if let Some(reply) = dialect.reply(request, &message) {
+            mailbox.lock().unwrap().finish(request, reply);
         }
-        let response = protocol::result(&message);
-        let reply = match request.query {
-            Query::Highlights(..) if !references && protocol::unsupported(&message) => {
-                // Reissue the same (still wanted) request, with a fresh wire ID.
-                references = true;
-                continue;
-            }
-            Query::Highlights(..) => Reply::Highlights(
-                request.id,
-                response.map(|raw| protocol::ranges(raw, uri, references)),
-            ),
-            Query::Symbols => {
-                Reply::Symbols(request.id, response.map(|raw| protocol::symbols(raw, uri)))
-            }
-            Query::Lookup(..) => Reply::Locations(request.id, response.map(protocol::locations)),
-            Query::Hover(..) => Reply::Hover(request.id, response.map(protocol::hover)),
-        };
-        mailbox.lock().unwrap().finish(i, request, reply);
     }
-    if matches!(backend, Backend::TsServer(_)) {
-        let _ = server.send(json!({"type":"request","seq":0,"command":"exit"}));
-    } else {
-        server.shutdown();
-    }
+    server.shutdown();
     Ok(())
 }
 
@@ -411,6 +495,7 @@ mod tests {
             mailbox: Arc::default(),
             wake,
             worker: None,
+            reaper: Arc::default(),
         };
         client.highlight(1, 0, 0);
         client.symbols(2);
@@ -420,8 +505,8 @@ mod tests {
         client.lookup(3, Lookup::References, 0, 0);
         {
             let mut state = client.mailbox.lock().unwrap();
-            state.finish(1, symbols, Reply::Symbols(2, Ok(vec![])));
-            state.finish(0, highlight, Reply::Highlights(1, Ok(vec![])));
+            state.finish(symbols, Reply::Symbols(2, Ok(vec![])));
+            state.finish(highlight, Reply::Highlights(1, Ok(vec![])));
             state.failure = Some("disconnected".into());
         }
         assert!(matches!(client.poll(), Some(Reply::Highlights(1, Ok(_)))));
@@ -436,6 +521,7 @@ mod tests {
             mailbox: Arc::default(),
             wake,
             worker: None,
+            reaper: Arc::default(),
         };
         client.lookup(1, Lookup::Definition, 0, 0);
         client.hover(2, 0, 0);
@@ -447,13 +533,13 @@ mod tests {
         {
             let mut state = client.mailbox.lock().unwrap();
             // Superseded replies are dropped, the replacements are still wanted.
-            state.finish(1, lookup, Reply::Locations(1, Ok(vec![])));
-            state.finish(2, hover, Reply::Hover(2, Ok(None)));
+            state.finish(lookup, Reply::Locations(1, Ok(vec![])));
+            state.finish(hover, Reply::Hover(2, Ok(None)));
             let [None, Some(lookup), Some(hover)] = state.wanted else {
                 panic!()
             };
             assert_eq!((lookup.id, hover.id), (3, 4));
-            state.finish(2, hover, Reply::Hover(4, Ok(Some(Summary::default()))));
+            state.finish(hover, Reply::Hover(4, Ok(Some(Summary::default()))));
         }
         client.lookup(5, Lookup::References, 0, 2);
         assert!(matches!(client.poll(), Some(Reply::Hover(4, Ok(Some(_))))));
@@ -465,12 +551,47 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_client_never_waits_and_the_last_reaper_owner_joins() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let reaper = Arc::new(Reaper::default());
+        let (release, blocked) = mpsc::channel::<()>();
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&done);
+        let (wake, _events) = mpsc::sync_channel(1);
+        let client = Client {
+            mailbox: Arc::default(),
+            wake,
+            worker: Some(thread::spawn(move || {
+                let _ = blocked.recv();
+                finished.store(true, Ordering::SeqCst);
+            })),
+            reaper: Arc::clone(&reaper),
+        };
+        let mailbox = Arc::clone(&client.mailbox);
+        // Joining here would deadlock: the worker waits for `release`.
+        drop(client);
+        assert!(mailbox.lock().unwrap().stop);
+        reaper.reap();
+        assert_eq!(reaper.0.lock().unwrap().len(), 1);
+        reaper.adopt(thread::spawn(|| ()));
+        while !reaper.0.lock().unwrap()[1].is_finished() {
+            thread::yield_now();
+        }
+        reaper.reap();
+        assert_eq!(reaper.0.lock().unwrap().len(), 1);
+        release.send(()).unwrap();
+        drop(reaper);
+        assert!(done.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn cursor_change_discards_queued_and_late_replies_only_for_highlights() {
         let (wake, _events) = mpsc::sync_channel(1);
         let client = Client {
             mailbox: Arc::default(),
             wake,
             worker: None,
+            reaper: Arc::default(),
         };
         client.symbols(3);
         client.highlight(8, 0, 1);
@@ -479,15 +600,15 @@ mod tests {
         };
         {
             let mut state = client.mailbox.lock().unwrap();
-            state.finish(0, old, Reply::Highlights(8, Ok(vec![])));
-            state.finish(1, symbols, Reply::Symbols(3, Ok(vec![])));
+            state.finish(old, Reply::Highlights(8, Ok(vec![])));
+            state.finish(symbols, Reply::Symbols(3, Ok(vec![])));
         }
         client.highlight(9, 0, 4);
         client
             .mailbox
             .lock()
             .unwrap()
-            .finish(0, old, old.error(anyhow!("stale")));
+            .finish(old, old.error(anyhow!("stale")));
         assert!(matches!(client.poll(), Some(Reply::Symbols(3, Ok(_)))));
         assert!(client.poll().is_none());
     }

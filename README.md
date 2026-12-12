@@ -48,7 +48,7 @@ difflsp -C path/to/repo    # another repository
 | `--no-lsp` | Disable language servers |
 | `-V`, `--version` | Print the Git tag of the build, or its commit hash if untagged |
 
-Inside the app, `3`, `4` and `5` pick a branch, commit or stash to review. Press `?` for the full shortcut sheet, which always shows your configured keys.
+Inside the app, `3`, `4` and `5` pick a branch, commit or stash to review. The commit list shows each commit's hash and age, with the selected commit's full message, author, date and changed files beside it; typing matches messages, authors and file paths. `Tab` (or `→` at the end of the search text) moves into the details, where `↑↓`, `PgUp`/`PgDn` and `Home`/`End` scroll; `Tab` or `←` goes back to the list. Press `?` for the full shortcut sheet, which always shows your configured keys.
 
 ## Keys
 

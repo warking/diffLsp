@@ -1,26 +1,33 @@
 use crate::{
     app::{Choice, Modal, Picker},
     git::{File, Mode, Repo},
-    lsp::{Client, Lookup, Range, Reply, Summary},
-    navigation::{Action, Hover, Peek},
-    review::{Focus, Review},
+    lsp::{Client, Location, Lookup, Range, Reaper, Reply, Summary, Symbol},
+    navigation::{Hover, Peek, Request},
+    review::{Document, Focus, Review},
     workspace::Workspace,
 };
-use anyhow::{Result, ensure};
-use std::time::{Duration, Instant};
+use anyhow::{Context, Result, anyhow, ensure};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 pub struct Semantic {
     pub trust: Option<bool>,
     workspaces: Option<[Workspace; 2]>,
-    clients: [Option<Client>; 2],
+    /// Per side: not started, running, or why it failed to start. A failure is
+    /// kept until the file closes, so it is neither retried nor re-reported.
+    clients: [Option<Result<Client, String>>; 2],
+    /// Workers of closed clients; joined when finished, the rest when this drops.
+    reaper: Arc<Reaper>,
     next: u64,
     position: Option<(usize, usize, usize)>,
     due: Option<Instant>,
     active: Option<u64>,
     hits: Vec<Range>,
-    /// The definition request whose hover is wanted, and a hover that beat its locations.
-    hover: Option<(u64, Option<Option<Summary>>)>,
+    /// The definition request whose hover is wanted; Loading until the hover arrives.
+    hover: Option<(u64, Hover)>,
 }
 
 /// Result of occurrence navigation: the new 1-based position, or the end that stopped it.
@@ -31,11 +38,16 @@ pub enum Occurrence {
     Last(usize),
 }
 
-fn side_path(file: &File, side: usize) -> &str {
-    if side == 0 {
-        &file.old_path
-    } else {
-        &file.path
+/// The only place language-server errors gain their prefix.
+fn lsp_notice(error: &anyhow::Error) -> String {
+    format!("LSP: {error:#}")
+}
+
+/// The action of the request `id`, if the modal still waits for it.
+fn waiting_for(modal: Option<&Modal>, id: u64) -> Option<Request> {
+    match modal {
+        Some(Modal::Waiting(request, action)) if *request == id => Some(*action),
+        _ => None,
     }
 }
 
@@ -58,34 +70,33 @@ impl Semantic {
         self.hits.clear();
         self.hover = None;
     }
-    fn client(&mut self, file: &File, r: &Review, s: usize) -> Result<&Client> {
-        let doc = &r.docs[s];
+    fn client(&mut self, path: &str, doc: &Document, s: usize) -> Result<&Client> {
         ensure!(doc.present, "No source on this side");
-        if self.clients[s].is_none() {
-            let workspace = self.workspaces.as_ref().unwrap()[s].clone();
-            self.clients[s] = Some(Client::start(
-                workspace,
-                side_path(file, s),
-                doc.text.clone(),
-            )?);
-        }
-        Ok(self.clients[s].as_ref().unwrap())
+        let workspace = &self.workspaces.as_ref().unwrap()[s];
+        let reaper = &self.reaper;
+        self.clients[s]
+            .get_or_insert_with(|| {
+                Client::start(workspace.clone(), path, doc.text.clone(), reaper)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .as_ref()
+            .map_err(|reason| anyhow!("{reason}"))
     }
     pub fn request(
         &mut self,
         file: &File,
         r: &Review,
         focus: Focus,
-        action: Action,
+        action: Request,
     ) -> Result<u64> {
         self.next += 1;
         let id = self.next;
         let s = r.side(focus);
-        let client = self.client(file, r, s)?;
         let doc = &r.docs[s];
+        let client = self.client(file.side_path(s), doc, s).context("LSP")?;
         match action {
-            Action::Symbols => client.symbols(id),
-            Action::Lookup(kind) => {
+            Request::Symbols => client.symbols(id),
+            Request::Lookup(kind) => {
                 client.lookup(id, kind, doc.row, doc.utf16());
                 if kind == Lookup::Definition {
                     // Runs alongside the definition lookup in its own request slot.
@@ -93,7 +104,8 @@ impl Semantic {
                 }
             }
         }
-        self.hover = matches!(action, Action::Lookup(Lookup::Definition)).then_some((id, None));
+        self.hover =
+            matches!(action, Request::Lookup(Lookup::Definition)).then_some((id, Hover::Loading));
         Ok(id)
     }
     pub fn occurrence(
@@ -150,6 +162,7 @@ impl Semantic {
         if self.trust != Some(true) {
             return false;
         }
+        self.reaper.reap();
         let side = r.side(focus);
         let doc = &r.docs[side];
         let target = matches!(focus, Focus::Old | Focus::New).then_some((side, doc.row, doc.col));
@@ -163,123 +176,155 @@ impl Semantic {
         }
         if self.due.is_some_and(|t| Instant::now() >= t) {
             self.due = None;
-            self.next += 1;
-            let id = self.next;
-            match self.client(file, r, side) {
-                Ok(client) => {
-                    client.highlight(id, doc.row, doc.utf16());
-                    self.active = Some(id);
-                }
-                Err(e) => {
-                    *notice = format!("LSP: {e:#}");
-                    dirty = true;
-                }
-            }
+            dirty |= self.highlight(file.side_path(side), doc, side, notice);
         }
-        for (s, client) in self.clients.iter().enumerate() {
-            let Some(client) = client else { continue };
-            while let Some(reply) = client.poll() {
-                match reply {
-                    Reply::Highlights(id, result) if self.active == Some(id) => {
-                        self.active = None;
-                        match result {
-                            Ok(mut hits) => {
-                                hits.sort_unstable_by_key(|h| h.start);
-                                hits.dedup_by_key(|h| h.start);
-                                self.hits = hits;
-                            }
-                            Err(e) => *notice = format!("LSP: {e:#}"),
-                        }
-                    }
-                    Reply::Locations(id, result) if matches!(modal,Some(Modal::Waiting(request,_)) if *request==id) =>
-                    {
-                        let Some(Modal::Waiting(_, action)) = modal.take() else {
-                            unreachable!()
-                        };
-                        match result {
-                            Err(e) => *notice = format!("LSP: {e:#}"),
-                            Ok(items) if items.is_empty() => {
-                                *notice = format!("{} · no results", action.title())
-                            }
-                            Ok(items) => match self.workspaces.as_ref().unwrap()[s].prepare() {
-                                Ok(root) => {
-                                    let mut peek = Peek::new(action, s, items, root);
-                                    if let Some((wanted, early)) = &mut self.hover
-                                        && *wanted == id
-                                    {
-                                        peek.hover = match early.take() {
-                                            None => Hover::Loading,
-                                            Some(summary) => {
-                                                Hover::ready(side_path(file, s), summary)
-                                            }
-                                        };
-                                    }
-                                    *modal = Some(Modal::Peek(Box::new(peek)))
-                                }
-                                Err(e) => *notice = format!("Preview: {e:#}"),
-                            },
-                        }
-                    }
-                    Reply::Hover(id, result) if self.hover.as_ref().is_some_and(|h| h.0 == id) => {
-                        // A failed hover only drops the summary; the definition still shows.
-                        let summary = result.ok().flatten();
-                        match modal {
-                            Some(Modal::Peek(peek)) => {
-                                self.hover = None;
-                                peek.hover = Hover::ready(side_path(file, s), summary);
-                            }
-                            Some(Modal::Waiting(request, _)) if *request == id => {
-                                self.hover = Some((id, Some(summary)));
-                            }
-                            _ => self.hover = None,
-                        }
-                    }
-                    Reply::Symbols(id, result) if matches!(modal,Some(Modal::Waiting(request,_)) if *request==id) =>
-                    {
-                        *modal = None;
-                        match result {
-                            Err(e) => *notice = format!("LSP: {e:#}"),
-                            Ok(symbols) if symbols.is_empty() => {
-                                *notice = "No classes or functions found".into()
-                            }
-                            Ok(symbols) => {
-                                let title = if s == 0 {
-                                    "Previous · Symbols"
-                                } else {
-                                    "Current · Symbols"
-                                };
-                                let choices = symbols
-                                    .into_iter()
-                                    .map(|sym| {
-                                        (
-                                            format!(
-                                                " {:>5}  {:<11} {}",
-                                                sym.line + 1,
-                                                sym.kind,
-                                                sym.name
-                                            ),
-                                            Choice::Jump(s, sym.line, sym.column),
-                                        )
-                                    })
-                                    .collect();
-                                *modal = Some(Modal::Pick(Picker::new(title, choices)));
-                            }
-                        }
-                    }
-                    _ => continue,
-                }
-                dirty = true;
+        for s in 0..2 {
+            while let Some(reply) = self.poll(s) {
+                dirty |= match reply {
+                    Reply::Highlights(id, result) => self.on_highlights(id, result, notice),
+                    Reply::Locations(id, result) => self.on_locations(id, result, s, modal, notice),
+                    Reply::Hover(id, result) => self.on_hover(id, result, file.side_path(s), modal),
+                    Reply::Symbols(id, result) => on_symbols(id, result, s, modal, notice),
+                };
             }
         }
         dirty
     }
+    fn poll(&self, s: usize) -> Option<Reply> {
+        self.clients[s].as_ref()?.as_ref().ok()?.poll()
+    }
+    /// Requests highlights at the cursor. A side whose server failed was
+    /// already reported and stays quiet until the file closes.
+    fn highlight(&mut self, path: &str, doc: &Document, side: usize, notice: &mut String) -> bool {
+        match &self.clients[side] {
+            Some(Err(_)) => return false,
+            Some(Ok(client)) if client.failed() => return false,
+            _ => {}
+        }
+        self.next += 1;
+        let id = self.next;
+        match self.client(path, doc, side) {
+            Ok(client) => {
+                client.highlight(id, doc.row, doc.utf16());
+                self.active = Some(id);
+                false
+            }
+            Err(e) => {
+                *notice = lsp_notice(&e);
+                true
+            }
+        }
+    }
+    fn on_highlights(&mut self, id: u64, result: Result<Vec<Range>>, notice: &mut String) -> bool {
+        if self.active != Some(id) {
+            return false;
+        }
+        self.active = None;
+        match result {
+            Ok(mut hits) => {
+                hits.sort_unstable_by_key(|h| h.start);
+                hits.dedup_by_key(|h| h.start);
+                self.hits = hits;
+            }
+            Err(e) => *notice = lsp_notice(&e),
+        }
+        true
+    }
+    fn on_locations(
+        &mut self,
+        id: u64,
+        result: Result<Vec<Location>>,
+        s: usize,
+        modal: &mut Option<Modal>,
+        notice: &mut String,
+    ) -> bool {
+        let Some(action) = waiting_for(modal.as_ref(), id) else {
+            return false;
+        };
+        *modal = None;
+        match result {
+            Err(e) => *notice = lsp_notice(&e),
+            Ok(items) if items.is_empty() => *notice = format!("{} · no results", action.title()),
+            Ok(items) => match self.workspaces.as_ref().unwrap()[s].prepare() {
+                Ok(root) => {
+                    let mut peek = Peek::new(action, s, items, root);
+                    if let Some((wanted, hover)) = &mut self.hover
+                        && *wanted == id
+                    {
+                        peek.hover = std::mem::replace(hover, Hover::Loading);
+                    }
+                    *modal = Some(Modal::Peek(Box::new(peek)));
+                }
+                Err(e) => *notice = format!("Preview: {e:#}"),
+            },
+        }
+        true
+    }
+    fn on_hover(
+        &mut self,
+        id: u64,
+        result: Result<Option<Summary>>,
+        path: &str,
+        modal: &mut Option<Modal>,
+    ) -> bool {
+        if self.hover.as_ref().is_none_or(|(wanted, _)| *wanted != id) {
+            return false;
+        }
+        // A failed hover only drops the summary; the definition still shows.
+        let hover = Hover::ready(path, result.ok().flatten());
+        let waiting = waiting_for(modal.as_ref(), id).is_some();
+        match modal {
+            Some(Modal::Peek(peek)) => {
+                self.hover = None;
+                peek.hover = hover;
+            }
+            _ if waiting => self.hover = Some((id, hover)),
+            _ => self.hover = None,
+        }
+        true
+    }
+}
+
+fn on_symbols(
+    id: u64,
+    result: Result<Vec<Symbol>>,
+    s: usize,
+    modal: &mut Option<Modal>,
+    notice: &mut String,
+) -> bool {
+    if waiting_for(modal.as_ref(), id).is_none() {
+        return false;
+    }
+    *modal = None;
+    match result {
+        Err(e) => *notice = lsp_notice(&e),
+        Ok(symbols) if symbols.is_empty() => *notice = "No classes or functions found".into(),
+        Ok(symbols) => {
+            let title = if s == 0 {
+                "Previous · Symbols"
+            } else {
+                "Current · Symbols"
+            };
+            let choices = symbols
+                .into_iter()
+                .map(|sym| {
+                    (
+                        format!(" {:>5}  {:<11} {}", sym.line + 1, sym.kind, sym.name),
+                        Choice::Jump(s, sym.line, sym.column),
+                    )
+                })
+                .collect();
+            *modal = Some(Modal::Pick(Picker::new(title, choices)));
+        }
+    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn occurrence_wraps_from_inside_identifier_and_retains_utf16_hits() {
+    fn occurrence_stops_at_the_ends_from_inside_identifier_and_retains_utf16_hits() {
         let mut review = Review::default();
         review.docs[1] = crate::review::Document::new(Some("𐐀foo foo".into()));
         review.docs[1].set(0, 2);
@@ -309,5 +354,30 @@ mod tests {
             assert_eq!((review.docs[1].col, got), (col, result));
         }
         assert!(state.occurrence(&mut review, Focus::Old, true).is_err());
+    }
+
+    #[test]
+    fn failed_start_is_reported_once_until_the_file_closes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = Semantic::new(Some(true));
+        state.reset(
+            &Repo {
+                root: tmp.path().into(),
+            },
+            &Mode::Working,
+        );
+        let doc = Document::new(Some("text".into()));
+        let mut notice = String::new();
+        // No language server handles this extension: Client::start fails at once.
+        assert!(state.highlight("notes.unknown", &doc, 1, &mut notice));
+        assert!(notice.starts_with("LSP: ") && !notice.starts_with("LSP: LSP"));
+        notice.clear();
+        assert!(!state.highlight("notes.unknown", &doc, 1, &mut notice));
+        assert!(notice.is_empty() && state.active.is_none());
+        // Explicit requests still explain the remembered failure.
+        assert!(state.client("notes.unknown", &doc, 1).is_err());
+        state.close_file();
+        assert!(state.highlight("notes.unknown", &doc, 1, &mut notice));
+        assert!(notice.starts_with("LSP: "));
     }
 }

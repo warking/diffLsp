@@ -2,8 +2,10 @@
 
 use anyhow::{Context as _, anyhow, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
+#[derive(Default)]
 pub struct Config {
     pub keys: Keymap,
 }
@@ -11,7 +13,7 @@ pub struct Config {
 impl Config {
     /// `$XDG_CONFIG_HOME/diffLsp/config.toml`, else `~/.config/diffLsp/config.toml`.
     /// `None` if neither `HOME` nor `XDG_CONFIG_HOME` is set.
-    pub fn path() -> Option<PathBuf> {
+    fn path() -> Option<PathBuf> {
         let nonempty = |name| std::env::var_os(name).filter(|value| !value.is_empty());
         let base = nonempty("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -22,16 +24,12 @@ impl Config {
     /// Loads the config file; a missing file yields the defaults.
     pub fn load() -> anyhow::Result<Config> {
         let Some(path) = Self::path() else {
-            return Ok(Config {
-                keys: Keymap::default(),
-            });
+            return Ok(Config::default());
         };
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Config {
-                    keys: Keymap::default(),
-                });
+                return Ok(Config::default());
             }
             Err(e) => return Err(anyhow!("{}: {e}", path.display())),
         };
@@ -65,18 +63,18 @@ pub enum Context {
 
 macro_rules! actions {
     ($($variant:ident $name:literal $context:ident [$($key:literal),*];)*) => {
-        #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         pub enum Action { $($variant),* }
 
         impl Action {
-            pub const ALL: &'static [Action] = &[$(Action::$variant),*];
+            const ALL: &'static [Action] = &[$(Action::$variant),*];
 
             /// The snake_case name used in the config file.
-            pub fn name(self) -> &'static str {
+            fn name(self) -> &'static str {
                 match self { $(Action::$variant => $name),* }
             }
 
-            pub fn context(self) -> Context {
+            fn context(self) -> Context {
                 match self { $(Action::$variant => Context::$context),* }
             }
 
@@ -165,11 +163,9 @@ impl Key {
                 mods.remove(KeyModifiers::SHIFT);
                 KeyCode::Char(c)
             }
-            KeyCode::Tab if mods.contains(KeyModifiers::SHIFT) => {
-                mods.remove(KeyModifiers::SHIFT);
-                KeyCode::BackTab
-            }
-            KeyCode::BackTab => {
+            KeyCode::Tab | KeyCode::BackTab
+                if code == KeyCode::BackTab || mods.contains(KeyModifiers::SHIFT) =>
+            {
                 mods.remove(KeyModifiers::SHIFT);
                 KeyCode::BackTab
             }
@@ -234,6 +230,17 @@ impl Key {
                 },
             },
         };
+        // Shift only changes letters; elsewhere event normalization drops it, so
+        // `shift+1` would silently mean `1`.
+        if let KeyCode::Char(c) = code
+            && mods.contains(KeyModifiers::SHIFT)
+            && !(c.is_lowercase() || c.is_uppercase())
+        {
+            bail!(
+                "invalid key `{spec}`: shift only combines with letters and named keys; \
+                 write the shifted character instead, e.g. `!`"
+            );
+        }
         let key = Self::new(code, mods);
         let reserved = match key.code {
             KeyCode::Esc | KeyCode::Enter => key.mods.is_empty(),
@@ -272,7 +279,7 @@ impl Key {
             KeyCode::Char(' ') => label.push_str("Space"),
             KeyCode::Char(c) if !self.mods.is_empty() => label.extend(c.to_uppercase()),
             KeyCode::Char(c) => label.push(c),
-            KeyCode::F(n) => label.push_str(&format!("F{n}")),
+            KeyCode::F(n) => _ = write!(label, "F{n}"),
             KeyCode::Tab | KeyCode::BackTab => label.push_str("Tab"),
             KeyCode::Enter => label.push_str("Enter"),
             KeyCode::Esc => label.push_str("Esc"),
@@ -287,7 +294,7 @@ impl Key {
             KeyCode::Down => label.push('↓'),
             KeyCode::Left => label.push('←'),
             KeyCode::Right => label.push('→'),
-            code => label.push_str(&format!("{code:?}")),
+            code => _ = write!(label, "{code:?}"),
         }
         label
     }
@@ -297,6 +304,8 @@ impl Key {
 pub struct Keymap {
     /// Bindings indexed by `Action as usize`.
     bindings: Vec<Vec<Key>>,
+    /// `labels[a][i]` is the label of `bindings[a][i]`; kept in sync by `relabel`.
+    labels: Vec<Vec<String>>,
 }
 
 impl Default for Keymap {
@@ -311,7 +320,12 @@ impl Default for Keymap {
                     .collect()
             })
             .collect();
-        Self { bindings }
+        let mut keymap = Self {
+            bindings,
+            labels: Vec::new(),
+        };
+        keymap.relabel();
+        keymap
     }
 }
 
@@ -324,18 +338,21 @@ impl Keymap {
     }
 
     /// Labels of all bindings, e.g. `["s", "Ctrl+R", "Cmd+R"]`; empty if unbound.
-    pub fn labels(&self, action: Action) -> Vec<String> {
-        self.bindings[action as usize]
-            .iter()
-            .map(|key| key.label())
-            .collect()
+    pub fn labels(&self, action: Action) -> &[String] {
+        &self.labels[action as usize]
     }
 
     /// First label or "—" if unbound; for compact footers.
-    pub fn label(&self, action: Action) -> String {
-        self.bindings[action as usize]
-            .first()
-            .map_or_else(|| "—".to_string(), |key| key.label())
+    pub fn label(&self, action: Action) -> &str {
+        self.labels(action).first().map_or("—", String::as_str)
+    }
+
+    fn relabel(&mut self) {
+        self.labels = self
+            .bindings
+            .iter()
+            .map(|keys| keys.iter().map(|key| key.label()).collect())
+            .collect();
     }
 
     fn configure(&mut self, table: &toml::Table) -> anyhow::Result<()> {
@@ -393,6 +410,7 @@ impl Keymap {
         for (action, keys) in configured {
             self.bindings[action as usize] = keys;
         }
+        self.relabel();
         Ok(())
     }
 }
@@ -504,6 +522,7 @@ mod tests {
         // Other contexts keep their defaults.
         let keys = Config::parse("[keys]\nfirst_line = \"e\"\n").unwrap().keys;
         assert_eq!(keys.labels(Action::CommentEdit), ["e"]);
+        assert_eq!(keys.labels(Action::FirstLine), ["e"]);
     }
 
     #[test]
@@ -538,6 +557,33 @@ mod tests {
         }
         // Ctrl+Shift+C is not Ctrl+C.
         Config::parse("[keys]\nquit = \"ctrl+shift+c\"\n").unwrap();
+    }
+
+    #[test]
+    fn rejects_shift_with_non_letters() {
+        for spec in [
+            "shift+1",
+            "shift+=",
+            "shift+space",
+            "ctrl+shift+-",
+            "Shift+!",
+        ] {
+            let message = error(&format!("[keys]\nquit = \"{spec}\"\n"));
+            assert!(
+                message.contains(spec) && message.contains("shifted character"),
+                "{message}"
+            );
+        }
+        // Letters and named keys still take shift.
+        let keys = Config::parse("[keys]\nquit = [\"shift+tab\", \"alt+shift+q\", \"shift+F3\"]\n")
+            .unwrap()
+            .keys;
+        assert_eq!(
+            keys.labels(Action::Quit),
+            ["Shift+Tab", "Alt+Shift+Q", "Shift+F3"]
+        );
+        assert_eq!(normal(&keys, KeyCode::BackTab, NONE), Some(Action::Quit));
+        assert_eq!(normal(&keys, KeyCode::Tab, SHIFT), Some(Action::Quit));
     }
 
     #[test]
@@ -627,5 +673,6 @@ mod tests {
             .keys;
         assert_eq!(keys.labels(Action::Search), ["Ctrl+Shift+F"]);
         assert_eq!(keys.labels(Action::Stage), ["Ctrl++"]);
+        assert_eq!(keys.label(Action::Stage), "Ctrl++");
     }
 }

@@ -5,11 +5,11 @@ use crate::{
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy)]
-pub enum Action {
+pub enum Request {
     Symbols,
     Lookup(Lookup),
 }
-impl Action {
+impl Request {
     pub fn title(self) -> &'static str {
         match self {
             Self::Symbols => "Symbols",
@@ -40,7 +40,7 @@ impl Hover {
 }
 
 pub struct Peek {
-    pub action: Action,
+    pub action: Request,
     pub hover: Hover,
     pub side: usize,
     pub items: Vec<Location>,
@@ -50,17 +50,8 @@ pub struct Peek {
     pub expanded: bool,
 }
 impl Peek {
-    pub fn new(action: Action, side: usize, mut items: Vec<Location>, root: PathBuf) -> Self {
-        // Some servers return canonical /private/var paths for macOS temporary workspaces.
-        if let Ok(real) = root.canonicalize()
-            && real != root
-        {
-            for item in &mut items {
-                if let Ok(relative) = item.path.strip_prefix(&real) {
-                    item.path = root.join(relative);
-                }
-            }
-        }
+    /// `root` is canonical (see `Workspace::prepare`), like the paths servers return.
+    pub fn new(action: Request, side: usize, items: Vec<Location>, root: PathBuf) -> Self {
         let mut peek = Self {
             action,
             hover: Hover::Unavailable,
@@ -86,7 +77,7 @@ impl Peek {
                 .path
                 .metadata()
                 .ok()
-                .filter(|m| m.is_file() && m.len() <= 10 * 1024 * 1024)
+                .filter(|m| m.is_file() && m.len() <= crate::git::MAX_BYTES)
                 .and_then(|_| std::fs::read_to_string(&item.path).ok());
             self.source = Document::new(text);
         }

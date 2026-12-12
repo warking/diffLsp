@@ -1,16 +1,18 @@
+use crate::text::{self, width};
 use crate::{
-    app::{App, Modal},
+    app::{App, Input, Modal},
+    config::Action,
     git::Mode,
     lsp::Range,
-    review::Focus,
+    review::{Focus, Review},
 };
 use ratatui::{
     prelude::*,
-    widgets::{Block, Clear, Paragraph, Wrap},
+    widgets::{Block, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
 };
-use unicode_width::UnicodeWidthChar;
+use std::ops::RangeInclusive;
 mod feedback;
-pub(crate) mod help;
+pub mod help;
 
 const ACCENT: Color = Color::Rgb(114, 211, 235);
 const DIM: Color = Color::Rgb(126, 143, 165);
@@ -20,11 +22,14 @@ const GREEN: Color = Color::Rgb(126, 222, 165);
 const BAR: Color = Color::Rgb(31, 41, 56);
 const ACTIVE: Color = Color::Rgb(52, 76, 107);
 const HIT: Color = Color::Rgb(122, 85, 30);
+/// Search matches outside semantic ranges.
+const MATCH: Color = Color::Rgb(34, 103, 99);
 /// Bracket pair guides: unobtrusive by default, highlighted for the block holding the cursor.
 const GUIDE: Color = Color::Rgb(52, 62, 78);
 const GUIDE_ACTIVE: Color = Color::Rgb(229, 192, 123);
 /// Background for the bracket matching the one under the cursor.
 const PARTNER: Color = Color::Rgb(70, 84, 108);
+const CARET: Style = Style::new().bg(ACCENT).fg(Color::Black);
 
 fn panel(f: &mut Frame, area: Rect, title: &str, active: bool) -> Rect {
     let block = Block::bordered()
@@ -43,10 +48,42 @@ fn panel(f: &mut Frame, area: Rect, title: &str, active: bool) -> Rect {
     f.render_widget(block, area);
     inner
 }
+
+/// A `width` × `height` rect centered in `area`, clamped to it.
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let (width, height) = (width.min(area.width), height.min(area.height));
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
+}
+
+/// Clears and returns a popup of at most `max_w` × `max_h` centered in the
+/// frame, keeping a one-cell margin around it.
+fn popup(f: &mut Frame, max_w: u16, max_h: u16) -> Rect {
+    let area = f.area();
+    let rect = centered(
+        area,
+        area.width.saturating_sub(2).min(max_w),
+        area.height.saturating_sub(2).min(max_h),
+    );
+    f.render_widget(Clear, rect);
+    rect
+}
+
 fn top(row: usize, len: usize, height: usize) -> usize {
     row.saturating_sub(height / 2)
         .min(len.saturating_sub(height))
 }
+
+/// Horizontal scroll keeping the caret cell `margin` cells inside the right
+/// edge of a `visible`-cell row.
+fn hscroll(caret: usize, visible: u16, margin: u16) -> usize {
+    caret.saturating_sub(visible.saturating_sub(margin) as usize)
+}
+
 fn selected(on: bool) -> Style {
     if on {
         Style::new().bg(ACTIVE).fg(Color::White).bold()
@@ -66,11 +103,7 @@ fn files(f: &mut Frame, a: &App, area: Rect) {
         let Some(file) = a.files.get(start + i) else {
             break;
         };
-        let color = match file.status {
-            'D' => RED,
-            'A' | '?' => GREEN,
-            _ => Color::Yellow,
-        };
+        let color = status_color(file.status);
         let line = Line::from(vec![
             format!(" {} ", file.status).fg(color),
             file.path.as_str().into(),
@@ -80,10 +113,6 @@ fn files(f: &mut Frame, a: &App, area: Rect) {
             row,
         );
     }
-}
-
-fn width(c: char) -> usize {
-    if c == '\t' { 4 } else { c.width().unwrap_or(1) }
 }
 
 #[derive(Default)]
@@ -106,23 +135,43 @@ fn code(
     row: usize,
     mut paint: Paint<'_>,
 ) {
-    let mut x = 0;
-    let mut unit = 0;
+    let right = scroll + area.width as usize;
+    let buf = f.buffer_mut();
+    let (mut x, mut unit, mut chars) = (0, 0, 0);
+    // The last drawn cell, which zero-width chars (combining marks, ZWJ) join.
+    let mut last = None;
     let mut ranges = paint.ranges;
     let mut matches = line.match_indices(paint.search).peekable();
     for (i, (offset, c)) in line.char_indices().enumerate() {
+        chars = i + 1;
         let w = width(c);
-        if x >= scroll + area.width as usize {
+        if w == 0 {
+            if let Some(pos) = last {
+                let cell: &mut ratatui::buffer::Cell = &mut buf[pos];
+                if !c.is_control() {
+                    let symbol = format!("{}{c}", cell.symbol());
+                    cell.set_symbol(&symbol);
+                }
+                if Some(i) == cursor {
+                    cell.set_style(CARET);
+                }
+            }
+            unit += c.len_utf16();
+            continue;
+        }
+        if x >= right {
             break;
         }
-        if x >= scroll && x + w <= scroll + area.width as usize && w > 0 {
-            let cell = Rect::new(area.x + (x - scroll) as u16, area.y, w as u16, 1);
+        last = None;
+        if x >= scroll && x + w <= right {
+            // Later layers win: syntax, changed words, semantic ranges, search, caret.
+            let mut style = Style::new();
             if let Some(byte) = offset.checked_sub(paint.prefix) {
                 while paint.tokens.first().is_some_and(|token| token.end <= byte) {
                     paint.tokens = &paint.tokens[1..];
                 }
                 if let Some(token) = paint.tokens.first() {
-                    f.buffer_mut().set_style(cell, Style::new().fg(token.color));
+                    style = style.fg(token.color);
                 }
                 while paint.words.first().is_some_and(|word| word.end <= byte) {
                     paint.words = &paint.words[1..];
@@ -130,15 +179,15 @@ fn code(
                 if let Some(bg) = paint.word_bg
                     && paint.words.first().is_some_and(|word| word.start <= byte)
                 {
-                    f.buffer_mut().set_style(cell, Style::new().bg(bg));
+                    style = style.bg(bg);
                 }
             }
             while ranges.first().is_some_and(|r| r.end <= (row, unit)) {
                 ranges = &ranges[1..];
             }
-            if ranges.first().is_some_and(|r| r.start <= (row, unit)) {
-                f.buffer_mut()
-                    .set_style(cell, Style::new().bg(HIT).fg(Color::White).bold());
+            let hit = ranges.first().is_some_and(|r| r.start <= (row, unit));
+            if hit {
+                style = style.bg(HIT).fg(Color::White).bold();
             }
             if !paint.search.is_empty() {
                 while matches
@@ -148,24 +197,89 @@ fn code(
                     matches.next();
                 }
                 if matches.peek().is_some_and(|(at, _)| *at <= offset) {
-                    let mut style = Style::new().underlined();
-                    if !ranges.first().is_some_and(|r| r.start <= (row, unit)) {
-                        style = style.bg(Color::Rgb(34, 103, 99)).fg(Color::White);
+                    style = style.underlined();
+                    if !hit {
+                        style = style.bg(MATCH).fg(Color::White);
                     }
-                    f.buffer_mut().set_style(cell, style);
                 }
             }
             if Some(i) == cursor {
-                f.buffer_mut()
-                    .set_style(cell, Style::new().bg(ACCENT).fg(Color::Black));
+                style = style.patch(CARET);
             }
+            let pos = (area.x + (x - scroll) as u16, area.y);
+            let cell = &mut buf[pos];
+            cell.set_style(style);
             if !c.is_control() {
-                f.buffer_mut()[(cell.x, cell.y)].set_char(c);
+                cell.set_char(c);
+                last = Some(pos);
             }
         }
         x += w;
         unit += c.len_utf16();
     }
+    // A caret past the last char (or on an empty line) takes the next free cell.
+    if cursor.is_some_and(|cursor| cursor >= chars) && x >= scroll && x < right {
+        buf[(area.x + (x - scroll) as u16, area.y)].set_style(CARET);
+    }
+}
+
+/// A single-line text field scrolled to keep the caret visible. The caller
+/// sets the row's base style.
+fn field(f: &mut Frame, area: Rect, input: &Input) {
+    let before = &input.text[..input.cursor];
+    let scroll = hscroll(before.chars().map(width).sum(), area.width, 1);
+    let cursor = before.chars().count();
+    code(
+        f,
+        area,
+        &input.text,
+        scroll,
+        Some(cursor),
+        0,
+        Paint::default(),
+    );
+}
+
+/// Multi-line text wrapped at cell boundaries, scrolled to follow the caret
+/// (including right after a newline).
+fn editor(f: &mut Frame, area: Rect, input: &Input) {
+    if area.is_empty() {
+        return;
+    }
+    let (mut x, mut y) = (0usize, 0usize);
+    let mut caret = (0, 0);
+    let mut rows = vec![String::new()];
+    let end = std::iter::once((input.text.len(), ' '));
+    for (i, c) in input.text.char_indices().chain(end) {
+        let cw = width(c);
+        if x > 0 && x + cw > area.width as usize && c != '\n' {
+            rows.push(String::new());
+            x = 0;
+            y += 1;
+        }
+        if i == input.cursor {
+            caret = (x, y);
+        }
+        if c == '\n' {
+            rows.push(String::new());
+            x = 0;
+            y += 1;
+        } else {
+            if c == '\t' {
+                rows[y].extend(std::iter::repeat_n(' ', text::TAB_WIDTH));
+            } else if !c.is_control() {
+                rows[y].push(c);
+            }
+            x += cw;
+        }
+    }
+    let first = caret
+        .1
+        .saturating_sub(area.height.saturating_sub(1) as usize);
+    for (line, row) in rows.iter().skip(first).zip(area.rows()) {
+        f.render_widget(line.as_str().fg(TEXT), row);
+    }
+    f.buffer_mut()[(area.x + caret.0 as u16, area.y + (caret.1 - first) as u16)].set_style(CARET);
 }
 
 // Use the existing right border. First and last lines map to the ends of
@@ -207,6 +321,85 @@ fn minimap(
     }
 }
 
+/// Change, hunk and selection colors of patch row or source row `n`.
+fn row_style(
+    review: &Review,
+    focus: Focus,
+    n: usize,
+    line: &str,
+    selection: Option<&RangeInclusive<usize>>,
+) -> Style {
+    let style = Style::new().fg(TEXT);
+    if focus == Focus::Diff {
+        let mut style = if review.rows[n].change {
+            if line.starts_with('+') {
+                style.fg(GREEN).bg(Color::Rgb(21, 51, 43))
+            } else {
+                style.fg(RED).bg(Color::Rgb(61, 32, 42))
+            }
+        } else if line.starts_with("@@") {
+            style.fg(ACCENT)
+        } else if review.rows[n].hunk.is_none() {
+            style.fg(DIM)
+        } else {
+            style
+        };
+        if selection.is_some_and(|r| r.contains(&n)) {
+            style = style.bg(HIT);
+        }
+        style
+    } else {
+        let s = review.side(focus);
+        if review.patch_at(s, n).is_some_and(|p| review.rows[p].change) {
+            if s == 0 {
+                style.fg(RED).bg(Color::Rgb(52, 28, 38))
+            } else {
+                style.fg(GREEN).bg(Color::Rgb(20, 44, 38))
+            }
+        } else {
+            style
+        }
+    }
+}
+
+/// Syntax colors, changed words, semantic ranges and search matches of row `n`.
+fn row_paint<'a>(
+    a: &'a App,
+    focus: Focus,
+    n: usize,
+    selection: Option<&RangeInclusive<usize>>,
+) -> Paint<'a> {
+    let review = &a.review;
+    let diff = focus == Focus::Diff;
+    let source = a.focus == focus && !diff;
+    let mut paint = Paint {
+        ranges: if source { a.semantic.ranges(n) } else { &[] },
+        prefix: usize::from(diff),
+        search: if source { &a.search } else { "" },
+        ..Paint::default()
+    };
+    if let Some((side, row)) = review.source_row(focus, n) {
+        paint.tokens = review.syntax[side].tokens(row);
+        if !diff || !selection.is_some_and(|r| r.contains(&n)) {
+            paint.words = review.changed_words(side, row);
+            paint.word_bg = Some(if side == 0 {
+                Color::Rgb(106, 40, 54)
+            } else {
+                Color::Rgb(24, 83, 58)
+            });
+        }
+    }
+    paint
+}
+
+/// Bracket decorations shared by every row of a source pane.
+struct Overlay<'a> {
+    scroll: usize,
+    guides: Vec<&'a crate::brackets::Guide>,
+    active_pair: Option<crate::brackets::Pair>,
+    partner: Option<crate::brackets::Pos>,
+}
+
 fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
     let active = a.focus == focus;
     let review = &a.review;
@@ -238,77 +431,49 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
         minimap(f, inner, doc, hits, active);
     }
     let start = top(doc.row, doc.len(), inner.height as usize);
+    let end = (start + inner.height as usize).min(doc.len());
     let gutter = if diff {
         0
     } else {
         doc.len().ilog10() as u16 + 3
     };
-    let scroll = (doc
-        .cursor_line()
-        .chars()
-        .take(doc.col)
-        .map(width)
-        .sum::<usize>())
-    .saturating_sub(inner.width.saturating_sub(gutter + 4) as usize);
-    let end = (start + inner.height as usize).min(doc.len());
-    let brackets = &review.brackets[s];
-    let guides: Vec<_> = if diff {
-        Vec::new()
-    } else {
-        brackets.guides(start..end).collect()
-    };
-    let cursor = (doc.row, doc.col);
-    let (active_pair, partner) = if active && !diff {
-        (brackets.enclosing(cursor, true), brackets.partner(cursor))
-    } else {
-        (None, None)
-    };
-    for (i, mut rect) in inner.rows().enumerate() {
-        let n = start + i;
-        if n >= doc.len() {
-            break;
+    let caret = text::cells(doc.cursor_line(), doc.col);
+    let scroll = hscroll(caret, inner.width, gutter + 4);
+    let overlay = (!diff).then(|| {
+        let brackets = &review.brackets[s];
+        let cursor = (doc.row, doc.col);
+        Overlay {
+            scroll,
+            guides: brackets.guides(start..end).collect(),
+            active_pair: active.then(|| brackets.enclosing(cursor, true)).flatten(),
+            partner: active.then(|| brackets.partner(cursor)).flatten(),
         }
+    });
+    let selection = review.selected();
+    let marked = (active && !diff && a.comments.mark.is_some()).then(|| {
+        let (first, last) = a.comment_range();
+        first..=last
+    });
+    let path = &a.files[a.index].path;
+    let notes: Vec<RangeInclusive<usize>> = a
+        .comments
+        .items
+        .iter()
+        .filter(|note| note.side == focus && note.mode == a.mode && note.file == *path)
+        .map(|note| note.start..=note.end)
+        .collect();
+    for (n, mut rect) in (start..end).zip(inner.rows()) {
         let line = doc.line(n);
         let current = n == doc.row;
-        let mut style = Style::new().fg(TEXT);
-        if diff {
-            if review.rows[n].change {
-                style = if line.starts_with('+') {
-                    style.fg(GREEN).bg(Color::Rgb(21, 51, 43))
-                } else {
-                    style.fg(RED).bg(Color::Rgb(61, 32, 42))
-                };
-            } else if line.starts_with("@@") {
-                style = style.fg(ACCENT);
-            } else if review.rows[n].hunk.is_none() {
-                style = style.fg(DIM);
-            }
-            if review.selected().is_some_and(|r| r.contains(&n)) {
-                style = style.bg(HIT);
-            }
-        } else if review.patch_at(s, n).is_some_and(|p| review.rows[p].change) {
-            style = if s == 0 {
-                style.fg(RED).bg(Color::Rgb(52, 28, 38))
-            } else {
-                style.fg(GREEN).bg(Color::Rgb(20, 44, 38))
-            };
-        }
+        let mut style = row_style(review, focus, n, line, selection.as_ref());
         if current {
             style = style.bg(if active { ACTIVE } else { BAR });
         }
-        if active && !diff && a.comments.mark.is_some() {
-            let (first, last) = a.comment_range();
-            if (first..=last).contains(&n) {
-                style = style.bg(HIT);
-            }
+        if marked.as_ref().is_some_and(|r| r.contains(&n)) {
+            style = style.bg(HIT);
         }
         f.buffer_mut().set_style(rect, style);
-        if a.comments.items.iter().any(|note| {
-            note.side == focus
-                && (note.start..=note.end).contains(&n)
-                && note.mode == a.mode
-                && note.file == a.files[a.index].path
-        }) {
+        if notes.iter().any(|r| r.contains(&n)) {
             f.buffer_mut()[(inner.x - 1, rect.y)]
                 .set_char('●')
                 .set_fg(GREEN);
@@ -319,80 +484,35 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
             rect.x += gutter.min(rect.width);
             rect.width = rect.width.saturating_sub(gutter);
         }
-        let ranges = if active && !diff {
-            a.semantic.ranges(n)
-        } else {
-            &[]
-        };
-        let mut paint = Paint {
-            ranges,
-            prefix: usize::from(diff),
-            search: if active && !diff { &a.search } else { "" },
-            ..Paint::default()
-        };
-        if let Some((side, row)) = review.source_row(focus, n) {
-            paint.tokens = review.syntax[side].tokens(row);
-            if !diff || !review.selected().is_some_and(|r| r.contains(&n)) {
-                paint.words = review.changed_words(side, row);
-                paint.word_bg = Some(if side == 0 {
-                    Color::Rgb(106, 40, 54)
-                } else {
-                    Color::Rgb(24, 83, 58)
-                });
-            }
-        }
-        code(
-            f,
-            rect,
-            line,
-            scroll,
-            (current && active).then_some(doc.col),
-            n,
-            paint,
-        );
-        if !diff {
-            decorate(
-                f,
-                rect,
-                line,
-                n,
-                scroll,
-                &guides,
-                active_pair,
-                partner,
-                (current && active).then_some(doc.col),
-            );
+        let paint = row_paint(a, focus, n, selection.as_ref());
+        let cursor = (current && active).then_some(doc.col);
+        code(f, rect, line, scroll, cursor, n, paint);
+        if let Some(overlay) = &overlay {
+            decorate(f, rect, line, n, overlay, cursor.map(|_| caret));
         }
     }
 }
 
 /// Draws bracket pair guides in the leading whitespace of a source row (and
 /// across blank rows), the active guide last, then marks the matching bracket.
-#[allow(clippy::too_many_arguments)]
+/// Guides skip `caret`, the cursor's cell, where the caret is drawn.
 fn decorate(
     f: &mut Frame,
     rect: Rect,
     line: &str,
     row: usize,
-    scroll: usize,
-    guides: &[&crate::brackets::Guide],
-    active_pair: Option<crate::brackets::Pair>,
-    partner: Option<crate::brackets::Pos>,
-    cursor: Option<usize>,
+    overlay: &Overlay<'_>,
+    caret: Option<usize>,
 ) {
-    let cell_of = |chars: usize| line.chars().take(chars).map(width).sum::<usize>();
+    let scroll = overlay.scroll;
     let blank = line.trim().is_empty();
-    let indent: usize = line
-        .chars()
-        .take_while(|c| c.is_whitespace())
-        .map(width)
-        .sum();
-    let cursor_cell = cursor.map(cell_of);
+    // Same rule the guide columns were computed with, so they always line up.
+    let indent = text::indent(line.chars());
     let mut draw = |column: usize, color: Color| {
         if (column < indent || blank)
             && column >= scroll
             && column - scroll < rect.width as usize
-            && Some(column) != cursor_cell
+            && Some(column) != caret
         {
             f.buffer_mut()[(rect.x + (column - scroll) as u16, rect.y)]
                 .set_char('│')
@@ -400,8 +520,8 @@ fn decorate(
         }
     };
     let mut active = None;
-    for guide in guides.iter().filter(|g| g.lines.contains(&row)) {
-        if Some(guide.pair) == active_pair {
+    for guide in overlay.guides.iter().filter(|g| g.lines.contains(&row)) {
+        if Some(guide.pair) == overlay.active_pair {
             active = Some(guide.column);
         } else {
             draw(guide.column, GUIDE);
@@ -410,9 +530,9 @@ fn decorate(
     if let Some(column) = active {
         draw(column, GUIDE_ACTIVE);
     }
-    if let Some((partner_row, partner_col)) = partner
+    if let Some((partner_row, partner_col)) = overlay.partner
         && partner_row == row
-        && let Some(x) = cell_of(partner_col).checked_sub(scroll)
+        && let Some(x) = text::cells(line, partner_col).checked_sub(scroll)
         && x < rect.width as usize
     {
         f.buffer_mut()[(rect.x + x as u16, rect.y)]
@@ -433,14 +553,20 @@ fn summary_rows(
         Hover::Unavailable => return None,
         Hover::Loading => rows.push(SummaryRow::Docs("Loading symbol summary…".into())),
         Hover::Ready(summary, colors) => {
-            // Wrap long signatures by rendering the same line at successive offsets.
+            // Wrap long signatures by rendering the same line at successive
+            // offsets, breaking between chars so wide chars move down whole.
             // Code rows are indented by one cell, so each row holds width - 1 cells.
             let span = width.saturating_sub(1).max(1);
             for (k, line) in summary.code.lines().enumerate() {
                 let tokens = colors.get(k).map_or(&[][..], Vec::as_slice);
-                let cells: usize = line.chars().map(self::width).sum();
-                for part in 0..cells.div_ceil(span).max(1) {
-                    rows.push(SummaryRow::Code(line, tokens, part * span));
+                rows.push(SummaryRow::Code(line, tokens, 0));
+                let (mut x, mut start) = (0, 0);
+                for w in line.chars().map(self::width) {
+                    if x > start && x + w > start + span {
+                        rows.push(SummaryRow::Code(line, tokens, x));
+                        start = x;
+                    }
+                    x += w;
                 }
             }
             if !summary.docs.is_empty() {
@@ -448,7 +574,7 @@ fn summary_rows(
                     rows.push(SummaryRow::Docs(String::new()));
                 }
                 rows.extend(
-                    feedback::wrap(&summary.docs, width.saturating_sub(2))
+                    text::wrap(&summary.docs, width.saturating_sub(2), max + 1)
                         .into_iter()
                         .map(SummaryRow::Docs),
                 );
@@ -471,13 +597,36 @@ enum SummaryRow<'a> {
     Docs(String),
 }
 
+fn draw_summary(f: &mut Frame, area: Rect, rows: Vec<SummaryRow<'_>>) {
+    let mut area = area.rows();
+    if let Some(header) = area.next() {
+        f.render_widget(
+            Paragraph::new(" Summary".fg(Color::Yellow).bold()).bg(BAR),
+            header,
+        );
+    }
+    for (summary_row, mut row) in rows.into_iter().zip(area) {
+        match summary_row {
+            SummaryRow::Code(line, tokens, offset) => {
+                row.x += 1;
+                row.width = row.width.saturating_sub(1);
+                f.buffer_mut().set_style(row, Style::new().fg(TEXT));
+                let paint = Paint {
+                    tokens,
+                    ..Paint::default()
+                };
+                code(f, row, line, offset, None, 0, paint);
+            }
+            SummaryRow::Docs(text) => {
+                f.render_widget(Paragraph::new(format!(" {text}")).fg(TEXT), row);
+            }
+        }
+    }
+}
+
 fn peek(f: &mut Frame, p: &crate::navigation::Peek) {
-    let full = f.area();
-    let w = full.width.saturating_sub(2).min(110);
-    let h = full.height.saturating_sub(2).min(34);
-    let rect = Rect::new((full.width - w) / 2, (full.height - h) / 2, w, h);
-    f.render_widget(Clear, rect);
-    let revision = if p.side == 0 { "Previous" } else { "Current" };
+    let rect = popup(f, 110, 34);
+    let revision = crate::review::SIDE_NAMES[p.side];
     let title = format!(
         "{} · {revision} · {}/{}",
         p.action.title(),
@@ -509,30 +658,7 @@ fn peek(f: &mut Frame, p: &crate::navigation::Peek) {
     ])
     .areas(inner);
     if let Some(rows) = summary {
-        let mut area = about.rows();
-        if let Some(header) = area.next() {
-            f.render_widget(
-                Paragraph::new(" Summary".fg(Color::Yellow).bold()).bg(BAR),
-                header,
-            );
-        }
-        for (summary_row, mut row) in rows.into_iter().zip(area) {
-            match summary_row {
-                SummaryRow::Code(line, tokens, offset) => {
-                    row.x += 1;
-                    row.width = row.width.saturating_sub(1);
-                    f.buffer_mut().set_style(row, Style::new().fg(TEXT));
-                    let paint = Paint {
-                        tokens,
-                        ..Paint::default()
-                    };
-                    code(f, row, line, offset, None, 0, paint);
-                }
-                SummaryRow::Docs(text) => {
-                    f.render_widget(Paragraph::new(format!(" {text}")).fg(TEXT), row)
-                }
-            }
-        }
+        draw_summary(f, about, rows);
     }
     f.render_widget(
         Paragraph::new(" LINE :COL   FILE").bg(BAR).fg(DIM).bold(),
@@ -570,13 +696,7 @@ fn peek(f: &mut Frame, p: &crate::navigation::Peek) {
         return;
     }
     let first = top(doc.row, doc.len(), preview.height as usize);
-    let scroll = doc
-        .cursor_line()
-        .chars()
-        .take(doc.col)
-        .map(width)
-        .sum::<usize>()
-        .saturating_sub(preview.width.saturating_sub(16) as usize);
+    let scroll = hscroll(text::cells(doc.cursor_line(), doc.col), preview.width, 16);
     for (n, mut row) in (first..doc.len()).zip(preview.rows()) {
         let target = n == item.line;
         let bg = if target { BAR } else { Color::Reset };
@@ -598,23 +718,21 @@ fn peek(f: &mut Frame, p: &crate::navigation::Peek) {
         );
     }
 }
+
 /// Footer hints with the first configured key of each action; unbound actions are omitted.
-fn hint_bar(
-    keys: &crate::config::Keymap,
-    items: &[(Option<crate::config::Action>, &str)],
-) -> String {
+fn hint_bar(keys: &crate::config::Keymap, items: &[(Option<Action>, &str)]) -> String {
     let mut out = String::new();
     for &(action, text) in items {
         let label = match action {
-            Some(action) => match keys.labels(action).into_iter().next() {
-                Some(label) => label,
+            Some(action) => match keys.labels(action).first() {
+                Some(label) => label.as_str(),
                 None => continue,
             },
-            None => String::new(),
+            None => "",
         };
         out.push_str("  ");
         if !label.is_empty() {
-            out.push_str(&label);
+            out.push_str(label);
             out.push(' ');
         }
         out.push_str(text);
@@ -623,69 +741,167 @@ fn hint_bar(
     out
 }
 
-fn modal(f: &mut Frame, a: &App, m: &Modal) {
-    let full = f.area();
-    let w = full.width.saturating_sub(2).min(74);
-    let h = full.height.saturating_sub(2).min(match m {
-        Modal::Pick(_) => 18,
-        Modal::Help(scroll) => return help::draw(f, *scroll, &a.keys),
-        Modal::Peek(p) => return peek(f, p),
-        Modal::Comments(p) => return feedback::draw(f, a, p),
-        Modal::Search(_) | Modal::Line(_) => 4,
-        _ => 6,
-    });
-    let rect = Rect::new((full.width - w) / 2, (full.height - h) / 2, w, h);
-    f.render_widget(Clear, rect);
-    let (title, body) = match m {
-        Modal::Help(_) | Modal::Peek(_) | Modal::Comments(_) => unreachable!(),
-        Modal::Search(text) | Modal::Line(text) => {
-            let title = if matches!(m, Modal::Search(_)) {
-                "Find in file"
-            } else {
-                "Go to line"
-            };
-            let inner = panel(f, rect, title, true);
-            let mut rows = inner.rows();
-            if let Some(row) = rows.next() {
-                let input = Line::from(vec!["  ".into(), text.as_str().fg(TEXT), " ".bg(ACCENT)]);
-                let scroll = input.width().saturating_sub(row.width as usize) as u16;
-                f.render_widget(Paragraph::new(input).scroll((0, scroll)), row);
-            }
-            if let Some(row) = rows.next() {
-                f.render_widget("  Enter confirm    Esc cancel".fg(DIM), row);
-            }
-            return;
+/// A one-line prompt: the input with its caret, then the confirm/cancel hint.
+fn prompt(f: &mut Frame, title: &str, input: &Input) {
+    let rect = popup(f, 74, 4);
+    let inner = panel(f, rect, title, true);
+    let mut rows = inner.rows();
+    if let Some(mut row) = rows.next() {
+        f.buffer_mut().set_style(row, Style::new().fg(TEXT));
+        row.x += 2.min(row.width);
+        row.width = row.width.saturating_sub(2);
+        field(f, row, input);
+    }
+    if let Some(row) = rows.next() {
+        f.render_widget("  Enter confirm    Esc cancel".fg(DIM), row);
+    }
+}
+
+/// Sidebar and preview colour of a git status letter.
+fn status_color(status: char) -> Color {
+    match status {
+        'D' => RED,
+        'A' | '?' => GREEN,
+        'R' | 'C' => ACCENT,
+        _ => Color::Yellow,
+    }
+}
+
+/// Every row of a commit's details: message, author and date, then all files.
+fn commit_lines(c: &crate::git::Commit, width: usize) -> Vec<Line<'_>> {
+    let wrap_width = width.saturating_sub(2);
+    let mut lines = Vec::with_capacity(c.files.len() + 8);
+    for row in text::wrap(c.subject(), wrap_width, usize::MAX) {
+        lines.push(Line::from(format!(" {row}")).style(Style::new().fg(Color::White).bold()));
+    }
+    let body = c.message[c.subject().len()..].trim_start_matches(['\n', '\r']);
+    if !body.is_empty() {
+        lines.push(Line::default());
+        for row in text::wrap(body, wrap_width, usize::MAX) {
+            lines.push(Line::from(format!(" {row}")).fg(TEXT));
         }
-        Modal::Trust(_) => (
-            "Trust both revisions?",
-            "Language servers may run code from this repository and its history. Allow them for this session?  y yes  /  n no",
-        ),
-        Modal::Waiting(_, action) => (action.title(), "Waiting for language server…  Esc cancel"),
-        Modal::Commit(msg) => ("Commit staged · Enter confirm · Esc cancel", msg.as_str()),
-        Modal::Pick(p) => {
-            let inner = panel(f, rect, p.title, true);
-            let mut rows = inner.rows();
-            if let Some(row) = rows.next() {
-                f.render_widget(format!(" / {}_", p.query).fg(ACCENT), row);
-            }
-            let start = p
-                .selected
-                .saturating_sub(inner.height.saturating_sub(2) as usize);
-            let mut matches = p.matches().skip(start).peekable();
-            if matches.peek().is_none()
-                && let Some(row) = rows.next()
-            {
-                f.render_widget(" No matches".fg(DIM), row);
-            }
-            for (i, ((label, _), row)) in matches.zip(rows).enumerate() {
-                f.render_widget(
-                    Paragraph::new(label.as_str()).style(selected(start + i == p.selected)),
-                    row,
-                );
-            }
-            return;
-        }
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(vec![
+        " ".into(),
+        c.author.as_str().fg(GREEN),
+        format!("  {}", c.date).fg(DIM),
+    ]));
+    lines.push(Line::default());
+    lines.push(
+        Line::from(format!(" Files · {}", c.files.len()))
+            .style(Style::new().fg(Color::Yellow).bold()),
+    );
+    if c.files.is_empty() {
+        lines.push(Line::from(" No file changes").fg(DIM));
+    }
+    for change in &c.files {
+        lines.push(Line::from(vec![
+            format!(" {} ", change.status).fg(status_color(change.status)),
+            change.path.as_str().fg(TEXT),
+        ]));
+    }
+    lines
+}
+
+/// The selected commit beside the commit list, scrollable when focused. Records
+/// the scroll range in `details.extent` for the key handler.
+fn commit_details(
+    f: &mut Frame,
+    area: Rect,
+    commit: Option<&crate::git::Commit>,
+    details: &crate::app::Details,
+) {
+    let title = commit.map_or_else(|| "Commit".into(), |c| format!("Commit {}", c.short));
+    let inner = panel(f, area, &title, details.focused);
+    let [body, hint] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    let hint_text = if details.focused {
+        " ↑↓ PgUp PgDn Home End scroll   ←/Tab list   Enter open"
+    } else {
+        " →/Tab scroll message and files   Enter open"
     };
+    f.render_widget(Paragraph::new(hint_text).fg(ACCENT).bg(BAR), hint);
+    let Some(c) = commit else {
+        details.extent.set((0, 0));
+        return;
+    };
+    let lines = commit_lines(c, body.width as usize);
+    let visible = body.height as usize;
+    let max = lines.len().saturating_sub(visible);
+    details.extent.set((max, visible));
+    let scroll = details.scroll.min(max);
+    for (line, row) in lines.into_iter().skip(scroll).zip(body.rows()) {
+        f.render_widget(Paragraph::new(line), row);
+    }
+    if max > 0 {
+        let mut state = ScrollbarState::new(max).position(scroll);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .track_style(Style::new().fg(Color::Rgb(66, 82, 103)))
+                .thumb_style(Style::new().fg(ACCENT)),
+            area.inner(Margin::new(0, 1)),
+            &mut state,
+        );
+    }
+}
+
+/// Width of the commit list beside the details: hash, two spaces, "12 months ago".
+const COMMIT_LIST_WIDTH: u16 = 30;
+
+fn picker(f: &mut Frame, p: &crate::app::Picker) {
+    // The commit picker gets a wide popup: hash and age on the left, details on the right.
+    let commits = !p.commits.is_empty();
+    let rect = if commits {
+        popup(f, 140, 28)
+    } else {
+        popup(f, 74, 18)
+    };
+    let side = commits && rect.width >= COMMIT_LIST_WIDTH + 40;
+    p.details.shown.set(side);
+    let rect = if side {
+        let [list, details] =
+            Layout::horizontal([Constraint::Length(COMMIT_LIST_WIDTH), Constraint::Min(1)])
+                .areas(rect);
+        commit_details(f, details, p.commit(), &p.details);
+        list
+    } else {
+        rect
+    };
+    let inner = panel(f, rect, p.title, !(side && p.details.focused));
+    let mut rows = inner.rows();
+    if let Some(mut row) = rows.next() {
+        f.render_widget(" / ".fg(ACCENT), row);
+        f.buffer_mut().set_style(row, Style::new().fg(ACCENT));
+        row.x += 3.min(row.width);
+        row.width = row.width.saturating_sub(3);
+        field(f, row, &p.query);
+    }
+    let start = p
+        .selected
+        .saturating_sub(inner.height.saturating_sub(2) as usize);
+    let mut matches = p.matching().skip(start).peekable();
+    if matches.peek().is_none()
+        && let Some(row) = rows.next()
+    {
+        f.render_widget(" No matches".fg(DIM), row);
+    }
+    for (i, (item, row)) in matches.zip(rows).enumerate() {
+        let label = &p.items[item].0;
+        let style = selected(start + i == p.selected);
+        // Without room for the details panel, keep the subject in the row.
+        let line = match p.commits.get(item) {
+            Some(c) if !side => Line::from(format!("{label}  {}", c.subject())),
+            _ => Line::from(label.as_str()),
+        };
+        f.render_widget(Paragraph::new(line).style(style), row);
+    }
+}
+
+fn message(f: &mut Frame, title: &str, body: &str) {
+    let rect = popup(f, 74, 6);
     let inner = panel(f, rect, title, true);
     f.render_widget(
         Paragraph::new(body).wrap(Wrap { trim: false }).fg(TEXT),
@@ -693,11 +909,38 @@ fn modal(f: &mut Frame, a: &App, m: &Modal) {
     );
 }
 
+fn modal(f: &mut Frame, a: &App, m: &Modal) {
+    match m {
+        Modal::Help(scroll) => help::draw(f, *scroll, &a.keys),
+        Modal::Peek(p) => peek(f, p),
+        Modal::Comments(p) => feedback::draw(f, a, p),
+        Modal::Pick(p) => picker(f, p),
+        Modal::Search(input) => prompt(f, "Find in file", input),
+        Modal::Line(input) => prompt(f, "Go to line", input),
+        Modal::Commit(input) => {
+            let title = "Commit staged · Enter confirm · Esc cancel";
+            let rect = popup(f, 74, 6);
+            let inner = panel(f, rect, title, true);
+            editor(f, inner, input);
+        }
+        Modal::Trust(_) => message(
+            f,
+            "Trust both revisions?",
+            "Language servers may run code from this repository and its history. Allow them for this session?  y yes  /  n no",
+        ),
+        Modal::Waiting(_, request) => message(
+            f,
+            request.title(),
+            "Waiting for language server…  Esc cancel",
+        ),
+    }
+}
+
 fn diff_height(body: u16, show: bool) -> u16 {
     if show { (body / 3).max(4).min(body) } else { 0 }
 }
 
-pub(crate) fn half_page(height: u16, show_diff: bool, focus: Focus) -> isize {
+pub fn half_page(height: u16, show_diff: bool, focus: Focus) -> isize {
     let body = height.saturating_sub(3); // header, status, shortcuts
     let patch = diff_height(body, show_diff);
     let pane = if focus == Focus::Diff {
@@ -708,10 +951,20 @@ pub(crate) fn half_page(height: u16, show_diff: bool, focus: Focus) -> isize {
     (pane.saturating_sub(2) / 2).max(1) as isize
 }
 
+const VIEWS: [(Action, &str); 5] = [
+    (Action::Worktree, "Worktree"),
+    (Action::Staged, "Staged"),
+    (Action::Branches, "Branches"),
+    (Action::Commits, "Commits"),
+    (Action::Stashes, "Stashes"),
+];
+
 pub fn draw(f: &mut Frame, a: &App) {
     let area = f.area();
     if area.width < 42 || area.height < 11 {
-        f.render_widget("difflsp · enlarge terminal (42 × 11) · q quit", area);
+        let quit = a.keys.labels(Action::Quit).first();
+        let quit = quit.map_or_else(String::new, |key| format!(" · {key} quit"));
+        f.render_widget(format!("difflsp · enlarge terminal (42 × 11){quit}"), area);
         return;
     }
     let [header, body, status, keys] = Layout::vertical([
@@ -724,13 +977,14 @@ pub fn draw(f: &mut Frame, a: &App) {
     let (mode, old, new) = match &a.mode {
         Mode::Working => ("Worktree", "Index", "Disk"),
         Mode::Staged => ("Staged", "HEAD", "Index"),
-        Mode::Between(x, y) => ("Review", &x[..8], &y[..8]),
+        Mode::Between(x, y) => ("Review", crate::git::short(x), crate::git::short(y)),
     };
+    let views = VIEWS.map(|(action, name)| (Some(action), name));
     let title = Line::from(vec![
         " difflsp ".black().bg(ACCENT).bold(),
         format!("  {}  ", a.branch).fg(GREEN),
         mode.bold(),
-        "   1 Worktree   2 Staged   3 Branches   4 Commits   5 Stashes".fg(DIM),
+        format!(" {}", hint_bar(&a.keys, &views)).fg(DIM),
     ]);
     f.render_widget(Paragraph::new(title).bg(BAR).fg(TEXT), header);
     let sidebar = if (a.show_files && body.width >= 108) || a.focus == Focus::Files {
@@ -744,12 +998,17 @@ pub fn draw(f: &mut Frame, a: &App) {
         files(f, a, list);
     }
     if a.files.is_empty() {
-        f.render_widget(
-            Paragraph::new("\nNo changes in this comparison.\nChoose another view with 1–5.")
-                .centered()
-                .fg(DIM),
-            main,
-        );
+        let keys: Vec<&str> = VIEWS
+            .iter()
+            .filter_map(|&(action, _)| a.keys.labels(action).first().map(String::as_str))
+            .collect();
+        let mut text = String::from("\nNo changes in this comparison.");
+        if !keys.is_empty() {
+            text += "\nChoose another view with ";
+            text += &keys.join(" ");
+            text.push('.');
+        }
+        f.render_widget(Paragraph::new(text).centered().fg(DIM), main);
     } else {
         let diff_height = diff_height(main.height, a.show_diff);
         let [sources, patch] =
@@ -759,8 +1018,9 @@ pub fn draw(f: &mut Frame, a: &App) {
             Constraint::Ratio((100 - a.split).into(), 100),
         ])
         .areas(sources);
-        pane(f, a, left, Focus::Old, &format!("Previous · {old}"));
-        pane(f, a, right, Focus::New, &format!("Current · {new}"));
+        let [previous, current] = crate::review::SIDE_NAMES;
+        pane(f, a, left, Focus::Old, &format!("{previous} · {old}"));
+        pane(f, a, right, Focus::New, &format!("{current} · {new}"));
         if a.show_diff {
             pane(f, a, patch, Focus::Diff, "Diff");
         }
@@ -782,48 +1042,130 @@ pub fn draw(f: &mut Frame, a: &App) {
             .bg(BAR),
         status,
     );
-    use crate::config::Action as K;
-    let hints = if a.comments.mark.is_some() || a.review.mark.is_some() {
+    f.render_widget(hints(a).fg(ACCENT), keys);
+    if let Some(m) = &a.modal {
+        modal(f, a, m);
+    }
+}
+
+/// The footer: shortcuts for the selection, the file list, or source panes.
+fn hints(a: &App) -> String {
+    if a.comments.mark.is_some() || a.review.mark.is_some() {
         hint_bar(
             &a.keys,
             &[
-                (Some(K::Comment), "comment on selection"),
+                (Some(Action::Comment), "comment on selection"),
                 (None, "Esc clear"),
-                (Some(K::Comments), "comments"),
-                (Some(K::Help), "keys"),
+                (Some(Action::Comments), "comments"),
+                (Some(Action::Help), "keys"),
             ],
         )
     } else if a.focus == Focus::Files {
         hint_bar(
             &a.keys,
             &[
-                (Some(K::Help), "keys"),
-                (Some(K::Comments), "comments"),
+                (Some(Action::Help), "keys"),
+                (Some(Action::Comments), "comments"),
                 (None, "Enter read"),
-                (Some(K::FindFile), "find"),
-                (Some(K::Stage), "stage/unstage"),
-                (Some(K::ToggleDiff), "diff"),
-                (Some(K::Quit), "quit"),
+                (Some(Action::FindFile), "find"),
+                (Some(Action::Stage), "stage/unstage"),
+                (Some(Action::ToggleDiff), "diff"),
+                (Some(Action::Quit), "quit"),
             ],
         )
     } else {
         hint_bar(
             &a.keys,
             &[
-                (Some(K::Help), "keys"),
-                (Some(K::Select), "select"),
-                (Some(K::Comment), "comment"),
-                (Some(K::Comments), "comments"),
-                (Some(K::Search), "find"),
-                (Some(K::GotoLine), "line"),
-                (Some(K::Symbols), "symbols"),
-                (Some(K::PeekDefinition), "peek"),
-                (Some(K::References), "refs"),
+                (Some(Action::Help), "keys"),
+                (Some(Action::Select), "select"),
+                (Some(Action::Comment), "comment"),
+                (Some(Action::Comments), "comments"),
+                (Some(Action::Search), "find"),
+                (Some(Action::GotoLine), "line"),
+                (Some(Action::Symbols), "symbols"),
+                (Some(Action::PeekDefinition), "peek"),
+                (Some(Action::References), "refs"),
             ],
         )
-    };
-    f.render_widget(hints.fg(ACCENT), keys);
-    if let Some(m) = &a.modal {
-        modal(f, a, m);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    /// Renders `line` into a 6-cell row and returns each cell's symbol and background.
+    fn render(line: &str, cursor: Option<usize>) -> Vec<(String, Option<Color>)> {
+        let mut terminal = Terminal::new(TestBackend::new(6, 1)).unwrap();
+        let frame = terminal
+            .draw(|f| code(f, f.area(), line, 0, cursor, 0, Paint::default()))
+            .unwrap();
+        frame
+            .buffer
+            .content
+            .iter()
+            .map(|cell| {
+                (
+                    cell.symbol().to_string(),
+                    Some(cell.bg).filter(|bg| *bg != Color::Reset),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn caret_shows_on_empty_lines_and_past_the_end() {
+        assert_eq!(render("", Some(0))[0].1, Some(ACCENT));
+        let cells = render("ab", Some(2));
+        assert_eq!(cells[2].1, Some(ACCENT));
+        assert_eq!(cells[1].1, None);
+        // Scrolled-off or out-of-row carets draw nothing.
+        assert!(
+            render("abcdef", Some(6))
+                .iter()
+                .all(|cell| cell.1.is_none())
+        );
+    }
+
+    #[test]
+    fn zero_width_chars_join_the_previous_cell() {
+        let cells = render("e\u{301}x", None);
+        assert_eq!(cells[0].0, "e\u{301}");
+        assert_eq!(cells[1].0, "x");
+        // A caret on the combining mark lands on the char it modifies.
+        assert_eq!(render("e\u{301}x", Some(1))[0].1, Some(ACCENT));
+    }
+
+    #[test]
+    fn signature_rows_break_between_chars() {
+        let summary = crate::lsp::Summary {
+            code: "ab中cd".into(),
+            docs: String::new(),
+        };
+        let hover = crate::navigation::Hover::Ready(summary, Vec::new());
+        // Width 4 holds 3 cells per code row: "ab" then "中c" then "d".
+        let offsets: Vec<usize> = summary_rows(&hover, 4, 10)
+            .unwrap()
+            .into_iter()
+            .map(|row| match row {
+                SummaryRow::Code(_, _, offset) => offset,
+                SummaryRow::Docs(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(offsets, [0, 2, 5]);
+    }
+
+    #[test]
+    fn editor_caret_follows_newlines() {
+        let mut terminal = Terminal::new(TestBackend::new(4, 2)).unwrap();
+        let input = Input {
+            text: "ab\n".into(),
+            cursor: 3,
+        };
+        let frame = terminal.draw(|f| editor(f, f.area(), &input)).unwrap();
+        assert_eq!(frame.buffer[(0, 1)].bg, ACCENT);
+        assert_eq!(frame.buffer[(2, 0)].bg, Color::Reset);
     }
 }

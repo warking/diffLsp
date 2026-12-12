@@ -7,6 +7,7 @@ mod lsp;
 mod navigation;
 mod review;
 mod semantic;
+mod text;
 mod ui;
 mod workspace;
 
@@ -61,29 +62,48 @@ fn main() -> Result<()> {
     let mode = match (staged, revisions.as_slice()) {
         (true, []) => Mode::Staged,
         (false, []) => Mode::Working,
-        (false, [base, tip]) => app::between(&repo, base, tip)?,
+        (false, [base, tip]) => repo.between(base, tip)?,
         _ => bail!(USAGE),
     };
     // Load before entering the alternate screen so a config error prints normally.
     let config = config::Config::load()?;
     let mut app = app::App::new(repo, mode, show_diff, trust, config.keys)?;
+    // try_init's panic hook restores the screen; this guard's Drop also runs
+    // while unwinding, so the shell gets its keyboard and paste modes back.
     let mut terminal = ratatui::try_init()?;
-    // Kitty disambiguation makes Super+R distinguishable from plain 'r'.
-    let enhanced = execute!(
-        io::stdout(),
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    )
-    .is_ok();
-    let paste = execute!(io::stdout(), event::EnableBracketedPaste).is_ok();
-    let result = run(&mut terminal, &mut app);
-    if paste {
-        let _ = execute!(io::stdout(), event::DisableBracketedPaste);
+    let _modes = Modes::enable();
+    run(&mut terminal, &mut app)
+}
+
+/// Terminal input modes, disabled again on drop (normal exit or panic).
+struct Modes {
+    enhanced: bool,
+    paste: bool,
+}
+
+impl Modes {
+    fn enable() -> Self {
+        // Kitty disambiguation makes Super+R distinguishable from plain 'r'.
+        let enhanced = execute!(
+            io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok();
+        let paste = execute!(io::stdout(), event::EnableBracketedPaste).is_ok();
+        Self { enhanced, paste }
     }
-    if enhanced {
-        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+}
+
+impl Drop for Modes {
+    fn drop(&mut self) {
+        if self.paste {
+            let _ = execute!(io::stdout(), event::DisableBracketedPaste);
+        }
+        if self.enhanced {
+            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        }
+        ratatui::restore();
     }
-    ratatui::restore();
-    result
 }
 
 fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App) -> Result<()> {

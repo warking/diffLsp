@@ -1,32 +1,55 @@
 //! The npm TypeScript SDK speaks tsserver, not JSON-RPC. Input is one JSON
 //! request per line. Responses use the same Content-Length framing as LSP.
-use super::{Location, Lookup, Query, Range, Summary, Symbol, sorted_locations};
+use super::{Location, Lookup, Query, Range, Reply, Request, Summary, Symbol, sorted_locations};
+use anyhow::anyhow;
 use serde_json::{Value, json};
 use std::{borrow::Cow, path::Path};
 
+/// Request 1: replies to later requests use wire IDs from 2 on.
+pub(super) fn open(file: &Path, text: &str) -> Value {
+    json!({"seq":1,"type":"request","command":"open","arguments":{"file":file,"fileContent":text}})
+}
+
 pub(super) fn query(id: u64, query: Query, file: &Path) -> Value {
-    let (command, arguments) = match query {
-        Query::Symbols => ("navtree", json!({"file":file})),
-        Query::Highlights(line, column) => (
-            "documentHighlights",
-            json!({"file":file,"filesToSearch":[file],"line":line+1,"offset":column+1}),
-        ),
-        Query::Hover(line, column) => (
-            "quickinfo",
-            json!({"file":file,"line":line+1,"offset":column+1}),
-        ),
-        Query::Lookup(kind, line, column) => {
-            let command = match kind {
-                Lookup::Definition => "definition",
-                Lookup::References => "references",
-            };
-            (
-                command,
-                json!({"file":file,"line":line+1,"offset":column+1}),
-            )
+    let mut arguments = json!({"file":file});
+    if let Query::Highlights(line, column)
+    | Query::Lookup(_, line, column)
+    | Query::Hover(line, column) = query
+    {
+        arguments["line"] = (line + 1).into();
+        arguments["offset"] = (column + 1).into();
+    }
+    let command = match query {
+        Query::Symbols => "navtree",
+        Query::Highlights(..) => {
+            arguments["filesToSearch"] = json!([file]);
+            "documentHighlights"
         }
+        Query::Hover(..) => "quickinfo",
+        Query::Lookup(Lookup::Definition, ..) => "definition",
+        Query::Lookup(Lookup::References, ..) => "references",
     };
     json!({"seq":id,"type":"request","command":command,"arguments":arguments})
+}
+
+/// Decodes the response to `request` about `file`.
+pub(super) fn reply(request: Request, message: &Value, file: &Path) -> Reply {
+    let id = request.id;
+    if message["success"] != true {
+        // quickinfo fails with "No content available" when there is nothing to show.
+        if let Query::Hover(..) = request.query {
+            return Reply::Hover(id, Ok(None));
+        }
+        let reason = message["message"].as_str().unwrap_or("request failed");
+        return request.error(anyhow!("tsserver: {reason}"));
+    }
+    let body = &message["body"];
+    match request.query {
+        Query::Highlights(..) => Reply::Highlights(id, Ok(ranges(body, file))),
+        Query::Symbols => Reply::Symbols(id, Ok(symbols(body))),
+        Query::Lookup(kind, ..) => Reply::Locations(id, Ok(locations(body, kind))),
+        Query::Hover(..) => Reply::Hover(id, Ok(summary(body))),
+    }
 }
 
 fn position(pos: &Value) -> Option<(usize, usize)> {
@@ -34,7 +57,7 @@ fn position(pos: &Value) -> Option<(usize, usize)> {
     Some((index("line")?, index("offset")?))
 }
 
-pub(super) fn locations(body: &Value, kind: Lookup) -> Vec<Location> {
+fn locations(body: &Value, kind: Lookup) -> Vec<Location> {
     let spans = match kind {
         Lookup::Definition => body,
         Lookup::References => &body["refs"],
@@ -53,7 +76,7 @@ pub(super) fn locations(body: &Value, kind: Lookup) -> Vec<Location> {
     }))
 }
 
-pub(super) fn ranges(body: &Value, file: &Path) -> Vec<Range> {
+fn ranges(body: &Value, file: &Path) -> Vec<Range> {
     body.as_array()
         .into_iter()
         .flatten()
@@ -76,7 +99,7 @@ fn display(value: &Value) -> Cow<'_, str> {
     }
 }
 
-pub(super) fn summary(body: &Value) -> Option<Summary> {
+fn summary(body: &Value) -> Option<Summary> {
     let code = body["displayString"].as_str().unwrap_or_default().trim();
     let mut docs = display(&body["documentation"]).trim().to_owned();
     let mut separator = "\n\n";
@@ -103,19 +126,29 @@ pub(super) fn summary(body: &Value) -> Option<Summary> {
     })
 }
 
-pub(super) fn symbols(tree: &Value) -> Vec<Symbol> {
+/// The navtree kinds offered as symbols.
+const KINDS: &[&str] = &[
+    "class",
+    "method",
+    "constructor",
+    "enum",
+    "interface",
+    "function",
+    "local function",
+];
+
+fn symbols(tree: &Value) -> Vec<Symbol> {
     fn visit(node: &Value, out: &mut Vec<Symbol>) {
-        if let Some(
-            kind @ ("class" | "method" | "constructor" | "enum" | "interface" | "function"
-            | "local function"),
-        ) = node["kind"].as_str()
+        if let Some(kind) = node["kind"]
+            .as_str()
+            .and_then(|kind| KINDS.iter().copied().find(|k| *k == kind))
             && let Some(name) = node["text"].as_str()
             && let Some((line, column)) = position(&node["nameSpan"]["start"])
                 .or_else(|| position(&node["spans"][0]["start"]))
         {
             out.push(Symbol {
                 name: name.into(),
-                kind: kind.into(),
+                kind,
                 line,
                 column,
             });
@@ -189,6 +222,39 @@ mod tests {
             None
         );
         assert_eq!(summary(&Value::Null), None);
+    }
+
+    #[test]
+    fn failures_report_the_message_text_and_hover_failures_are_empty() {
+        let file = Path::new("/w/a.ts");
+        let request = |query| Request {
+            id: 4,
+            query,
+            generation: 1,
+        };
+        let failed = json!({"type":"response","success":false,"message":"No project."});
+        let symbols = request(Query::Symbols);
+        let Reply::Symbols(4, Err(e)) = reply(symbols, &failed, file) else {
+            panic!()
+        };
+        assert_eq!(format!("{e:#}"), "tsserver: No project.");
+        let Reply::Symbols(4, Err(e)) = reply(symbols, &json!({"success":false}), file) else {
+            panic!()
+        };
+        assert_eq!(format!("{e:#}"), "tsserver: request failed");
+        let hover = request(Query::Hover(0, 0));
+        assert!(matches!(
+            reply(hover, &failed, file),
+            Reply::Hover(4, Ok(None))
+        ));
+        let spans = json!([{"file":file,"highlightSpans":[
+            {"start":{"line":1,"offset":1},"end":{"line":1,"offset":4}}]}]);
+        let ok = json!({"success":true,"body":spans});
+        let Reply::Highlights(4, Ok(ranges)) = reply(request(Query::Highlights(0, 0)), &ok, file)
+        else {
+            panic!()
+        };
+        assert_eq!(ranges.len(), 1);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::{git::short, review::SIDE_NAMES};
 use std::{
     fmt::Write as _,
     io::Write as _,
@@ -30,8 +31,9 @@ pub enum Panel {
     Delete(usize),
     Edit {
         index: Option<usize>,
-        text: String,
-        cursor: usize,
+        input: Input,
+        /// Where the comment applies, computed when the editor opens.
+        location: String,
     },
     Quit,
 }
@@ -49,7 +51,7 @@ impl Comment {
         match &self.mode {
             Mode::Working => "Index → Worktree".into(),
             Mode::Staged => "HEAD → Index".into(),
-            Mode::Between(a, b) => format!("{} → {}", &a[..8], &b[..8]),
+            Mode::Between(a, b) => format!("{} → {}", short(a), short(b)),
         }
     }
 }
@@ -112,16 +114,16 @@ impl App {
         let label = |action| self.keys.label(action);
         format!(
             "↑↓ select  Enter jump  {} edit  {} delete  {} copy all  Esc close",
-            label(Key::CommentEdit),
-            label(Key::CommentDelete),
-            label(Key::CommentCopy),
+            label(Action::CommentEdit),
+            label(Action::CommentDelete),
+            label(Action::CommentCopy),
         )
     }
     pub fn quit_prompt(&self) -> String {
         format!(
             "Comments only live in this session.\n{} review and copy · {} discard and quit · Esc cancel",
-            self.keys.label(Key::Comments),
-            self.keys.label(Key::Quit),
+            self.keys.label(Action::Comments),
+            self.keys.label(Action::Quit),
         )
     }
 }
@@ -129,12 +131,12 @@ impl App {
 impl App {
     pub fn comment_range(&self) -> (usize, usize) {
         let r = &self.review;
-        let (row, mark) = if self.focus == Focus::Diff {
-            (r.patch.row, r.mark)
-        } else {
-            (r.docs[r.side(self.focus)].row, self.comments.mark)
-        };
-        let anchor = mark.unwrap_or(row);
+        if self.focus == Focus::Diff {
+            let row = r.patch.row;
+            return r.selected().map_or((row, row), |s| (*s.start(), *s.end()));
+        }
+        let row = r.docs[r.side(self.focus)].row;
+        let anchor = self.comments.mark.unwrap_or(row);
         (anchor.min(row), anchor.max(row))
     }
     pub fn comment_location(&self) -> Result<String> {
@@ -144,7 +146,8 @@ impl App {
         if self.focus == Focus::Diff {
             let rows = r.rows.get(start..=end).context("No diff selected")?;
             let mut loc = String::new();
-            for (s, name, path) in [(0, "Previous", &file.old_path), (1, "Current", &file.path)] {
+            for (s, name) in SIDE_NAMES.into_iter().enumerate() {
+                let path = file.side_path(s);
                 let mut numbers = rows.iter().filter_map(|row| row.lines[s]);
                 if let Some(first) = numbers.next() {
                     if !loc.is_empty() {
@@ -165,15 +168,15 @@ impl App {
             self.focus != Focus::Files && end < r.docs[r.side(self.focus)].len(),
             "Focus a source or diff line first"
         );
-        let (name, path) = if self.focus == Focus::Old {
-            ("Previous", &file.old_path)
-        } else {
-            ("Current", &file.path)
-        };
-        Ok(format!("{path}:{} {name}", lines(start, end)))
+        let s = r.side(self.focus);
+        Ok(format!(
+            "{}:{} {}",
+            file.side_path(s),
+            lines(start, end),
+            SIDE_NAMES[s]
+        ))
     }
-    fn save_comment(&mut self, text: String) -> Result<()> {
-        let location = self.comment_location()?;
+    fn save_comment(&mut self, text: String, location: String) -> Result<()> {
         let (start, end) = self.comment_range();
         let r = &self.review;
         let doc = if self.focus == Focus::Diff {
@@ -205,9 +208,11 @@ impl App {
             numbers,
             text,
         });
-        self.review.mark = None;
-        self.comments.mark = None;
-        self.notice = "Comment saved · C review comments".into();
+        self.clear_marks();
+        self.notice = format!(
+            "Comment saved · {} review comments",
+            self.keys.label(Action::Comments)
+        );
         Ok(())
     }
     fn jump_comment(&mut self, i: usize) -> Result<()> {
@@ -220,18 +225,14 @@ impl App {
             .iter()
             .position(|f| f.path == n.file)
             .context("File no longer in comparison; comment retained")?;
-        if index != self.index {
-            self.index = index;
-            self.load();
-        }
+        self.open_file(index);
+        self.clear_marks();
         let n = &self.comments.items[i];
         self.focus = n.side;
-        self.comments.mark = None;
-        self.review.mark = None;
         let r = &mut self.review;
         let doc = if self.focus == Focus::Diff {
             self.show_diff = true;
-            r.from_patch_row(n.start);
+            r.goto_patch(n.start, 0);
             &r.patch
         } else {
             let s = r.side(n.side);
@@ -250,18 +251,16 @@ impl App {
         self.modal = None;
         Ok(())
     }
-    pub(super) fn comment_key(&mut self, event: KeyEvent) -> Result<bool> {
-        let Some(Modal::Comments(panel)) = self.modal.take() else {
-            unreachable!()
-        };
+    /// Handles a key for the (taken) comment panel; returns whether to quit.
+    pub(super) fn comment_key(&mut self, panel: Panel, event: &KeyEvent) -> Result<bool> {
         let key = event.code;
         let count = self.comments.items.len();
-        let normal = self.keys.action(config::Context::Normal, &event);
-        let list = self.keys.action(config::Context::Comments, &event);
+        let normal = self.keys.action(config::Context::Normal, event);
+        let list = self.keys.action(config::Context::Comments, event);
         let next = match panel {
             Panel::Quit => match normal {
-                Some(Key::Quit) => return Ok(true),
-                Some(Key::Comments) => Panel::List(0),
+                Some(Action::Quit) => return Ok(true),
+                Some(Action::Comments) => Panel::List(0),
                 _ => return Ok(false),
             },
             Panel::Delete(i) => {
@@ -274,24 +273,24 @@ impl App {
             // List actions win over the normal-mode keys used for browsing and closing.
             Panel::List(i) => match (key, list, normal) {
                 (_, Some(_), _) if count == 0 => Panel::List(0),
-                (_, Some(Key::CommentDelete), _) => Panel::Delete(i),
-                (_, Some(Key::CommentEdit), _) => {
-                    let text = self.comments.items[i].text.clone();
+                (_, Some(Action::CommentDelete), _) => Panel::Delete(i),
+                (_, Some(Action::CommentEdit), _) => {
+                    let n = &self.comments.items[i];
                     Panel::Edit {
                         index: Some(i),
-                        cursor: text.len(),
-                        text,
+                        input: Input::new(n.text.clone()),
+                        location: n.location.clone(),
                     }
                 }
-                (_, Some(Key::CommentCopy), _) => {
+                (_, Some(Action::CommentCopy), _) => {
                     self.modal = Some(Modal::Comments(Panel::List(i)));
                     self.comments.copy()?;
                     self.notice = format!("Copied {count} review comments for agent");
                     return Ok(false);
                 }
-                (Esc, ..) | (_, _, Some(Key::Comments | Key::Quit)) => return Ok(false),
-                (Up, ..) | (_, _, Some(Key::Up)) => Panel::List(i.saturating_sub(1)),
-                (Down, ..) | (_, _, Some(Key::Down)) => {
+                (Esc, ..) | (_, _, Some(Action::Comments | Action::Quit)) => return Ok(false),
+                (Up, ..) | (_, _, Some(Action::Up)) => Panel::List(i.saturating_sub(1)),
+                (Down, ..) | (_, _, Some(Action::Down)) => {
                     Panel::List((i + 1).min(count.saturating_sub(1)))
                 }
                 (Enter, ..) if count > 0 => {
@@ -303,56 +302,34 @@ impl App {
             },
             Panel::Edit {
                 index,
-                mut text,
-                mut cursor,
+                mut input,
+                location,
             } => {
-                let prev = || {
-                    text[..cursor]
-                        .char_indices()
-                        .next_back()
-                        .map_or(0, |(i, _)| i)
-                };
                 match key {
                     Esc => {
                         self.modal = index.map(|i| Modal::Comments(Panel::List(i)));
                         return Ok(false);
                     }
-                    Enter if !text.trim().is_empty() => {
+                    Enter if !input.text.trim().is_empty() => {
                         if let Some(i) = index {
-                            self.comments.items[i].text = text;
+                            self.comments.items[i].text = input.text;
                             self.modal = Some(Modal::Comments(Panel::List(i)));
                         } else {
-                            self.save_comment(text)?;
+                            self.save_comment(input.text, location)?;
                         }
                         self.comments.dirty = true;
                         return Ok(false);
                     }
                     Enter => self.notice = "Enter a comment before saving".into(),
-                    Left => cursor = prev(),
-                    Right => cursor += text[cursor..].chars().next().map_or(0, char::len_utf8),
-                    Home => cursor = 0,
-                    End => cursor = text.len(),
-                    Backspace if cursor > 0 => {
-                        cursor = prev();
-                        text.remove(cursor);
+                    Char('n') if event.modifiers.contains(Mod::CONTROL) => input.paste("\n"),
+                    _ => {
+                        input.key(event);
                     }
-                    Delete if cursor < text.len() => {
-                        text.remove(cursor);
-                    }
-                    Char('n') if event.modifiers.contains(Mod::CONTROL) => {
-                        text.insert(cursor, '\n');
-                        cursor += 1;
-                    }
-                    Char(c) if !event.modifiers.contains(Mod::CONTROL) => {
-                        text.insert(cursor, c);
-                        cursor += c.len_utf8();
-                    }
-                    _ => {}
                 }
                 Panel::Edit {
                     index,
-                    text,
-                    cursor,
+                    input,
+                    location,
                 }
             }
         };
@@ -360,18 +337,32 @@ impl App {
         Ok(false)
     }
     pub fn paste(&mut self, text: &str) {
-        if let Some(Modal::Comments(Panel::Edit {
-            text: body, cursor, ..
-        })) = &mut self.modal
-        {
-            let clean = text.replace("\r\n", "\n").replace('\r', "\n");
-            body.insert_str(*cursor, &clean);
-            *cursor += clean.len();
-        } else if let Some(Modal::Search(s) | Modal::Commit(s) | Modal::Line(s)) = &mut self.modal {
-            s.push_str(text.trim_end());
-        } else if let Some(Modal::Pick(p)) = &mut self.modal {
-            p.query.push_str(text.trim_end());
-            p.selected = 0;
+        match &mut self.modal {
+            Some(Modal::Comments(Panel::Edit { input, .. })) => {
+                input.paste(&text.replace("\r\n", "\n").replace('\r', "\n"))
+            }
+            Some(Modal::Search(input) | Modal::Commit(input)) => input.paste(text.trim_end()),
+            Some(Modal::Line(input)) => input.paste(&digits(text)),
+            Some(Modal::Pick(p)) => {
+                p.query.paste(text.trim_end());
+                p.selected = 0;
+            }
+            _ => {}
         }
+    }
+}
+
+/// The ASCII digits of `text`, for the line-number field.
+fn digits(text: &str) -> String {
+    text.chars().filter(char::is_ascii_digit).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::digits;
+
+    #[test]
+    fn line_paste_keeps_only_digits() {
+        assert_eq!(digits(" 12a3\n"), "123");
     }
 }

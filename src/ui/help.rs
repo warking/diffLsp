@@ -143,18 +143,20 @@ const GROUPS: &[(&str, &[Entry])] = &[
         &[
             (&[Fixed("↑ ↓")], "Select a result"),
             (&[Fixed("Enter")], "Open selected result"),
+            (&[Fixed("Tab → ←")], "Commit list / details"),
             (&[Fixed("Esc")], "Close picker or results"),
         ],
     ),
 ];
 
-/// A help group resolved against the keymap; rows whose actions are all unbound are dropped.
-struct Group {
+/// A help group resolved against the keymap; rows whose actions are all unbound
+/// are dropped, and so are groups left without rows.
+struct Group<'k> {
     title: &'static str,
-    rows: Vec<(Vec<String>, &'static str)>,
+    rows: Vec<(Vec<&'k str>, &'static str)>,
 }
 
-fn groups(keys: &Keymap) -> Vec<Group> {
+fn groups(keys: &Keymap) -> Vec<Group<'_>> {
     GROUPS
         .iter()
         .map(|&(title, entries)| Group {
@@ -162,23 +164,27 @@ fn groups(keys: &Keymap) -> Vec<Group> {
             rows: entries
                 .iter()
                 .filter_map(|&(caps, action)| {
-                    let labels: Vec<String> = caps
-                        .iter()
-                        .flat_map(|cap| match cap {
-                            Fixed(caps) => {
-                                caps.split_ascii_whitespace().map(str::to_string).collect()
+                    let mut labels = Vec::new();
+                    for cap in caps {
+                        match cap {
+                            Fixed(caps) => labels.extend(caps.split_ascii_whitespace()),
+                            Bound(action) => {
+                                labels.extend(keys.labels(*action).iter().map(String::as_str));
                             }
-                            Bound(action) => keys.labels(*action),
-                        })
-                        .collect();
+                        }
+                    }
                     (!labels.is_empty()).then_some((labels, action))
                 })
                 .collect(),
         })
+        .filter(|group| !group.rows.is_empty())
         .collect()
 }
 
-fn bands(groups: &[Group], columns: usize) -> impl Iterator<Item = (&[Group], usize)> {
+fn bands<'g, 'k>(
+    groups: &'g [Group<'k>],
+    columns: usize,
+) -> impl Iterator<Item = (&'g [Group<'k>], usize)> {
     groups.chunks(columns).map(|groups| {
         let entries = groups.iter().map(|group| group.rows.len()).max().unwrap();
         (groups, entries + 2) // Heading, shortcuts, then a blank row.
@@ -204,18 +210,13 @@ impl Sheet {
             .map(|(_, height)| height)
             .sum::<usize>()
             - 1;
-        let height = area.height.min(rows as u16 + 3); // Borders and footer.
-        let popup = Rect::new(
-            area.x + (area.width - width) / 2,
-            area.y + (area.height - height) / 2,
-            width,
-            height,
-        );
+        let height = rows as u16 + 3; // Borders and footer.
+        let popup = centered(area, width, height);
         Self {
             popup,
             columns,
             rows,
-            visible: height.saturating_sub(3) as usize,
+            visible: popup.height.saturating_sub(3) as usize,
         }
     }
 
@@ -224,17 +225,17 @@ impl Sheet {
     }
 }
 
-pub(crate) fn max_scroll(area: Rect, keys: &Keymap) -> usize {
+pub fn max_scroll(area: Rect, keys: &Keymap) -> usize {
     Sheet::new(area, &groups(keys)).max_scroll()
 }
 
-fn shortcut(f: &mut Frame, row: Rect, keys: &[String], action: &str) {
+fn shortcut(f: &mut Frame, row: Rect, keys: &[&str], action: &str) {
     // Align actions, allowing extra room for longer shortcuts and aliases.
     let offset = row.width.saturating_sub(25).clamp(12, 16);
     let action_width = Span::raw(action).width() as u16;
     let mut x = row.x;
-    for (i, key) in keys.iter().enumerate() {
-        let label = key.as_str().fg(ACCENT).bold();
+    for (i, &key) in keys.iter().enumerate() {
+        let label = key.fg(ACCENT).bold();
         let width = label.width() as u16;
         // Extra aliases yield to the action text; nothing spills past the row.
         let action_x = (x + width + 3).max(row.x + offset);
@@ -346,5 +347,21 @@ fn shortcuts_follow_the_keymap() {
         assert!(!pages.contains("F11"), "{width}");
         assert!(!pages.contains("List all references"), "{width}");
         assert!(pages.contains("Alt+Shift+F1"), "{width}");
+    }
+}
+
+#[test]
+fn groups_without_bound_shortcuts_are_hidden() {
+    let config = "[keys]\n\
+        symbols = []\n\
+        next_occurrence = []\n\
+        prev_occurrence = []\n\
+        peek_definition = []\n\
+        references = []\n";
+    let keys = crate::config::Config::parse(config).unwrap().keys;
+    for width in [42, 80] {
+        let pages = pages(width, &keys);
+        assert!(!pages.contains("Code intelligence"), "{width}");
+        assert!(pages.contains("Movement"), "{width}");
     }
 }
