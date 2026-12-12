@@ -24,7 +24,7 @@ pub struct Document {
     pub col: usize,
 }
 impl Document {
-    fn new(text: Option<String>) -> Self {
+    pub fn new(text: Option<String>) -> Self {
         let present = text.is_some();
         let text: Arc<str> = text.unwrap_or_default().into();
         let starts = std::iter::once(0)

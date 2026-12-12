@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::{Query, Range, Symbol};
+use super::{Location, Lookup, Query, Range, Symbol, sorted_locations};
+use url::Url;
 
 pub(super) fn initialize(folder: &Value, deno: bool) -> Value {
     let mut params = json!({
@@ -11,6 +12,7 @@ pub(super) fn initialize(folder: &Value, deno: bool) -> Value {
             "workspace":{"workspaceFolders":true, "configuration":true},
             "textDocument":{
                 "synchronization":{}, "documentHighlight":{}, "references":{},
+                "definition":{"linkSupport":true},
                 "documentSymbol":{
                     "hierarchicalDocumentSymbolSupport":true,
                     "symbolKind":{"valueSet": (1..=26).collect::<Vec<_>>()}
@@ -26,16 +28,16 @@ pub(super) fn initialize(folder: &Value, deno: bool) -> Value {
 
 pub(super) fn query(id: u64, query: Query, uri: &str, references: bool) -> Value {
     let mut params = json!({"textDocument":{"uri":uri}});
+    if let Query::Highlights(line, column) | Query::Lookup(_, line, column) = query {
+        params["position"] = json!({"line":line, "character":column});
+    }
     let method = match query {
         Query::Symbols => "textDocument/documentSymbol",
-        Query::Highlights(line, column) => {
-            params["position"] = json!({"line":line, "character":column});
-            if references {
-                params["context"] = json!({"includeDeclaration":true});
-                "textDocument/references"
-            } else {
-                "textDocument/documentHighlight"
-            }
+        Query::Highlights(..) if !references => "textDocument/documentHighlight",
+        Query::Lookup(Lookup::Definition, ..) => "textDocument/definition",
+        Query::Highlights(..) | Query::Lookup(Lookup::References, ..) => {
+            params["context"] = json!({"includeDeclaration":true});
+            "textDocument/references"
         }
     };
     json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params})
@@ -92,6 +94,29 @@ pub(super) fn unsupported(message: &Value) -> bool {
 fn position(pos: &Value) -> Option<(usize, usize)> {
     let number = |key: &str| usize::try_from(pos[key].as_u64()?).ok();
     Some((number("line")?, number("character")?))
+}
+
+pub(super) fn locations(raw: &Value) -> Vec<Location> {
+    let items = match raw {
+        Value::Null => return Vec::new(),
+        Value::Array(items) => items.as_slice(),
+        item => std::slice::from_ref(item),
+    };
+    sorted_locations(items.iter().filter_map(|item| {
+        let (uri, (line, column)) = if let Some(target) = item.get("targetUri") {
+            let start = position(&item["targetSelectionRange"]["start"])
+                .or_else(|| position(&item["targetRange"]["start"]))?;
+            (target, start)
+        } else {
+            (&item["uri"], position(&item["range"]["start"])?)
+        };
+        let url = Url::parse(uri.as_str()?).ok()?;
+        if url.scheme() != "file" {
+            return None;
+        }
+        let path = url.to_file_path().ok()?;
+        Some(Location { path, line, column })
+    }))
 }
 
 pub(super) fn ranges(raw: &Value, uri: &str, references: bool) -> Vec<Range> {
@@ -158,6 +183,51 @@ pub(super) fn symbols(raw: &Value, uri: &str) -> Vec<Symbol> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_lookup_is_independent_of_highlight_fallback() {
+        let def = query(
+            2,
+            Query::Lookup(Lookup::Definition, 0, 4),
+            "file:///x",
+            true,
+        );
+        assert_eq!(def["method"], "textDocument/definition");
+        assert_eq!(def["params"]["position"], json!({"line":0,"character":4}));
+        let refs = query(
+            3,
+            Query::Lookup(Lookup::References, 0, 4),
+            "file:///x",
+            false,
+        );
+        assert_eq!(refs["method"], "textDocument/references");
+        assert_eq!(refs["params"]["context"]["includeDeclaration"], true);
+    }
+
+    #[test]
+    fn locations_decode_links_and_sort_unique_file_positions() {
+        let root = std::env::current_dir().unwrap();
+        let a = root.join("a #1.rs");
+        let b = root.join("b.rs");
+        let uri = |path| Url::from_file_path(path).unwrap().to_string();
+        let range = json!({"start":{"line":2,"character":4}});
+        let direct = json!({"uri":uri(&b), "range":range});
+        let link = json!({"targetUri":uri(&a), "targetRange":range,
+            "targetSelectionRange":{"start":{"line":3,"character":7}}});
+        assert!(locations(&Value::Null).is_empty());
+        assert_eq!(locations(&direct)[0].path, b);
+        assert_eq!(locations(&link)[0].column, 7);
+        let items = json!([direct, link, {"targetUri":uri(&a), "targetRange":range},
+            {"uri":uri(&a), "range":range}, {"uri":"untitled:foo", "range":range},
+            {"uri":uri(&b)}, {"uri":uri(&a), "range":{"start":{"line":2,"character":1}}}]);
+        let got = locations(&items);
+        assert_eq!(
+            got.iter()
+                .map(|l| (&l.path, l.line, l.column))
+                .collect::<Vec<_>>(),
+            [(&a, 2, 1), (&a, 2, 4), (&a, 3, 7), (&b, 2, 4)]
+        );
+    }
 
     #[test]
     fn reference_locations_need_same_uri_and_valid_range() {

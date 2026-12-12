@@ -23,6 +23,10 @@ enum Source {
 }
 
 impl Workspace {
+    // Installed tools live in the trusted checkout, not in Git snapshots.
+    pub fn checkout(&self) -> &std::path::Path {
+        &self.repo
+    }
     pub fn pair(repo: &Repo, mode: &Mode) -> [Self; 2] {
         use Source::*;
         let sources = match mode {

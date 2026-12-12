@@ -2,6 +2,7 @@ mod app;
 mod git;
 mod highlight;
 mod lsp;
+mod navigation;
 mod review;
 mod semantic;
 mod ui;
@@ -21,7 +22,8 @@ use std::{env, io, path::PathBuf, time::Duration};
 const USAGE: &str = "difflsp [-C DIR] [--staged | BASE TIP] [--no-diff] [--no-lsp | --trust]
 
 Review working changes (index to disk), staged changes (HEAD to index),
-or two Git revisions. Git and language servers are discovered on PATH.
+or two Git revisions. Git uses PATH. Trusted language servers also search
+repository bin directories and can use the local TypeScript SDK.
 --trust permits language servers, which may run project code, for this session.
 Press ? for keys. Cmd+R requires terminal Super-key forwarding; Ctrl+R also works.";
 
@@ -62,7 +64,11 @@ fn main() -> Result<()> {
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )
     .is_ok();
+    let paste = execute!(io::stdout(), event::EnableBracketedPaste).is_ok();
     let result = run(&mut terminal, &mut app);
+    if paste {
+        let _ = execute!(io::stdout(), event::DisableBracketedPaste);
+    }
     if enhanced {
         let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
     }
@@ -85,6 +91,10 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App) -> Result<()
                         Ok(false) => {}
                         Err(e) => app.notice = format!("{e:#}"),
                     }
+                    dirty = true;
+                }
+                Event::Paste(text) => {
+                    app.paste(&text);
                     dirty = true;
                 }
                 Event::Resize(..) => dirty = true,

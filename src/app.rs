@@ -1,5 +1,7 @@
 use crate::{
     git::{File, Mode, Repo},
+    lsp::Lookup,
+    navigation::{self, Action, Peek},
     review::{Focus, Review},
     semantic::Semantic,
 };
@@ -54,12 +56,18 @@ impl Picker {
             .filter(move |(label, _)| q.is_empty() || label.to_lowercase().contains(&q))
     }
 }
+pub(crate) mod comments;
+use comments::{Comments, Panel};
 pub enum Modal {
-    Help,
+    Help(usize),
+    Comments(Panel),
+    Search(String),
+    Line(String),
+    Peek(Box<Peek>),
     Commit(String),
     Pick(Picker),
-    Trust(bool),
-    Waiting(u64),
+    Trust(Option<Action>),
+    Waiting(u64, Action),
 }
 
 pub struct App {
@@ -74,6 +82,8 @@ pub struct App {
     pub notice: String,
     pub modal: Option<Modal>,
     pub semantic: Semantic,
+    pub search: String,
+    pub comments: Comments,
 }
 
 impl App {
@@ -90,6 +100,8 @@ impl App {
             notice: String::new(),
             modal: None,
             semantic: Semantic::new(trust),
+            search: String::new(),
+            comments: Comments::default(),
         };
         a.refresh(a.mode.clone())?;
         if matches!(a.mode, Mode::Working)
@@ -120,6 +132,8 @@ impl App {
         Ok(())
     }
     fn load(&mut self) {
+        self.comments.mark = None;
+        self.search.clear();
         self.semantic.close_file();
         self.review = Review::default();
         let Some(f) = self.files.get(self.index) else {
@@ -154,6 +168,8 @@ impl App {
             }
             Choice::Stash(id) => self.refresh(between(&self.repo, &format!("{id}^1"), &id)?)?,
             Choice::Jump(s, line, col) => {
+                self.comments.mark = None;
+                self.review.mark = None;
                 self.focus = Focus::source(s);
                 self.review.docs[s].jump(line, col);
                 self.review.sync(s);
@@ -220,7 +236,102 @@ impl App {
             return Ok(());
         }
         match self.modal.take().unwrap() {
-            Modal::Help => {}
+            Modal::Help(scroll) => {
+                let (w, h) = crossterm::terminal::size()?;
+                let page = h.saturating_sub(3).max(1) as isize;
+                let step = match key {
+                    Char('?' | 'q') => return Ok(()),
+                    Char('j') | Down => 1,
+                    Char('k') | Up => -1,
+                    PageDown => page,
+                    PageUp => -page,
+                    Home => isize::MIN,
+                    End => isize::MAX,
+                    _ => 0,
+                };
+                let max = crate::ui::help::max_scroll(ratatui::layout::Rect::new(0, 0, w, h));
+                self.modal = Some(Modal::Help(scroll.saturating_add_signed(step).min(max)));
+            }
+            Modal::Peek(mut peek) => {
+                let step = match key {
+                    Up | Char('k') => -1,
+                    Down | Char('j') => 1,
+                    PageUp => -8,
+                    PageDown => 8,
+                    Home => isize::MIN,
+                    End => isize::MAX,
+                    Enter if peek.expanded => {
+                        peek.expanded = false;
+                        peek.select(peek.index);
+                        0
+                    }
+                    Enter => {
+                        let item = &peek.items[peek.index];
+                        let target = peek.relative(&item.path);
+                        let s = peek.side;
+                        if let Some(index) = self.files.iter().position(|f| {
+                            let path = if s == 0 { &f.old_path } else { &f.path };
+                            std::path::Path::new(path) == target
+                        }) {
+                            if self.index != index {
+                                self.index = index;
+                                self.load();
+                            }
+                            return self.choose(Choice::Jump(s, item.line, item.column));
+                        }
+                        peek.expanded = true;
+                        0
+                    }
+                    _ => 0,
+                };
+                if step != 0 {
+                    if peek.expanded {
+                        let doc = &mut peek.source;
+                        doc.set(doc.row.saturating_add_signed(step), 0);
+                    } else {
+                        peek.select(peek.index.saturating_add_signed(step));
+                    }
+                }
+                self.modal = Some(Modal::Peek(peek));
+            }
+            Modal::Search(mut query) => {
+                match key {
+                    Char(c) => query.push(c),
+                    Backspace => {
+                        query.pop();
+                    }
+                    Enter => {
+                        let repeat = query.is_empty() || query == self.search;
+                        if !query.is_empty() {
+                            self.search = query;
+                        }
+                        return self.find(true, !repeat);
+                    }
+                    _ => {}
+                }
+                self.modal = Some(Modal::Search(query));
+            }
+            Modal::Line(mut number) => {
+                match key {
+                    Char(c) if c.is_ascii_digit() => number.push(c),
+                    Backspace => {
+                        number.pop();
+                    }
+                    Enter => {
+                        let s = self.review.side(self.focus);
+                        let doc = &mut self.review.docs[s];
+                        let line = number.parse::<usize>().unwrap_or(0);
+                        if (1..=doc.len()).contains(&line) {
+                            doc.set(line - 1, 0);
+                            self.review.sync(s);
+                            return Ok(());
+                        }
+                        self.notice = format!("Enter a line from 1 to {}", doc.len());
+                    }
+                    _ => {}
+                }
+                self.modal = Some(Modal::Line(number));
+            }
             Modal::Commit(mut msg) => {
                 match key {
                     Char(c) => msg.push(c),
@@ -261,17 +372,18 @@ impl App {
                 }
                 self.modal = Some(Modal::Pick(picker));
             }
-            Modal::Trust(symbols) => match key {
+            Modal::Trust(action) => match key {
                 Char('y') => {
                     self.semantic.trust = Some(true);
-                    if symbols {
-                        self.symbols()?;
+                    if let Some(action) = action {
+                        self.request(action)?;
                     }
                 }
                 Char('n') => self.semantic.trust = Some(false),
-                _ => self.modal = Some(Modal::Trust(symbols)),
+                _ => self.modal = Some(Modal::Trust(action)),
             },
-            m @ Modal::Waiting(_) => self.modal = Some(m),
+            m @ Modal::Waiting(..) => self.modal = Some(m),
+            Modal::Comments(_) => unreachable!(),
         }
         Ok(())
     }
@@ -335,6 +447,11 @@ impl App {
     }
     fn navigate(&mut self, key: KeyCode) {
         let step = match key {
+            Char('d' | 'u') if self.focus != Focus::Files => {
+                let height = crossterm::terminal::size().map_or(0, |(_, h)| h);
+                let half = crate::ui::half_page(height, self.show_diff, self.focus);
+                if key == Char('d') { half } else { -half }
+            }
             Char('j') | Down => 1,
             Char('k') | Up => -1,
             PageUp => -12,
@@ -379,22 +496,55 @@ impl App {
             r.patch.set(row, col);
         }
     }
-    fn symbols(&mut self) -> Result<()> {
-        ensure!(!self.files.is_empty(), "No file selected");
-        if self.focus == Focus::Files {
-            self.focus = self.review.preferred();
+    fn focus_source(&mut self) -> Result<usize> {
+        let s = self.review.side(self.focus);
+        let doc = &mut self.review.docs[s];
+        ensure!(doc.present, "No source selected");
+        if self.focus == Focus::Diff
+            && self
+                .review
+                .rows
+                .get(self.review.patch.row)
+                .is_some_and(|r| r.lines[s].is_some())
+        {
+            doc.set(doc.row, self.review.patch.col.saturating_sub(1));
         }
+        self.review.mark = None;
+        self.focus = Focus::source(s);
+        Ok(s)
+    }
+    fn find(&mut self, forward: bool, include_cursor: bool) -> Result<()> {
+        ensure!(!self.search.is_empty(), "Ctrl+F to search this file");
+        let s = self.focus_source()?;
+        let doc = &mut self.review.docs[s];
+        ensure!(
+            navigation::find(doc, &self.search, forward, include_cursor),
+            "No match for {}",
+            self.search
+        );
+        self.notice = format!(
+            "{} · line {} · n next / N previous",
+            self.search,
+            doc.row + 1
+        );
+        self.review.sync(s);
+        Ok(())
+    }
+    fn request(&mut self, action: Action) -> Result<()> {
+        self.focus_source()?;
         ensure!(
             self.semantic.trust != Some(false),
             "Language servers disabled"
         );
         if self.semantic.trust.is_none() {
-            self.modal = Some(Modal::Trust(true));
+            self.modal = Some(Modal::Trust(Some(action)));
             return Ok(());
         }
         let file = self.files.get(self.index).context("No file selected")?;
-        let id = self.semantic.symbols(file, &self.review, self.focus)?;
-        self.modal = Some(Modal::Waiting(id));
+        let id = self
+            .semantic
+            .request(file, &self.review, self.focus, action)?;
+        self.modal = Some(Modal::Waiting(id, action));
         Ok(())
     }
     pub fn tick(&mut self) -> bool {
@@ -412,10 +562,18 @@ impl App {
     }
     pub fn key(&mut self, event: KeyEvent) -> Result<bool> {
         let key = event.code;
-        if key == Char('c') && event.modifiers.contains(Mod::CONTROL) {
+        self.notice.clear();
+        let interrupt = key == Char('c') && event.modifiers.contains(Mod::CONTROL);
+        if matches!(self.modal, Some(Modal::Comments(_))) {
+            return self.comment_key(event);
+        }
+        if interrupt || (key == Char('q') && self.modal.is_none()) {
+            if self.comments.dirty {
+                self.modal = Some(Modal::Comments(Panel::Quit));
+                return Ok(false);
+            }
             return Ok(true);
         }
-        self.notice.clear();
         if self.modal.is_some() {
             self.modal_key(key)?;
             return Ok(false);
@@ -424,10 +582,44 @@ impl App {
             .modifiers
             .intersects(Mod::CONTROL | Mod::SUPER | Mod::META);
         match key {
-            Char('r' | 'R') if command => self.symbols()?,
+            Char('r' | 'R') if command => self.request(Action::Symbols)?,
+            Char('f' | 'F') if command => {
+                self.focus_source()?;
+                self.modal = Some(Modal::Search(String::new()));
+            }
+            Char('g' | 'G') if command => {
+                self.focus_source()?;
+                self.modal = Some(Modal::Line(String::new()));
+            }
+            Char('g' | 'G') if event.modifiers.contains(Mod::ALT) => {
+                let forward = key == Char('g') && !event.modifiers.contains(Mod::SHIFT);
+                let (i, n) = self
+                    .semantic
+                    .occurrence(&mut self.review, self.focus, forward)?;
+                self.notice = format!("Occurrence {i} of {n}");
+            }
             _ if command => {}
-            Char('q') => return Ok(true),
-            Char('?') => self.modal = Some(Modal::Help),
+            Char('C') => self.modal = Some(Modal::Comments(Panel::List(0))),
+            Char('a') => {
+                self.comment_location()?;
+                self.modal = Some(Modal::Comments(Panel::Edit {
+                    index: None,
+                    text: String::new(),
+                    cursor: 0,
+                }));
+            }
+            Char('v') if matches!(self.focus, Focus::Old | Focus::New) => {
+                let row = self.review.docs[self.review.side(self.focus)].row;
+                self.comments.mark = if self.comments.mark.is_some() {
+                    None
+                } else {
+                    Some(row)
+                };
+            }
+            Char('?') => self.modal = Some(Modal::Help(0)),
+            Char('n' | 'N') => self.find(key == Char('n'), false)?,
+            F(11) => self.request(Action::Lookup(Lookup::Definition))?,
+            F(12) => self.request(Action::Lookup(Lookup::References))?,
             Char('1' | '2') => {
                 self.refresh(if key == Char('1') {
                     Mode::Working
@@ -441,8 +633,11 @@ impl App {
             Char('c') if !matches!(self.mode, Mode::Between(..)) => {
                 self.modal = Some(Modal::Commit(String::new()))
             }
+            Char(' ') if self.comments.mark.is_some() => {
+                self.notice = "a comment · Esc clear selection".into()
+            }
             Char(' ') => self.stage()?,
-            Char('d') => {
+            Char('D') => {
                 self.show_diff = !self.show_diff;
                 if self.focus == Focus::Diff {
                     self.focus = Focus::source(self.review.side(self.focus));
@@ -456,13 +651,17 @@ impl App {
                     None
                 }
             }
-            Char('s') => self.symbols()?,
+            Char('s') => self.request(Action::Symbols)?,
             Esc => {
-                if self.review.mark.take().is_none() {
+                self.search.clear();
+                if self.comments.mark.take().is_none() && self.review.mark.take().is_none() {
                     self.focus = Focus::Files;
                 }
             }
-            Tab | BackTab => self.cycle(key == Tab && !event.modifiers.contains(Mod::SHIFT)),
+            Tab | BackTab => {
+                self.comments.mark = None;
+                self.cycle(key == Tab && !event.modifiers.contains(Mod::SHIFT));
+            }
             Enter if self.focus == Focus::Files && self.review.docs.iter().any(|d| d.present) => {
                 self.focus = self.review.preferred()
             }
@@ -477,7 +676,7 @@ impl App {
             && self.semantic.trust.is_none()
             && matches!(self.focus, Focus::Old | Focus::New)
         {
-            self.modal = Some(Modal::Trust(false));
+            self.modal = Some(Modal::Trust(None));
         }
         Ok(false)
     }

@@ -1,4 +1,4 @@
-//! PATH discovery precedes snapshot creation. Marker lookup must then run in
+//! Tool discovery precedes snapshot creation. Marker lookup must then run in
 //! the snapshot, not in the checkout (the two can even use different servers).
 use std::{
     env,
@@ -92,71 +92,191 @@ fn markers(program: &str) -> &'static [&'static str] {
     }
 }
 
-fn executable(name: &OsStr) -> Option<PathBuf> {
-    let check = |file: PathBuf| {
-        let meta = file.metadata().ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o111 == 0 {
-                return None;
-            }
-        }
-        // Do not canonicalize: rustup shims depend on argv[0].
-        if !meta.is_file() {
+fn check(file: PathBuf) -> Option<PathBuf> {
+    let meta = file.metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
             return None;
         }
-        std::path::absolute(file).ok()
-    };
+    }
+    // Do not canonicalize: rustup shims depend on argv[0].
+    if !meta.is_file() {
+        return None;
+    }
+    std::path::absolute(file).ok()
+}
+fn executable(name: &OsStr) -> Option<PathBuf> {
     if Path::new(name).components().count() > 1 {
         return check(name.into());
     }
-    env::split_paths(&env::var_os("PATH")?).find_map(|dir| {
-        let file = dir.join(name);
-        #[cfg(windows)]
-        for suffix in ["exe", "cmd", "bat"] {
-            if let Some(found) = check(file.with_extension(suffix)) {
-                return Some(found);
-            }
+    env::split_paths(&env::var_os("PATH")?).find_map(|dir| in_dir(&dir, name))
+}
+fn in_dir(dir: &Path, name: &OsStr) -> Option<PathBuf> {
+    let file = dir.join(name);
+    #[cfg(windows)]
+    for suffix in ["exe", "cmd", "bat"] {
+        if let Some(found) = check(file.with_extension(suffix)) {
+            return Some(found);
         }
-        check(file)
-    })
+    }
+    check(file)
+}
+
+#[derive(Debug)]
+pub(super) enum Backend {
+    Lsp,
+    Deno,
+    TypeScript(PathBuf), // typescript-language-server with a project SDK
+    TsServer(PathBuf),   // native protocol; absolute document path in the revision
+}
+
+enum Sdk {
+    JavaScript(PathBuf),
+    Native(PathBuf),
+}
+
+// TypeScript 7 ships the LSP in its platform-specific tsc binary. Resolve
+// beside the real package (pnpm) or in the hoisted node_modules (npm).
+fn platform_compiler() -> PathBuf {
+    let os = match env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let arch = match env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        "x86" => "ia32",
+        other => other,
+    };
+    format!(
+        "@typescript/typescript-{os}-{arch}/lib/tsc{}",
+        env::consts::EXE_SUFFIX
+    )
+    .into()
+}
+
+fn typescript_sdk(bin: &Path) -> Option<Sdk> {
+    let compiler = bin.join("tsc");
+    let modules = bin.parent()?;
+    let package = if compiler.is_symlink() {
+        compiler.canonicalize().ok()?.parent()?.parent()?.to_owned()
+    } else {
+        modules.join("typescript").canonicalize().ok()?
+    };
+    let legacy = package.join("lib/tsserver.js");
+    if legacy.is_file() {
+        return Some(Sdk::JavaScript(legacy));
+    }
+    if !package.join("lib/getExePath.js").is_file() {
+        return None;
+    }
+    let native = platform_compiler();
+    [package.parent()?, modules]
+        .into_iter()
+        .find_map(|dir| check(dir.join(&native)))
+        .or_else(|| in_dir(bin, "tsc".as_ref()))
+        .map(Sdk::Native)
 }
 
 pub(super) struct Candidates {
     installed: Vec<(&'static str, Command)>,
     custom: Option<Command>,
+    sdk: Option<PathBuf>,
 }
 
 impl Language {
-    pub fn discover(&self) -> Result<Candidates> {
+    pub fn discover(&self, checkout: &Path, relative: &Path) -> Result<Candidates> {
         if let Some(name) = env::var_os("DIFFLSP_SERVER") {
             let path = executable(&name).context("DIFFLSP_SERVER is not executable")?;
             return Ok(Candidates {
                 installed: vec![],
                 custom: Some(Command::new(path)),
+                sdk: None,
             });
         }
+        let mut bins = Vec::new();
+        let mut sdk = None;
+        for dir in relative.ancestors().skip(1) {
+            let base = checkout.join(dir);
+            for suffix in ["node_modules/.bin", ".venv/bin", "vendor/bin", "bin"] {
+                let bin = base.join(suffix);
+                if suffix == "node_modules/.bin" && self.commands == JS && sdk.is_none() {
+                    sdk = typescript_sdk(&bin);
+                }
+                if bin.is_dir() {
+                    bins.push(bin);
+                }
+            }
+        }
+        self.find_tools(&bins, sdk, env::var_os("PATH").as_deref())
+    }
+
+    fn find_tools(
+        &self,
+        bins: &[PathBuf],
+        sdk: Option<Sdk>,
+        path: Option<&OsStr>,
+    ) -> Result<Candidates> {
+        let global: Vec<_> = path.into_iter().flat_map(env::split_paths).collect();
         let mut installed = Vec::new();
-        let mut names = Vec::new();
-        for argv in self.commands {
-            let mut words = argv.split_ascii_whitespace();
-            let name = words.next().unwrap();
-            names.push(name);
-            if let Some(path) = executable(name.as_ref()) {
-                let mut command = Command::new(path);
-                command.args(words);
-                installed.push((name, command));
+        // Absolute paths avoid looking up commands in the snapshot's cwd. Only
+        // the child sees the additional search paths (e.g. for an env node shim).
+        let mut search = global.clone();
+        search.extend_from_slice(bins);
+        let child_path = env::join_paths(&search)?;
+        for dirs in [&global[..], bins] {
+            for argv in self.commands {
+                let mut words = argv.split_ascii_whitespace();
+                let name = words.next().unwrap();
+                if installed.iter().any(|(found, _)| *found == name) {
+                    continue;
+                }
+                if let Some(path) = dirs.iter().find_map(|dir| in_dir(dir, name.as_ref())) {
+                    let mut command = Command::new(path);
+                    command.args(words).env("PATH", &child_path);
+                    installed.push((name, command));
+                }
+            }
+        }
+        let sdk = match sdk {
+            Some(Sdk::Native(exe)) => {
+                let mut command = Command::new(exe);
+                command.args(["--lsp", "--stdio"]).env("PATH", &child_path);
+                installed.insert(0, ("tsc", command));
+                None
+            }
+            Some(Sdk::JavaScript(path)) => Some(path),
+            None => None,
+        };
+        if let Some(server) = &sdk
+            && !installed.iter().any(|(name, _)| *name != "deno")
+        {
+            let node = search.iter().find_map(|dir| in_dir(dir, "node".as_ref()));
+            if let Some(node) = node {
+                let mut command = Command::new(node);
+                command
+                    .arg(server)
+                    .arg("--disableAutomaticTypingAcquisition")
+                    .env("PATH", &child_path);
+                installed.push(("tsserver", command));
+            } else if installed.is_empty() {
+                bail!(
+                    "Found TypeScript, but Node.js is missing from PATH and repository bin directories"
+                );
             }
         }
         ensure!(
             !installed.is_empty(),
-            "No language server on PATH ({})",
-            names.join(", ")
+            "No language server on PATH or in repository bin directories ({})",
+            self.commands.join(", ")
         );
         Ok(Candidates {
             installed,
             custom: None,
+            sdk,
         })
     }
 
@@ -165,7 +285,7 @@ impl Language {
         candidates: Candidates,
         repo: &Path,
         relative: &Path,
-    ) -> Result<(Command, PathBuf, bool)> {
+    ) -> Result<(Command, PathBuf, Backend)> {
         let dirs = || relative.ancestors().skip(1).map(|dir| repo.join(dir));
         let nearest =
             |names: &[&str]| dirs().find(|dir| names.iter().any(|m| dir.join(m).exists()));
@@ -196,9 +316,9 @@ impl Language {
                 .into_iter()
                 .find(|(name, _)| (*name == "deno") == deno)
                 .context(if deno {
-                    "Deno project requires deno on PATH"
+                    "Deno project requires deno on PATH or in the repository"
                 } else {
-                    "No tsgo or typescript-language-server on PATH"
+                    "No tsgo, typescript-language-server or local TypeScript SDK found"
                 })?
         };
         let root = if deno {
@@ -212,7 +332,13 @@ impl Language {
         }
         .unwrap_or_else(|| repo.to_owned());
         command.current_dir(&root);
-        Ok((command, root, deno))
+        let backend = match (program, candidates.sdk) {
+            _ if deno => Backend::Deno,
+            ("typescript-language-server", Some(path)) => Backend::TypeScript(path),
+            ("tsserver", _) => Backend::TsServer(repo.join(relative)),
+            _ => Backend::Lsp,
+        };
+        Ok((command, root, backend))
     }
 }
 
@@ -220,6 +346,77 @@ impl Language {
 mod tests {
     use super::*;
 
+    #[test]
+    #[cfg(unix)]
+    fn tools_from_checkout_run_in_snapshot_with_the_selected_sdk() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let checkout = tmp.path().canonicalize().unwrap();
+        let bin = checkout.join("node_modules/.bin");
+        let package = checkout.join("pkg/typescript");
+        let snapshot = checkout.join("snapshot");
+        for dir in [&bin, &snapshot, &package.join("lib"), &package.join("bin")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let sdk = package.join("lib/tsserver.js");
+        std::fs::write(&sdk, "").unwrap();
+        std::fs::write(package.join("bin/tsc"), "").unwrap();
+        symlink(package.join("bin/tsc"), bin.join("tsc")).unwrap();
+        symlink(std::env::current_exe().unwrap(), bin.join("node")).unwrap();
+        let file = Path::new("app.ts");
+        let lang = language(file).unwrap();
+        let select = |path| {
+            lang.select(
+                lang.find_tools(std::slice::from_ref(&bin), typescript_sdk(&bin), path)
+                    .unwrap(),
+                &snapshot,
+                file,
+            )
+            .unwrap()
+        };
+        let (native, _, kind) = select(None);
+        assert_eq!(native.get_args().next().unwrap(), sdk.as_os_str());
+        assert!(matches!(kind,Backend::TsServer(p) if p==snapshot.join(file)));
+        let name = "typescript-language-server";
+        symlink(std::env::current_exe().unwrap(), bin.join(name)).unwrap();
+        let (local, _, kind) = select(None);
+        assert_eq!(local.get_program(), bin.join(name).as_os_str());
+        assert_eq!(local.get_current_dir(), Some(snapshot.as_path()));
+        assert!(matches!(kind,Backend::TypeScript(p) if p==sdk));
+        let global = checkout.join("global");
+        std::fs::create_dir(&global).unwrap();
+        symlink(std::env::current_exe().unwrap(), global.join(name)).unwrap();
+        assert_eq!(
+            select(Some(global.as_os_str())).0.get_program(),
+            global.join(name).as_os_str()
+        );
+    }
+    #[test]
+    #[cfg(unix)]
+    fn pnpm_native_tsc_works_without_node_or_global_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let modules = tmp.path().canonicalize().unwrap().join("node_modules");
+        let store = modules.join(".pnpm/typescript@7/node_modules");
+        let package = store.join("typescript");
+        let exe = store.join(platform_compiler());
+        let bin = modules.join(".bin");
+        for dir in [&bin, &package.join("lib"), exe.parent().unwrap()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&package, modules.join("typescript")).unwrap();
+        std::fs::write(package.join("lib/getExePath.js"), "").unwrap();
+        std::fs::write(bin.join("tsc"), "#!/bin/sh\nexec node ...").unwrap();
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &exe).unwrap();
+        let file = Path::new("src/App.tsx");
+        let lang = language(file).unwrap();
+        let candidates = lang
+            .find_tools(std::slice::from_ref(&bin), typescript_sdk(&bin), None)
+            .unwrap();
+        let (command, _, backend) = lang.select(candidates, tmp.path(), file).unwrap();
+        assert_eq!(command.get_program(), exe.as_os_str());
+        assert!(command.get_args().eq(["--lsp", "--stdio"]));
+        assert!(matches!(backend, Backend::Lsp));
+    }
     #[test]
     fn deno_exclusivity_is_local_but_tsconfig_beats_nearer_package() {
         let tmp = tempfile::tempdir().unwrap();
@@ -239,6 +436,7 @@ mod tests {
             lang.select(
                 Candidates {
                     installed: vec![("tsgo", Command::new("tsgo"))],
+                    sdk: None,
                     custom: None,
                 },
                 repo,

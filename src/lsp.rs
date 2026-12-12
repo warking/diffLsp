@@ -3,9 +3,11 @@
 mod discovery;
 mod protocol;
 mod transport;
+mod tsserver;
+use discovery::Backend;
 
 use std::{
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
         mpsc::{self, SyncSender},
@@ -35,16 +37,42 @@ pub struct Symbol {
     pub column: usize,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    Definition,
+    References,
+}
+
+/// An absolute file path and a zero-based position in UTF-16 code units.
+#[derive(Debug, Clone)]
+pub struct Location {
+    pub path: PathBuf,
+    pub line: usize,
+    pub column: usize,
+}
+
+fn sorted_locations(items: impl Iterator<Item = Location>) -> Vec<Location> {
+    let mut locations: Vec<_> = items.collect();
+    fn key(item: &Location) -> (&Path, usize, usize) {
+        (&item.path, item.line, item.column)
+    }
+    locations.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
+    locations.dedup_by(|a, b| key(a) == key(b));
+    locations
+}
+
 #[derive(Debug)]
 pub enum Reply {
     Highlights(u64, Result<Vec<Range>>),
     Symbols(u64, Result<Vec<Symbol>>),
+    Locations(u64, Result<Vec<Location>>),
 }
 
 #[derive(Clone, Copy)]
 enum Query {
     Highlights(usize, usize),
     Symbols,
+    Lookup(Lookup, usize, usize),
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +87,7 @@ impl Request {
         match self.query {
             Query::Highlights(..) => Reply::Highlights(self.id, Err(error)),
             Query::Symbols => Reply::Symbols(self.id, Err(error)),
+            Query::Lookup(..) => Reply::Locations(self.id, Err(error)),
         }
     }
 }
@@ -106,16 +135,16 @@ impl Client {
         let tx = wake.clone();
         let worker = thread::Builder::new().name("lsp".into()).spawn(move || {
             let run = || -> Result<()> {
-                let candidates = lang.discover()?;
+                let candidates = lang.discover(workspace.checkout(), &path)?;
                 if shared.lock().unwrap().stop { return Ok(()); }
                 let repo = workspace.prepare()?;
                 if shared.lock().unwrap().stop { return Ok(()); }
-                let (command, root, deno) = lang.select(candidates, &repo, &path)?;
+                let (command, root, backend) = lang.select(candidates, &repo, &path)?;
                 let uri = |path: &Path| Url::from_file_path(path).ok().context("Invalid LSP file path").map(String::from);
                 let document = uri(&repo.join(path))?;
                 let folder = json!({"uri":uri(&root)?, "name":root.file_name().unwrap_or(root.as_os_str()).to_string_lossy()});
                 let server = Server::spawn(command, tx, events)?;
-                run_server(&server, &shared, folder, &document, lang.id, text, deno)
+                run_server(&server, &shared, folder, &document, lang.id, text, backend)
             };
             if let Err(err) = run() {
                 shared.lock().unwrap().failure = Some(format!("{err:#}"));
@@ -131,7 +160,10 @@ impl Client {
     }
 
     fn request(&self, id: u64, query: Query) {
-        let slot = usize::from(matches!(query, Query::Symbols));
+        let slot = match query {
+            Query::Highlights(..) => 0,
+            Query::Symbols | Query::Lookup(..) => 1,
+        };
         let mut state = self.mailbox.lock().unwrap();
         state.generation += 1;
         state.ready[slot] = None;
@@ -150,6 +182,11 @@ impl Client {
 
     pub fn symbols(&self, id: u64) {
         self.request(id, Query::Symbols);
+    }
+
+    /// Replaces the previous lookup or symbol request, leaving highlights alone.
+    pub fn lookup(&self, id: u64, kind: Lookup, line: usize, column: usize) {
+        self.request(id, Query::Lookup(kind, line, column));
     }
 
     pub fn poll(&self) -> Option<Reply> {
@@ -189,44 +226,53 @@ fn run_server(
     uri: &str,
     language: &str,
     text: Arc<str>,
-    deno: bool,
+    backend: Backend,
 ) -> Result<()> {
     let timeout_ms = std::env::var("DIFFLSP_TIMEOUT_MS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(30_000_u64);
     let timeout = Duration::from_millis(timeout_ms.clamp(1, 300_000));
-    server.send(protocol::initialize(&folder, deno))?;
-    let deadline = Instant::now() + timeout;
-    let mut references = loop {
-        if mailbox.lock().unwrap().stop {
-            return Ok(());
+    let mut references = false;
+    if let Backend::TsServer(file) = &backend {
+        server.send(json!({"type":"request","seq":1,"command":"open","arguments":{"file":file,"fileContent":text.as_ref()}}))?;
+    } else {
+        let mut init = protocol::initialize(&folder, matches!(backend, Backend::Deno));
+        if let Backend::TypeScript(path) = &backend {
+            init["params"]["initializationOptions"] = json!({"tsserver":{"path":path}});
         }
-        ensure!(Instant::now() < deadline, "LSP initialize timed out");
-        let Some(message) = server.receive(deadline, &folder)? else {
-            continue;
+        server.send(init)?;
+        let deadline = Instant::now() + timeout;
+        references = loop {
+            if mailbox.lock().unwrap().stop {
+                return Ok(());
+            }
+            ensure!(Instant::now() < deadline, "LSP initialize timed out");
+            let Some(message) = server.receive(deadline, &folder)? else {
+                continue;
+            };
+            if message["id"] != 1 {
+                continue;
+            }
+            let caps = &protocol::result(&message)?["capabilities"];
+            ensure!(
+                caps["positionEncoding"]
+                    .as_str()
+                    .is_none_or(|s| s.eq_ignore_ascii_case("utf-16")),
+                "LSP server must support UTF-16"
+            );
+            let provider = &caps["documentHighlightProvider"];
+            let refs = &caps["referencesProvider"];
+            break provider.as_bool() == Some(false)
+                || (provider.is_null() && (refs.is_object() || refs.as_bool() == Some(true)));
         };
-        if message["id"] != 1 {
-            continue;
-        }
-        let caps = &protocol::result(&message)?["capabilities"];
-        ensure!(
-            caps["positionEncoding"]
-                .as_str()
-                .is_none_or(|s| s.eq_ignore_ascii_case("utf-16")),
-            "LSP server must support UTF-16"
-        );
-        let provider = &caps["documentHighlightProvider"];
-        let refs = &caps["referencesProvider"];
-        break provider.as_bool() == Some(false)
-            || (provider.is_null() && (refs.is_object() || refs.as_bool() == Some(true)));
-    };
-    server.send(json!({"jsonrpc":"2.0", "method":"initialized", "params":{}}))?;
-    server.send(
-        json!({"jsonrpc":"2.0", "method":"textDocument/didOpen", "params":{
-            "textDocument":{"uri":uri, "version":1, "languageId":language, "text":text.as_ref()}
-        }}),
-    )?;
+        server.send(json!({"jsonrpc":"2.0", "method":"initialized", "params":{}}))?;
+        server.send(
+            json!({"jsonrpc":"2.0", "method":"textDocument/didOpen", "params":{
+                "textDocument":{"uri":uri, "version":1, "languageId":language, "text":text.as_ref()}
+            }}),
+        )?;
+    }
     drop(text);
 
     let mut pending: [Option<Pending>; 2] = [None, None];
@@ -249,7 +295,9 @@ fn run_server(
                     deadline = deadline.min(prev.deadline);
                     continue;
                 }
-                server.send(json!({"jsonrpc":"2.0", "method":"$/cancelRequest", "params":{"id":prev.wire_id}}))?;
+                if !matches!(backend, Backend::TsServer(_)) {
+                    server.send(json!({"jsonrpc":"2.0", "method":"$/cancelRequest", "params":{"id":prev.wire_id}}))?;
+                }
                 if prev.request.generation == request.generation {
                     let reply = request.error(anyhow!("LSP request timed out"));
                     mailbox.lock().unwrap().finish(i, request, reply);
@@ -259,7 +307,11 @@ fn run_server(
             }
             let wire_id = next_id;
             next_id += 1;
-            server.send(protocol::query(wire_id, request.query, uri, references))?;
+            let query = match &backend {
+                Backend::TsServer(file) => tsserver::query(wire_id, request.query, file),
+                _ => protocol::query(wire_id, request.query, uri, references),
+            };
+            server.send(query)?;
             *active = Some(Pending {
                 request,
                 wire_id,
@@ -276,6 +328,26 @@ fn run_server(
             continue;
         };
         let request = pending[i].take().unwrap().request;
+        if let Backend::TsServer(file) = &backend {
+            let reply = if message["success"] != true {
+                request.error(anyhow!("tsserver: {}", message["message"]))
+            } else {
+                match request.query {
+                    Query::Highlights(..) => {
+                        Reply::Highlights(request.id, Ok(tsserver::ranges(&message["body"], file)))
+                    }
+                    Query::Symbols => {
+                        Reply::Symbols(request.id, Ok(tsserver::symbols(&message["body"])))
+                    }
+                    Query::Lookup(kind, ..) => Reply::Locations(
+                        request.id,
+                        Ok(tsserver::locations(&message["body"], kind)),
+                    ),
+                }
+            };
+            mailbox.lock().unwrap().finish(i, request, reply);
+            continue;
+        }
         let response = protocol::result(&message);
         let reply = match request.query {
             Query::Highlights(..) if !references && protocol::unsupported(&message) => {
@@ -290,16 +362,46 @@ fn run_server(
             Query::Symbols => {
                 Reply::Symbols(request.id, response.map(|raw| protocol::symbols(raw, uri)))
             }
+            Query::Lookup(..) => Reply::Locations(request.id, response.map(protocol::locations)),
         };
         mailbox.lock().unwrap().finish(i, request, reply);
     }
-    server.shutdown();
+    if matches!(backend, Backend::TsServer(_)) {
+        let _ = server.send(json!({"type":"request","seq":0,"command":"exit"}));
+    } else {
+        server.shutdown();
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_replaces_symbols_and_preserves_highlights_on_failure() {
+        let (wake, _events) = mpsc::sync_channel(1);
+        let client = Client {
+            mailbox: Arc::default(),
+            wake,
+            worker: None,
+        };
+        client.highlight(1, 0, 0);
+        client.symbols(2);
+        let [Some(highlight), Some(symbols)] = client.mailbox.lock().unwrap().wanted else {
+            panic!()
+        };
+        client.lookup(3, Lookup::References, 0, 0);
+        {
+            let mut state = client.mailbox.lock().unwrap();
+            state.finish(1, symbols, Reply::Symbols(2, Ok(vec![])));
+            state.finish(0, highlight, Reply::Highlights(1, Ok(vec![])));
+            state.failure = Some("disconnected".into());
+        }
+        assert!(matches!(client.poll(), Some(Reply::Highlights(1, Ok(_)))));
+        assert!(matches!(client.poll(), Some(Reply::Locations(3, Err(_)))));
+        assert!(client.poll().is_none());
+    }
 
     #[test]
     fn cursor_change_discards_queued_and_late_replies_only_for_highlights() {

@@ -45,6 +45,12 @@ fn read_message(input: &mut impl BufRead) -> Result<Value> {
 }
 
 fn write_message(output: &mut impl Write, message: &Value) -> Result<()> {
+    if message["type"] == "request" && message.get("seq").is_some() {
+        serde_json::to_writer(&mut *output, message)?;
+        output.write_all(b"\n")?;
+        output.flush()?;
+        return Ok(());
+    }
     let body = serde_json::to_vec(message)?;
     write!(output, "Content-Length: {}\r\n\r\n", body.len())?;
     output.write_all(&body)?;
@@ -99,7 +105,12 @@ impl Server {
             .spawn(move || {
                 loop {
                     match read_message(&mut input) {
-                        Ok(message) => {
+                        Ok(mut message) => {
+                            if message["type"] == "response"
+                                && let Some(id) = message["request_seq"].as_u64()
+                            {
+                                message["id"] = id.into();
+                            }
                             // Ignore diagnostics, logs and progress notifications.
                             if message.get("id").is_some()
                                 && events.send(Event::Message(message)).is_err()

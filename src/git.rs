@@ -11,7 +11,7 @@ pub struct Repo {
     pub root: PathBuf,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
     Working,
     Staged,
