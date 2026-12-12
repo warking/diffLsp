@@ -20,7 +20,7 @@ use crossterm::{
     execute,
 };
 use git::{Mode, Repo};
-use std::{env, io, path::PathBuf, time::Duration};
+use std::{env, io, path::PathBuf};
 
 const USAGE: &str = "difflsp [-C DIR] [--staged | BASE TIP] [--no-diff] [--no-lsp | --trust]
 difflsp --version
@@ -67,7 +67,8 @@ fn main() -> Result<()> {
     };
     // Load before entering the alternate screen so a config error prints normally.
     let config = config::Config::load()?;
-    let mut app = app::App::new(repo, mode, show_diff, trust, config.keys)?;
+    workspace::cleanup_abandoned(&env::temp_dir());
+    let mut app = app::App::new(repo, mode, show_diff, trust, config)?;
     // try_init's panic hook restores the screen; this guard's Drop also runs
     // while unwinding, so the shell gets its keyboard and paste modes back.
     let mut terminal = ratatui::try_init()?;
@@ -106,6 +107,26 @@ impl Drop for Modes {
     }
 }
 
+fn handle_event(event: Event, app: &mut app::App, dirty: &mut bool) -> bool {
+    match event {
+        Event::Key(key) if key.kind != KeyEventKind::Release => {
+            match app.key(key) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(e) => app.notice = format!("{e:#}"),
+            }
+            *dirty = true;
+        }
+        Event::Paste(text) => {
+            app.paste(&text);
+            *dirty = true;
+        }
+        Event::Resize(..) => *dirty = true,
+        _ => {}
+    }
+    false
+}
+
 fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App) -> Result<()> {
     let mut dirty = true;
     loop {
@@ -113,23 +134,8 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App) -> Result<()
             terminal.draw(|f| ui::draw(f, app))?;
             dirty = false;
         }
-        if event::poll(Duration::from_millis(50))? {
-            match event::read()? {
-                Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    match app.key(key) {
-                        Ok(true) => return Ok(()),
-                        Ok(false) => {}
-                        Err(e) => app.notice = format!("{e:#}"),
-                    }
-                    dirty = true;
-                }
-                Event::Paste(text) => {
-                    app.paste(&text);
-                    dirty = true;
-                }
-                Event::Resize(..) => dirty = true,
-                _ => {}
-            }
+        if event::poll(app.poll_timeout())? && handle_event(event::read()?, app, &mut dirty) {
+            return Ok(());
         }
     }
 }

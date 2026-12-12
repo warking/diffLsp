@@ -6,7 +6,7 @@ Git and language servers run as external processes; diffLsp is a single native R
 
 ## Features
 
-- **Side-by-side review** — previous, current and unified diff panes with syntax highlighting, inline word diffs, and bracket pair guides that highlight the block holding the cursor. Resize the two source panes and hide the file list as you need.
+- **Side-by-side review** — the repository-relative path wraps above both source panes. The previous, current and unified diff panes show the cursor position on their right borders. Resize the source panes or hide the file list as needed. Syntax highlighting, inline word diffs and bracket pair guides help you follow changes.
 - **Any comparison** — worktree vs. index, index vs. `HEAD`, two arbitrary revisions, a branch, a commit, or a stash.
 - **Staging** — stage or unstage whole files, hunks, or a marked range of diff lines, then commit.
 - **Code intelligence on both sides** — symbol highlighting, symbol picker, peek definition with a hover summary (signature and docs), and all references. Each revision gets its own language server workspace, so historical code resolves against historical code.
@@ -72,6 +72,8 @@ These are the defaults; see [Configuration](#configuration) to change them. `Esc
 | `Ctrl+Cmd+0` | Make both source panes equal |
 | `Esc` | Clear selection, or return to the file list |
 
+Worktree (`1`) watches for changes automatically, including new files, deletions and edits to the selected file. The list and diff update about once a second, keeping the current file selected when possible. Updates pause while a dialog is open. Other views don't watch; use `r` to refresh manually.
+
 ### Movement and search
 
 | Key | Action |
@@ -126,7 +128,13 @@ The copied Markdown lists each comment with its file, line range, revision and q
 
 diffLsp reads `$XDG_CONFIG_HOME/diffLsp/config.toml`, or `~/.config/diffLsp/config.toml` when `XDG_CONFIG_HOME` is unset. The file is optional; a mistake in it (unknown action, bad key, conflicting bindings) stops diffLsp at startup with the file path and the problem.
 
+The source and unified diff panes underline the current line by default, keeping addition, deletion and selection backgrounds visible. Set `style = "whole_line"` to use a background instead. The optional `color` sets the underline or background in all panes. Omit it for distinct focused and unfocused colors. Terminals without underline color support may use the text color.
+
 ```toml
+[current_line]
+style = "underline"                 # or "whole_line"
+color = "#72D3EB"                   # optional: #RRGGBB or a name like "cyan"
+
 [keys]
 peek_definition = "ctrl+k"          # a string or a list; replaces the default keys
 references = ["F12", "shift+F12"]
@@ -149,6 +157,8 @@ A key is a character (`"G"` and `"g"` differ) or a named key — `tab`, `space`,
 ## Language servers
 
 Language servers can execute project code, so diffLsp asks once per session before starting any (or pass `--trust` / `--no-lsp`). A server starts the first time you focus a source pane, separately for each revision. Historical revisions are materialized into temporary directories using a private Git index; your index and working tree are never touched.
+
+Snapshots are removed when no longer needed. If diffLsp crashes or is force-quit, the next launch cleans up abandoned snapshots in the same temporary directory. Active sessions and unmarked directories from older versions are left alone.
 
 | Files | Server |
 |---|---|

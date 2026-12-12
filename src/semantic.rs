@@ -357,15 +357,37 @@ mod tests {
     }
 
     #[test]
+    fn switching_files_before_the_next_poll_refreshes_the_index_snapshot() -> Result<()> {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let tmp = tempfile::tempdir()?;
+        let repo = Repo::from_root(tmp.path().into());
+        repo.run(&["init", "-q"])?;
+        for name in ["a", "b"] {
+            std::fs::write(tmp.path().join(name), "index")?;
+        }
+        repo.run(&["add", "a", "b"])?;
+        for name in ["a", "b"] {
+            std::fs::write(tmp.path().join(name), "disk")?;
+        }
+        let mut app =
+            crate::app::App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        let old = app.semantic.workspaces.as_ref().unwrap()[0].prepare()?;
+        assert_eq!(std::fs::read_to_string(old.join("a"))?, "index");
+        std::fs::write(tmp.path().join("dependency"), "staged")?;
+        app.repo.run(&["add", "dependency"])?;
+        for key in [KeyCode::Char('j'), KeyCode::Enter] {
+            app.key(KeyEvent::new(key, KeyModifiers::NONE))?;
+        }
+        let new = app.semantic.workspaces.as_ref().unwrap()[0].prepare()?;
+        assert_eq!(std::fs::read_to_string(new.join("dependency"))?, "staged");
+        Ok(())
+    }
+
+    #[test]
     fn failed_start_is_reported_once_until_the_file_closes() {
         let tmp = tempfile::tempdir().unwrap();
         let mut state = Semantic::new(Some(true));
-        state.reset(
-            &Repo {
-                root: tmp.path().into(),
-            },
-            &Mode::Working,
-        );
+        state.reset(&Repo::from_root(tmp.path().into()), &Mode::Working);
         let doc = Document::new(Some("text".into()));
         let mut notice = String::new();
         // No language server handles this extension: Client::start fails at once.

@@ -12,10 +12,7 @@ pub(super) fn open(file: &Path, text: &str) -> Value {
 
 pub(super) fn query(id: u64, query: Query, file: &Path) -> Value {
     let mut arguments = json!({"file":file});
-    if let Query::Highlights(line, column)
-    | Query::Lookup(_, line, column)
-    | Query::Hover(line, column) = query
-    {
+    if let Some((line, column)) = query.position() {
         arguments["line"] = (line + 1).into();
         arguments["offset"] = (column + 1).into();
     }

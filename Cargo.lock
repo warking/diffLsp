@@ -180,6 +180,7 @@ dependencies = [
  "anyhow",
  "crossterm",
  "ratatui",
+ "rustix 1.1.6",
  "serde_json",
  "similar",
  "syntect",

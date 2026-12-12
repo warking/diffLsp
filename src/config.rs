@@ -1,13 +1,56 @@
-//! User configuration: `config.toml` with a `[keys]` table that rebinds actions.
+//! User configuration: key bindings and current-line highlighting.
 
 use anyhow::{Context as _, anyhow, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::Color;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
 #[derive(Default)]
 pub struct Config {
     pub keys: Keymap,
+    pub current_line: CurrentLine,
+}
+
+#[derive(Default, Clone, Copy)]
+pub enum LineStyle {
+    #[default]
+    Underline,
+    WholeLine,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct CurrentLine {
+    pub style: LineStyle,
+    pub color: Option<Color>,
+}
+
+impl CurrentLine {
+    fn configure(&mut self, table: &toml::Table) -> anyhow::Result<()> {
+        for (key, value) in table {
+            match key.as_str() {
+                "style" => {
+                    self.style = match value.as_str() {
+                        Some("underline") => LineStyle::Underline,
+                        Some("whole_line") => LineStyle::WholeLine,
+                        _ => bail!("`current_line.style` must be `underline` or `whole_line`"),
+                    };
+                }
+                "color" => {
+                    let color = value
+                        .as_str()
+                        .filter(|s| s.is_ascii())
+                        .and_then(|s| s.parse().ok())
+                        .context(
+                            "`current_line.color` must be a color like \"#72D3EB\" or \"cyan\"",
+                        )?;
+                    self.color = Some(color);
+                }
+                _ => bail!("unknown setting `current_line.{key}`"),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Config {
@@ -39,19 +82,18 @@ impl Config {
 
     pub fn parse(text: &str) -> anyhow::Result<Config> {
         let table: toml::Table = text.parse().context("invalid TOML")?;
-        let mut keys = Keymap::default();
+        let mut config = Config::default();
         for (section, value) in &table {
+            let toml::Value::Table(settings) = value else {
+                bail!("`{section}` must be a table");
+            };
             match section.as_str() {
-                "keys" => {
-                    let toml::Value::Table(bindings) = value else {
-                        bail!("`keys` must be a table");
-                    };
-                    keys.configure(bindings)?;
-                }
+                "keys" => config.keys.configure(settings)?,
+                "current_line" => config.current_line.configure(settings)?,
                 _ => bail!("unknown section `{section}`"),
             }
         }
-        Ok(Config { keys })
+        Ok(config)
     }
 }
 
@@ -469,6 +511,22 @@ mod tests {
             normal(&keys, KeyCode::Char('0'), NONE),
             Some(Action::LineStart)
         );
+    }
+
+    #[test]
+    fn rejects_invalid_current_line_settings() {
+        for (key, value) in [
+            ("style", "'bold'"),
+            ("color", "'#12ZZ00'"),
+            ("color", "42"),
+            ("colour", "'blue'"),
+        ] {
+            let message = error(&format!("[current_line]\n{key} = {value}"));
+            assert!(
+                message.contains(&format!("current_line.{key}")),
+                "{message}"
+            );
+        }
     }
 
     #[test]

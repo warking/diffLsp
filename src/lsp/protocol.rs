@@ -58,10 +58,7 @@ pub(super) fn cancel(id: u64) -> Value {
 
 pub(super) fn query(id: u64, query: Query, uri: &str, references: bool) -> Value {
     let mut params = json!({"textDocument":{"uri":uri}});
-    if let Query::Highlights(line, column)
-    | Query::Lookup(_, line, column)
-    | Query::Hover(line, column) = query
-    {
+    if let Some((line, column)) = query.position() {
         params["position"] = json!({"line":line, "character":column});
     }
     let method = match query {
@@ -232,6 +229,15 @@ fn symbols(raw: &Value, uri: &str) -> Vec<Symbol> {
     out
 }
 
+/// Code blocks, without the blank lines around them, one per line.
+fn append_code(out: &mut Summary, block: &str) {
+    append(
+        &mut out.code,
+        block.trim_start_matches('\n').trim_end(),
+        "\n",
+    );
+}
+
 fn append(target: &mut String, text: &str, separator: &str) {
     if text.is_empty() {
         return;
@@ -261,13 +267,6 @@ fn markdown(text: &str, out: &mut Summary) {
             docs.push('\n');
         }
     }
-    fn flush(block: &str, out: &mut Summary) {
-        append(
-            &mut out.code,
-            block.trim_start_matches('\n').trim_end(),
-            "\n",
-        );
-    }
     let mut docs = String::new();
     // The closing fence must use the same character, at least as many times.
     let mut fence: Option<(char, usize, String)> = None;
@@ -283,7 +282,7 @@ fn markdown(text: &str, out: &mut Summary) {
             if marker.is_some_and(|(c, n)| {
                 c == *mark && n >= *size && trimmed.trim_start_matches(c).is_empty()
             }) {
-                flush(block, out);
+                append_code(out, block);
                 fence = None;
                 blank(&mut docs);
             } else {
@@ -303,7 +302,7 @@ fn markdown(text: &str, out: &mut Summary) {
         }
     }
     if let Some((_, _, block)) = fence {
-        flush(&block, out);
+        append_code(out, &block);
     }
     append(&mut out.docs, docs.trim(), "\n\n");
 }
@@ -317,11 +316,7 @@ fn marked(item: &Value, out: &mut Summary) {
                 Some("markdown") => markdown(value, out),
                 Some(_) => append(&mut out.docs, value.trim(), "\n\n"),
                 // MarkedString {language, value} is always code.
-                None => append(
-                    &mut out.code,
-                    value.trim_start_matches('\n').trim_end(),
-                    "\n",
-                ),
+                None => append_code(out, value),
             }
         }
         _ => {}

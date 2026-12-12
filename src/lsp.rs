@@ -86,6 +86,15 @@ enum Query {
 const SLOTS: usize = 3;
 
 impl Query {
+    /// Zero-based line and UTF-16 column of a positional query.
+    const fn position(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Highlights(line, column)
+            | Self::Lookup(_, line, column)
+            | Self::Hover(line, column) => Some((line, column)),
+            Self::Symbols => None,
+        }
+    }
     /// Symbols and lookups replace each other; nothing else does.
     const fn slot(self) -> usize {
         match self {

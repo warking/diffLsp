@@ -194,16 +194,11 @@ impl Drop for Server {
     fn drop(&mut self) {
         // Clean up descendants too (tsserver, build tools). Never wait for
         // pipe threads: descendants outside our group might inherit the fds.
+        // process_group(0) made the unreaped child its group leader.
         #[cfg(unix)]
         {
-            unsafe extern "C" {
-                fn killpg(group: i32, signal: i32) -> i32;
-            }
-            // SAFETY: process_group(0) made this child the group leader. It
-            // hasn't been reaped, so its PID cannot have been reused.
-            unsafe {
-                killpg(self.child.id() as i32, 9);
-            }
+            use rustix::process::{Pid, Signal, kill_process_group};
+            let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
         }
         let _ = self.child.kill();
         let _ = self.child.wait();

@@ -92,6 +92,10 @@ fn markers(program: &str) -> &'static [&'static str] {
     }
 }
 
+fn has_any(dir: &Path, names: &[&str]) -> bool {
+    names.iter().any(|name| dir.join(name).exists())
+}
+
 fn check(file: PathBuf) -> Option<PathBuf> {
     let meta = file.metadata().ok()?;
     #[cfg(unix)]
@@ -287,18 +291,16 @@ impl Language {
         relative: &Path,
     ) -> Result<(Command, PathBuf, Backend)> {
         let dirs = || relative.ancestors().skip(1).map(|dir| repo.join(dir));
-        let nearest =
-            |names: &[&str]| dirs().find(|dir| names.iter().any(|m| dir.join(m).exists()));
+        let nearest = |names: &[&str]| dirs().find(|dir| has_any(dir, names));
         // Server choice uses flat markers, not root tiers. A Deno marker
         // beats package.json in the same directory, never in a parent.
         let js = self.commands == JS;
         let deno = js
             && dirs()
                 .find_map(|dir| {
-                    let has = |names: &[&str]| names.iter().any(|m| dir.join(m).exists());
-                    if has(DENO) {
+                    if has_any(&dir, DENO) {
                         Some(true)
-                    } else if has(CONFIG) || has(&["package.json"]) {
+                    } else if has_any(&dir, CONFIG) || has_any(&dir, &["package.json"]) {
                         Some(false)
                     } else {
                         None

@@ -1,7 +1,7 @@
 use crate::text::{self, width};
 use crate::{
     app::{App, Input, Modal},
-    config::Action,
+    config::{Action, CurrentLine, LineStyle},
     git::Mode,
     lsp::Range,
     review::{Focus, Review},
@@ -10,7 +10,6 @@ use ratatui::{
     prelude::*,
     widgets::{Block, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
 };
-use std::ops::RangeInclusive;
 mod feedback;
 pub mod help;
 
@@ -321,15 +320,27 @@ fn minimap(
     }
 }
 
-/// Change, hunk and selection colors of patch row or source row `n`.
+fn highlight_line(style: Style, line: CurrentLine, active: bool) -> Style {
+    match line.style {
+        LineStyle::Underline => style
+            .underlined()
+            .underline_color(line.color.unwrap_or(if active { ACCENT } else { DIM })),
+        LineStyle::WholeLine => style.bg(line.color.unwrap_or(if active { ACTIVE } else { BAR })),
+    }
+}
+
+/// Both panes use the same patch metadata for line and word colors.
 fn row_style(
     review: &Review,
     focus: Focus,
-    n: usize,
+    patch: Option<usize>,
     line: &str,
-    selection: Option<&RangeInclusive<usize>>,
+    marked: bool,
 ) -> Style {
     let style = Style::new().fg(TEXT);
+    let Some(n) = patch else {
+        return style;
+    };
     if focus == Focus::Diff {
         let mut style = if review.rows[n].change {
             if line.starts_with('+') {
@@ -344,31 +355,21 @@ fn row_style(
         } else {
             style
         };
-        if selection.is_some_and(|r| r.contains(&n)) {
+        if marked {
             style = style.bg(HIT);
         }
         style
+    } else if !review.rows[n].change {
+        style
+    } else if focus == Focus::Old {
+        style.fg(RED).bg(Color::Rgb(52, 28, 38))
     } else {
-        let s = review.side(focus);
-        if review.patch_at(s, n).is_some_and(|p| review.rows[p].change) {
-            if s == 0 {
-                style.fg(RED).bg(Color::Rgb(52, 28, 38))
-            } else {
-                style.fg(GREEN).bg(Color::Rgb(20, 44, 38))
-            }
-        } else {
-            style
-        }
+        style.fg(GREEN).bg(Color::Rgb(20, 44, 38))
     }
 }
 
 /// Syntax colors, changed words, semantic ranges and search matches of row `n`.
-fn row_paint<'a>(
-    a: &'a App,
-    focus: Focus,
-    n: usize,
-    selection: Option<&RangeInclusive<usize>>,
-) -> Paint<'a> {
+fn row_paint(a: &App, focus: Focus, n: usize, patch: Option<usize>, marked: bool) -> Paint<'_> {
     let review = &a.review;
     let diff = focus == Focus::Diff;
     let source = a.focus == focus && !diff;
@@ -380,8 +381,10 @@ fn row_paint<'a>(
     };
     if let Some((side, row)) = review.source_row(focus, n) {
         paint.tokens = review.syntax[side].tokens(row);
-        if !diff || !selection.is_some_and(|r| r.contains(&n)) {
-            paint.words = review.changed_words(side, row);
+        if let Some(patch) = patch
+            && !marked
+        {
+            paint.words = review.changed_words(side, patch);
             paint.word_bg = Some(if side == 0 {
                 Color::Rgb(106, 40, 54)
             } else {
@@ -406,7 +409,8 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
     let s = review.side(focus);
     let diff = focus == Focus::Diff;
     let doc = if diff { &review.patch } else { &review.docs[s] };
-    let label = if doc.len() > 0 {
+    let show_cursor = diff || review.show_source_cursor(s, a.focus);
+    let label = if show_cursor && doc.len() > 0 {
         format!("{title} · {}/{}", doc.row + 1, doc.len())
     } else {
         title.into()
@@ -426,8 +430,12 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
         );
         return;
     }
-    if !diff {
-        let hits = if active { a.semantic.ranges(0) } else { &[] };
+    if show_cursor {
+        let hits = if active && !diff {
+            a.semantic.ranges(0)
+        } else {
+            &[]
+        };
         minimap(f, inner, doc, hits, active);
     }
     let start = top(doc.row, doc.len(), inner.height as usize);
@@ -454,37 +462,37 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
         let (first, last) = a.comment_range();
         first..=last
     });
-    let path = &a.files[a.index].path;
-    let notes: Vec<RangeInclusive<usize>> = a
-        .comments
-        .items
-        .iter()
-        .filter(|note| note.side == focus && note.mode == a.mode && note.file == *path)
-        .map(|note| note.start..=note.end)
-        .collect();
+    if let Some(path) = a.loaded_path() {
+        for note in &a.comments.items {
+            if note.side != focus || note.mode != a.mode || note.file != path {
+                continue;
+            }
+            for n in note.start.max(start)..note.end.saturating_add(1).min(end) {
+                let y = inner.y + (n - start) as u16;
+                f.buffer_mut()[(inner.x - 1, y)].set_char('●').set_fg(GREEN);
+            }
+        }
+    }
     for (n, mut rect) in (start..end).zip(inner.rows()) {
         let line = doc.line(n);
-        let current = n == doc.row;
-        let mut style = row_style(review, focus, n, line, selection.as_ref());
+        let current = show_cursor && n == doc.row;
+        let patch = if diff { Some(n) } else { review.patch_at(s, n) };
+        let selected = diff && selection.as_ref().is_some_and(|r| r.contains(&n));
+        let mut style = row_style(review, focus, patch, line, selected);
         if current {
-            style = style.bg(if active { ACTIVE } else { BAR });
+            style = highlight_line(style, a.current_line, active);
         }
         if marked.as_ref().is_some_and(|r| r.contains(&n)) {
             style = style.bg(HIT);
         }
         f.buffer_mut().set_style(rect, style);
-        if notes.iter().any(|r| r.contains(&n)) {
-            f.buffer_mut()[(inner.x - 1, rect.y)]
-                .set_char('●')
-                .set_fg(GREEN);
-        }
         if !diff {
             let number = format!("{:>w$} ", n + 1, w = gutter as usize - 1);
             f.render_widget(number.fg(if current { ACCENT } else { DIM }), rect);
             rect.x += gutter.min(rect.width);
             rect.width = rect.width.saturating_sub(gutter);
         }
-        let paint = row_paint(a, focus, n, selection.as_ref());
+        let paint = row_paint(a, focus, n, patch, selected);
         let cursor = (current && active).then_some(doc.col);
         code(f, rect, line, scroll, cursor, n, paint);
         if let Some(overlay) = &overlay {
@@ -877,13 +885,13 @@ fn picker(f: &mut Frame, p: &crate::app::Picker) {
         f.buffer_mut().set_style(row, Style::new().fg(ACCENT));
         row.x += 3.min(row.width);
         row.width = row.width.saturating_sub(3);
-        field(f, row, &p.query);
+        field(f, row, p.query());
     }
     let start = p
         .selected
         .saturating_sub(inner.height.saturating_sub(2) as usize);
-    let mut matches = p.matching().skip(start).peekable();
-    if matches.peek().is_none()
+    let matches = p.matching().skip(start);
+    if matches.len() == 0
         && let Some(row) = rows.next()
     {
         f.render_widget(" No matches".fg(DIM), row);
@@ -940,15 +948,74 @@ fn diff_height(body: u16, show: bool) -> u16 {
     if show { (body / 3).max(4).min(body) } else { 0 }
 }
 
-pub fn half_page(height: u16, show_diff: bool, focus: Focus) -> isize {
-    let body = height.saturating_sub(3); // header, status, shortcuts
-    let patch = diff_height(body, show_diff);
-    let pane = if focus == Focus::Diff {
+/// Wrap without losing spaces in filenames or splitting a wide character.
+fn path_rows(mut path: &str, columns: u16) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if path.is_empty() {
+            return None;
+        }
+        if path.len() <= columns as usize && !path.contains('\t') {
+            return Some(std::mem::take(&mut path));
+        }
+        let mut used = 0;
+        for (i, ch) in path.char_indices() {
+            used += width(ch);
+            if used > columns as usize && i > 0 {
+                let (row, rest) = path.split_at(i);
+                path = rest;
+                return Some(row);
+            }
+        }
+        Some(std::mem::take(&mut path))
+    })
+}
+
+fn page_areas(a: &App, area: Rect) -> [Rect; 4] {
+    let status = !a.notice.is_empty();
+    Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(u16::from(status)),
+        Constraint::Length(1),
+    ])
+    .areas(area)
+}
+
+/// Shared by drawing and half-page motion, including wrapped path rows.
+fn review_areas(a: &App, body: Rect) -> [Rect; 4] {
+    let sidebar = if (a.show_files && body.width >= 108) || a.focus == Focus::Files {
+        (body.width / 4).clamp(16, 36)
+    } else {
+        0
+    };
+    let [list, main] =
+        Layout::horizontal([Constraint::Length(sidebar), Constraint::Min(1)]).areas(body);
+    if a.files.is_empty() {
+        return [list, Rect::default(), main, Rect::default()];
+    }
+    let patch = diff_height(main.height, a.show_diff);
+    // Leave room for the source borders and at least one line of code.
+    let header = path_rows(a.loaded_path().unwrap_or_default(), main.width)
+        .take(main.height.saturating_sub(patch + 3) as usize)
+        .count();
+    let [path, sources, patch] = Layout::vertical([
+        Constraint::Length(header as u16),
+        Constraint::Min(1),
+        Constraint::Length(patch),
+    ])
+    .areas(main);
+    [list, path, sources, patch]
+}
+
+pub fn half_page(a: &App, width: u16, height: u16) -> isize {
+    let [_, body, _, _] = page_areas(a, Rect::new(0, 0, width, height));
+    let [_, _, sources, patch] = review_areas(a, body);
+    let pane = if a.focus == Focus::Diff {
         patch
     } else {
-        body - patch
+        sources
     };
-    (pane.saturating_sub(2) / 2).max(1) as isize
+    (pane.height.saturating_sub(2) / 2).max(1) as isize
 }
 
 const VIEWS: [(Action, &str); 5] = [
@@ -959,6 +1026,28 @@ const VIEWS: [(Action, &str); 5] = [
     (Action::Stashes, "Stashes"),
 ];
 
+fn view_spans(keys: &crate::config::Keymap, active: Option<Action>) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (action, name) in VIEWS {
+        let is_active = active == Some(action);
+        let key = keys.labels(action).first();
+        let text = match key {
+            Some(label) => format!(" {label} {name} "),
+            None if is_active => format!(" {name} "),
+            None => continue,
+        };
+        if !spans.is_empty() {
+            spans.push(" ".into());
+        }
+        spans.push(if is_active {
+            Span::styled(text, selected(true))
+        } else {
+            Span::styled(text, Style::new().fg(DIM))
+        });
+    }
+    spans
+}
+
 pub fn draw(f: &mut Frame, a: &App) {
     let area = f.area();
     if area.width < 42 || area.height < 11 {
@@ -967,34 +1056,20 @@ pub fn draw(f: &mut Frame, a: &App) {
         f.render_widget(format!("difflsp · enlarge terminal (42 × 11){quit}"), area);
         return;
     }
-    let [header, body, status, keys] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(area);
-    let (mode, old, new) = match &a.mode {
-        Mode::Working => ("Worktree", "Index", "Disk"),
-        Mode::Staged => ("Staged", "HEAD", "Index"),
-        Mode::Between(x, y) => ("Review", crate::git::short(x), crate::git::short(y)),
+    let [header, body, status, keys] = page_areas(a, area);
+    let (old, new) = match &a.mode {
+        Mode::Working => ("Index", "Disk"),
+        Mode::Staged => ("HEAD", "Index"),
+        Mode::Between(x, y) => (crate::git::short(x), crate::git::short(y)),
     };
-    let views = VIEWS.map(|(action, name)| (Some(action), name));
-    let title = Line::from(vec![
+    let mut title = vec![
         " difflsp ".black().bg(ACCENT).bold(),
         format!("  {}  ", a.branch).fg(GREEN),
-        mode.bold(),
-        format!(" {}", hint_bar(&a.keys, &views)).fg(DIM),
-    ]);
-    f.render_widget(Paragraph::new(title).bg(BAR).fg(TEXT), header);
-    let sidebar = if (a.show_files && body.width >= 108) || a.focus == Focus::Files {
-        (body.width / 4).clamp(16, 36)
-    } else {
-        0
-    };
-    let [list, main] =
-        Layout::horizontal([Constraint::Length(sidebar), Constraint::Min(1)]).areas(body);
-    if sidebar > 0 {
+    ];
+    title.extend(view_spans(&a.keys, a.view));
+    f.render_widget(Paragraph::new(Line::from(title)).bg(BAR).fg(TEXT), header);
+    let [list, path, sources, patch] = review_areas(a, body);
+    if list.width > 0 {
         files(f, a, list);
     }
     if a.files.is_empty() {
@@ -1008,11 +1083,24 @@ pub fn draw(f: &mut Frame, a: &App) {
             text += &keys.join(" ");
             text.push('.');
         }
-        f.render_widget(Paragraph::new(text).centered().fg(DIM), main);
+        f.render_widget(Paragraph::new(text).centered().fg(DIM), sources);
     } else {
-        let diff_height = diff_height(main.height, a.show_diff);
-        let [sources, patch] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(diff_height)]).areas(main);
+        if let Some(name) = a.loaded_path() {
+            f.buffer_mut()
+                .set_style(path, Style::new().bg(BAR).fg(TEXT));
+            let mut remaining = name;
+            for (row, part) in path.rows().zip(path_rows(name, path.width)) {
+                if row.bottom() == path.bottom() && remaining.len() > part.len() {
+                    // Too tall even when wrapped: preserve the filename at the end.
+                    f.buffer_mut()[(row.x, row.y)].set_char('…');
+                    let tail = Rect::new(row.x + 1, row.y, row.width - 1, 1);
+                    f.render_widget(Line::from(remaining).right_aligned(), tail);
+                    break;
+                }
+                f.buffer_mut().set_string(row.x, row.y, part, Style::new());
+                remaining = &remaining[part.len()..];
+            }
+        }
         let [left, right] = Layout::horizontal([
             Constraint::Ratio(a.split.into(), 100),
             Constraint::Ratio((100 - a.split).into(), 100),
@@ -1025,24 +1113,16 @@ pub fn draw(f: &mut Frame, a: &App) {
             pane(f, a, patch, Focus::Diff, "Diff");
         }
     }
-    let message = if !a.notice.is_empty() {
-        a.notice.as_str()
-    } else if let Some(file) = a.files.get(a.index) {
-        &file.path
+    if !a.notice.is_empty() {
+        f.render_widget(Paragraph::new(a.notice.as_str()).yellow().bg(BAR), status);
+    }
+    if let Some((path, file)) = a.loaded_path().zip(a.files.get(a.index))
+        && path != file.path
+    {
+        f.render_widget(format!("Loading {}", file.path).fg(TEXT).bg(BAR), keys);
     } else {
-        ""
-    };
-    f.render_widget(
-        Paragraph::new(message)
-            .fg(if a.notice.is_empty() {
-                TEXT
-            } else {
-                Color::Yellow
-            })
-            .bg(BAR),
-        status,
-    );
-    f.render_widget(hints(a).fg(ACCENT), keys);
+        f.render_widget(hints(a).fg(ACCENT), keys);
+    }
     if let Some(m) = &a.modal {
         modal(f, a, m);
     }
@@ -1095,6 +1175,33 @@ fn hints(a: &App) -> String {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn long_path_wraps_without_losing_spaces_or_wide_characters() {
+        let path = "src/  目录/a long name.rs";
+        let rows: Vec<_> = path_rows(path, 7).collect();
+        assert_eq!(rows.concat(), path);
+        for row in rows {
+            assert!(row.chars().map(width).sum::<usize>() <= 7);
+        }
+    }
+
+    #[test]
+    fn current_line_preserves_diff_colors_unless_whole_line_is_requested() {
+        let base = Style::new().fg(RED).bg(Color::Rgb(52, 28, 38));
+        for active in [false, true] {
+            let style = highlight_line(base, CurrentLine::default(), active);
+            assert!(style.add_modifier.contains(Modifier::UNDERLINED));
+            assert_eq!((style.fg, style.bg), (base.fg, base.bg));
+        }
+        let parse = |text| crate::config::Config::parse(text).unwrap().current_line;
+        let line = parse("[current_line]\ncolor = '#abcdef'");
+        let style = highlight_line(base, line, true);
+        assert_eq!(style.underline_color, Some(Color::Rgb(171, 205, 239)));
+        assert_eq!(style.bg, base.bg);
+        let line = parse("[current_line]\nstyle = 'whole_line'\ncolor = 'blue'");
+        assert_eq!(highlight_line(base, line, false), base.bg(Color::Blue));
+    }
 
     /// Renders `line` into a 6-cell row and returns each cell's symbol and background.
     fn render(line: &str, cursor: Option<usize>) -> Vec<(String, Option<Color>)> {
@@ -1167,5 +1274,23 @@ mod tests {
         let frame = terminal.draw(|f| editor(f, f.area(), &input)).unwrap();
         assert_eq!(frame.buffer[(0, 1)].bg, ACCENT);
         assert_eq!(frame.buffer[(2, 0)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn header_views_highlight_only_the_active_item() {
+        let keys = crate::config::Keymap::default();
+        let spans = view_spans(&keys, Some(Action::Commits));
+        let highlighted: Vec<_> = spans
+            .iter()
+            .filter(|s| s.style == selected(true))
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(highlighted, [" 4 Commits "]);
+        // CLI revision comparisons highlight none of 1–5.
+        assert!(
+            view_spans(&keys, None)
+                .iter()
+                .all(|s| s.style != selected(true))
+        );
     }
 }

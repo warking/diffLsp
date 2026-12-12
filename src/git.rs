@@ -1,15 +1,154 @@
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail, ensure};
 
-#[derive(Clone, Debug)]
 pub struct Repo {
     pub root: PathBuf,
+    batch: Mutex<BatchState>,
+}
+
+impl Clone for Repo {
+    fn clone(&self) -> Self {
+        Self::from_root(self.root.clone())
+    }
+}
+
+impl fmt::Debug for Repo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Repo").field("root", &self.root).finish()
+    }
+}
+
+#[derive(Default)]
+struct BatchState {
+    process: Option<Batch>,
+    /// Set if the installed git does not support `cat-file --batch-command`.
+    unsupported: bool,
+}
+
+/// Long-running `git cat-file --batch-command` process for reading blobs
+/// without spawning two git processes per side.
+struct Batch {
+    child: Child,
+    stdin: Option<BufWriter<ChildStdin>>,
+    stdout: BufReader<ChildStdout>,
+    succeeded: bool,
+}
+
+enum BatchError {
+    /// Logical error (missing object, non-blob, >10 MiB); stream stays in sync.
+    Object(anyhow::Error),
+    /// Process or protocol error; caller should drop the process and fall back.
+    Transport,
+}
+
+fn parse_batch_header(line: &str) -> Option<(&str, u64)> {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let mut parts = line.split(' ');
+    let oid = parts.next()?;
+    let kind = parts.next()?;
+    let size = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() || oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((kind, size))
+}
+
+impl Batch {
+    fn spawn(root: &Path) -> Result<Self> {
+        let mut child = command(root)
+            .args(["cat-file", "--batch-command"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Starting git cat-file")?;
+        let stdin = BufWriter::new(child.stdin.take().context("Missing git stdin")?);
+        let stdout = BufReader::new(child.stdout.take().context("Missing git stdout")?);
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+            succeeded: false,
+        })
+    }
+
+    fn send(&mut self, verb: &str, spec: &str) -> Result<(), BatchError> {
+        let stdin = self.stdin.as_mut().ok_or(BatchError::Transport)?;
+        writeln!(stdin, "{verb} {spec}").map_err(|_| BatchError::Transport)?;
+        stdin.flush().map_err(|_| BatchError::Transport)
+    }
+
+    fn read_header(&mut self) -> Result<String, BatchError> {
+        let mut line = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut line)
+            .map_err(|_| BatchError::Transport)?;
+        if n == 0 {
+            return Err(BatchError::Transport);
+        }
+        Ok(line)
+    }
+
+    fn blob(&mut self, spec: &str, path: &str) -> Result<Vec<u8>, BatchError> {
+        // Check type and size first so oversized blobs are never streamed.
+        self.send("info", spec)?;
+        let header = self.read_header()?;
+        let Some((kind, size)) = parse_batch_header(&header) else {
+            self.succeeded = true;
+            return Err(BatchError::Object(anyhow::anyhow!(
+                "git cat-file: {}",
+                header.trim()
+            )));
+        };
+        self.succeeded = true;
+        if kind != "blob" {
+            return Err(BatchError::Object(anyhow::anyhow!(
+                "git cat-file: expected blob, got {kind}: {path}"
+            )));
+        }
+        if size > MAX_BYTES {
+            return Err(BatchError::Object(anyhow::anyhow!(
+                "Blob exceeds 10 MiB: {path}"
+            )));
+        }
+        self.send("contents", spec)?;
+        let header = self.read_header()?;
+        let Some((kind, size)) = parse_batch_header(&header) else {
+            return Err(BatchError::Transport);
+        };
+        if kind != "blob" || size > MAX_BYTES {
+            return Err(BatchError::Transport);
+        }
+        let mut bytes = vec![0u8; size as usize];
+        self.stdout
+            .read_exact(&mut bytes)
+            .map_err(|_| BatchError::Transport)?;
+        let mut lf = [0u8; 1];
+        self.stdout
+            .read_exact(&mut lf)
+            .map_err(|_| BatchError::Transport)?;
+        if lf[0] != b'\n' {
+            return Err(BatchError::Transport);
+        }
+        Ok(bytes)
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,7 +158,7 @@ pub enum Mode {
     Between(String, String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct File {
     pub path: String,
     pub old_path: String,
@@ -39,11 +178,19 @@ impl File {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Comparison {
-    pub old: Option<String>,
-    pub new: Option<String>,
-    pub patch: String,
+    pub old: Option<Arc<str>>,
+    pub new: Option<Arc<str>>,
+    pub patch: Arc<str>,
+}
+
+impl Comparison {
+    pub fn byte_len(&self) -> usize {
+        self.old.as_deref().map_or(0, str::len)
+            + self.new.as_deref().map_or(0, str::len)
+            + self.patch.len()
+    }
 }
 
 pub struct Commit {
@@ -198,16 +345,23 @@ pub(crate) fn check(output: Output) -> Result<Vec<u8>> {
 }
 
 impl Repo {
+    pub(crate) fn from_root(root: PathBuf) -> Self {
+        Self {
+            root,
+            batch: Mutex::default(),
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let mut root = path.canonicalize()?;
         if root.is_file() {
             root.pop();
         }
-        let repo = Self { root };
+        let repo = Self::from_root(root);
         let top = repo.run(&["rev-parse", "--show-toplevel"])?;
-        Ok(Self {
-            root: top.strip_suffix('\n').unwrap_or(&top).into(),
-        })
+        Ok(Self::from_root(
+            top.strip_suffix('\n').unwrap_or(&top).into(),
+        ))
     }
 
     fn git(&self) -> Command {
@@ -292,16 +446,71 @@ impl Repo {
         Ok(())
     }
 
+    /// One git process: stop reading an oversized blob instead of asking its size first.
+    fn blob_oneshot(&self, rev: &str, path: &str) -> Result<String> {
+        let mut child = self
+            .git()
+            .args(["cat-file", "blob", &format!("{rev}:{path}")])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Starting git")?;
+        let mut bytes = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .context("Missing git stdout")?
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes);
+        if bytes.len() as u64 > MAX_BYTES {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("Blob exceeds 10 MiB: {path}");
+        }
+        // Git's own error explains a failed read better than the broken pipe.
+        check(child.wait_with_output()?)?;
+        read?;
+        text(bytes)
+    }
+
     fn blob(&self, rev: &str, path: &str) -> Result<String> {
         let spec = format!("{rev}:{path}");
-        let size = self.run(&["cat-file", "-s", &spec])?;
-        ensure!(
-            size.trim().parse::<u64>()? <= MAX_BYTES,
-            "Blob exceeds 10 MiB: {path}"
-        );
-        text(check(
-            self.git().args(["cat-file", "blob", &spec]).output()?,
-        )?)
+        // A long-lived process can retain the index. Only batch resolved revisions,
+        // and never put a line break into the line-oriented protocol.
+        if matches!(rev, ":0" | "HEAD") || spec.contains(['\n', '\r']) {
+            return self.blob_oneshot(rev, path);
+        }
+        let mut state = self.batch.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.unsupported {
+            drop(state);
+            return self.blob_oneshot(rev, path);
+        }
+        if state.process.is_none() {
+            match Batch::spawn(&self.root) {
+                Ok(batch) => state.process = Some(batch),
+                Err(_) => {
+                    drop(state);
+                    return self.blob_oneshot(rev, path);
+                }
+            }
+        }
+        let result = state.process.as_mut().unwrap().blob(&spec, path);
+        match result {
+            Ok(bytes) => {
+                drop(state);
+                text(bytes)
+            }
+            Err(BatchError::Object(err)) => Err(err),
+            Err(BatchError::Transport) => {
+                let succeeded = state.process.as_ref().is_some_and(|b| b.succeeded);
+                state.process = None;
+                if !succeeded {
+                    state.unsupported = true;
+                }
+                drop(state);
+                self.blob_oneshot(rev, path)
+            }
+        }
     }
 
     // With -z, rename destinations come FIRST in porcelain, but LAST in diff --name-status.
@@ -312,6 +521,7 @@ impl Repo {
             "--untracked-files=all"
         };
         let raw = self.run(&[
+            "--no-optional-locks",
             "status",
             "--porcelain=v1",
             "-z",
@@ -462,9 +672,9 @@ impl Repo {
             check(out)?
         };
         Ok(Comparison {
-            old,
-            new,
-            patch: text(bytes)?,
+            old: old.map(Into::into),
+            new: new.map(Into::into),
+            patch: text(bytes)?.into(),
         })
     }
 
@@ -714,9 +924,7 @@ mod tests {
 
     fn setup() -> Result<(tempfile::TempDir, Repo)> {
         let dir = tempfile::tempdir()?;
-        let repo = Repo {
-            root: dir.path().to_owned(),
-        };
+        let repo = Repo::from_root(dir.path().to_owned());
         repo.run(&["init", "-q"])?;
         repo.run(&["config", "core.autocrlf", "false"])?;
         Ok((dir, repo))
@@ -735,6 +943,20 @@ mod tests {
             "-qm",
             "test",
         ])?;
+        Ok(())
+    }
+
+    #[test]
+    fn index_blob_reads_text_and_rejects_oversized_or_missing_entries() -> Result<()> {
+        let (_dir, repo) = setup()?;
+        fs::write(repo.root.join("big"), vec![b'a'; MAX_BYTES as usize + 1])?;
+        fs::write(repo.root.join("small"), "index\n")?;
+        repo.run(&["add", "big", "small"])?;
+        assert_eq!(repo.blob(":0", "small")?, "index\n");
+        let err = format!("{:#}", repo.blob(":0", "big").unwrap_err());
+        assert!(err.contains("exceeds 10 MiB"), "{err}");
+        let err = format!("{:#}", repo.blob(":0", "missing").unwrap_err());
+        assert!(err.contains("missing") && err.starts_with("git"), "{err}");
         Ok(())
     }
 
@@ -878,5 +1100,55 @@ mod tests {
     fn short_ids() {
         assert_eq!(short("0123456789abcdef"), "01234567");
         assert_eq!(short("abc"), "abc");
+    }
+
+    #[test]
+    fn batch_blob_reuses_worker_recovers_from_missing_and_refreshes_index() -> Result<()> {
+        let (_dir, repo) = setup()?;
+        fs::write(repo.root.join("a b"), "alpha\n")?;
+        fs::write(repo.root.join("empty"), "")?;
+        repo.run(&["add", "."])?;
+        commit(&repo)?;
+
+        let rev = repo.resolve("HEAD", "commit")?;
+        let worker = || {
+            repo.batch
+                .lock()
+                .unwrap()
+                .process
+                .as_ref()
+                .map(|p| p.child.id())
+        };
+        assert_eq!(repo.blob(&rev, "a b")?, "alpha\n");
+        let pid = worker();
+        assert!(pid.is_some() || repo.batch.lock().unwrap().unsupported);
+        assert!(repo.blob(&rev, "no such file").is_err());
+        assert_eq!(repo.blob(&rev, "empty")?, "");
+        assert_eq!(worker(), pid);
+
+        // An external git add must not need a refresh to invalidate the index.
+        assert_eq!(repo.blob(":0", "a b")?, "alpha\n");
+        fs::write(repo.root.join("a b"), "beta\n")?;
+        repo.run(&["add", "a b"])?;
+        assert_eq!(repo.blob(":0", "a b")?, "beta\n");
+        assert_eq!(repo.blob(&rev, "a b")?, "alpha\n");
+
+        // Exercise the older-Git path even on systems with --batch-command.
+        let fallback = repo.clone();
+        fallback.batch.lock().unwrap().unsupported = true;
+        assert_eq!(fallback.blob(&rev, "a b")?, "alpha\n");
+        assert!(fallback.blob(&rev, "missing").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn batch_header_parser_rejects_missing_and_non_hex() {
+        assert_eq!(
+            parse_batch_header("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 blob 0\n"),
+            Some(("blob", 0))
+        );
+        assert_eq!(parse_batch_header("HEAD:a b missing\n"), None);
+        assert_eq!(parse_batch_header("not-hex blob 12\n"), None);
+        assert_eq!(parse_batch_header("abcd blob 12 extra\n"), None);
     }
 }

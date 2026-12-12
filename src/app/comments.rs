@@ -176,7 +176,7 @@ impl App {
             SIDE_NAMES[s]
         ))
     }
-    fn save_comment(&mut self, text: String, location: String) -> Result<()> {
+    fn save_comment(&mut self, text: String, location: String) {
         let (start, end) = self.comment_range();
         let r = &self.review;
         let doc = if self.focus == Focus::Diff {
@@ -213,11 +213,10 @@ impl App {
             "Comment saved · {} review comments",
             self.keys.label(Action::Comments)
         );
-        Ok(())
     }
     fn jump_comment(&mut self, i: usize) -> Result<()> {
         if self.mode != self.comments.items[i].mode {
-            self.refresh(self.comments.items[i].mode.clone())?;
+            self.refresh(self.comments.items[i].mode.clone(), None)?;
         }
         let n = &self.comments.items[i];
         let index = self
@@ -315,7 +314,7 @@ impl App {
                             self.comments.items[i].text = input.text;
                             self.modal = Some(Modal::Comments(Panel::List(i)));
                         } else {
-                            self.save_comment(input.text, location)?;
+                            self.save_comment(input.text, location);
                         }
                         self.comments.dirty = true;
                         return Ok(false);
@@ -343,10 +342,7 @@ impl App {
             }
             Some(Modal::Search(input) | Modal::Commit(input)) => input.paste(text.trim_end()),
             Some(Modal::Line(input)) => input.paste(&digits(text)),
-            Some(Modal::Pick(p)) => {
-                p.query.paste(text.trim_end());
-                p.selected = 0;
-            }
+            Some(Modal::Pick(p)) => p.paste(text),
             _ => {}
         }
     }

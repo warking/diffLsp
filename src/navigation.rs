@@ -79,7 +79,7 @@ impl Peek {
                 .ok()
                 .filter(|m| m.is_file() && m.len() <= crate::git::MAX_BYTES)
                 .and_then(|_| std::fs::read_to_string(&item.path).ok());
-            self.source = Document::new(text);
+            self.source = Document::new(text.map(Into::into));
         }
         self.index = index;
         self.source.jump(item.line, item.column);

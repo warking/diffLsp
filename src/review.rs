@@ -27,9 +27,9 @@ pub struct Document {
     pub col: usize,
 }
 impl Document {
-    pub fn new(text: Option<String>) -> Self {
+    pub fn new(text: Option<Arc<str>>) -> Self {
         let present = text.is_some();
-        let text: Arc<str> = text.unwrap_or_default().into();
+        let text = text.unwrap_or_default();
         let starts = std::iter::once(0)
             .chain(text.match_indices('\n').map(|(i, _)| i + 1))
             .take_while(|i| *i < text.len())
@@ -118,6 +118,13 @@ pub struct Row {
     pub lines: [Option<usize>; 2],
     pub hunk: Option<usize>,
     pub change: bool,
+    pair: Option<usize>,
+}
+
+/// Removed and added patch rows share one lazily computed word diff.
+struct LinePair {
+    lines: [usize; 2],
+    words: std::cell::OnceCell<Words>,
 }
 
 #[derive(Default)]
@@ -129,8 +136,7 @@ pub struct Review {
     pub rows: Vec<Row>,
     pub hunks: Vec<usize>,
     // Pair adjacent removed and added runs in order without inventing patch rows.
-    paired: Vec<Option<usize>>,
-    words: std::collections::HashMap<usize, std::cell::OnceCell<Words>>,
+    pairs: Vec<LinePair>,
     // Sparse per-side anchors allow navigation through unchanged regions outside hunks.
     anchors: [Vec<(usize, usize)>; 2],
     pub mark: Option<usize>,
@@ -242,7 +248,6 @@ impl Review {
             }
             r.rows.push(row);
         }
-        r.paired.resize(r.rows.len(), None);
         let mut i = 0;
         while i < r.rows.len() {
             if !r.rows[i].change {
@@ -263,26 +268,30 @@ impl Review {
                 i += 1;
             }
             for (del, add) in (start..split).zip(added..i) {
-                r.words
-                    .insert(r.rows[del].lines[0].unwrap(), Default::default());
-                r.paired[del] = r.rows[add].lines[1];
-                r.paired[add] = r.rows[del].lines[0];
+                let pair = Some(r.pairs.len());
+                r.rows[del].pair = pair;
+                r.rows[add].pair = pair;
+                r.pairs.push(LinePair {
+                    lines: [r.rows[del].lines[0].unwrap(), r.rows[add].lines[1].unwrap()],
+                    words: Default::default(),
+                });
             }
         }
         r.goto_patch(r.hunks.first().copied().unwrap_or(0), 0);
         r
     }
-    pub fn changed_words(&self, side: usize, row: usize) -> &[std::ops::Range<usize>] {
-        let Some(other) = self.patch_at(side, row).and_then(|p| self.paired[p]) else {
+    pub fn changed_words(&self, side: usize, patch: usize) -> &[std::ops::Range<usize>] {
+        let Some(index) = self.rows[patch].pair else {
             return &[];
         };
-        let (old, new) = if side == 0 {
-            (row, other)
-        } else {
-            (other, row)
-        };
-        &self.words[&old]
+        let pair = &self.pairs[index];
+        let [old, new] = pair.lines;
+        &pair
+            .words
             .get_or_init(|| changed_words(self.docs[0].line(old), self.docs[1].line(new)))[side]
+    }
+    fn aligned_line(&self, row: &Row, side: usize) -> Option<usize> {
+        row.lines[side].or_else(|| row.pair.map(|i| self.pairs[i].lines[side]))
     }
     pub fn preferred(&self) -> Focus {
         if self.docs[1].present {
@@ -306,18 +315,38 @@ impl Review {
             _ => usize::from(self.docs[1].present),
         }
     }
+    /// A nearby line keeps the other pane in view, but isn't a matching cursor.
+    pub fn show_source_cursor(&self, side: usize, focus: Focus) -> bool {
+        let patch = match focus {
+            Focus::Old | Focus::New => {
+                let active = self.side(focus);
+                if active == side {
+                    return true;
+                }
+                // Outside the patch the sources scroll together through unchanged text.
+                let Some(p) = self.patch_at(active, self.docs[active].row) else {
+                    return true;
+                };
+                p
+            }
+            Focus::Files | Focus::Diff => self.patch.row,
+        };
+        self.rows
+            .get(patch)
+            .is_none_or(|row| self.aligned_line(row, side) == Some(self.docs[side].row))
+    }
     /// Moves the patch cursor to `row`, `col` and both sources to the matching lines.
     pub fn goto_patch(&mut self, row: usize, col: usize) {
         self.patch.set(row, col);
         let i = self.patch.row;
-        for (s, doc) in self.docs.iter_mut().enumerate() {
+        for s in 0..2 {
             if let Some(n) = self
                 .rows
                 .get(i)
-                .and_then(|r| r.lines[s].or(self.paired[i]))
+                .and_then(|row| self.aligned_line(row, s))
                 .or_else(|| nearest(&self.anchors[s], |&(_, p)| p < i).map(|(n, _)| n))
             {
-                doc.set(n, 0);
+                self.docs[s].set(n, 0);
             }
         }
     }
@@ -335,7 +364,7 @@ impl Review {
         };
         self.patch.set(p, 0);
         if n == row
-            && let Some(m) = self.paired[p]
+            && let Some(m) = self.aligned_line(&self.rows[p], 1 - s)
         {
             self.docs[1 - s].set(m, self.docs[1 - s].col);
             return;
@@ -404,13 +433,42 @@ mod tests {
     }
     #[test]
     fn inline_diff_skips_git_eof_metadata() {
-        let review=Review::new(Comparison{old:Some("call(one)".into()),new:Some("call(two)".into()),patch:"@@ -1 +1 @@\n-call(one)\n\\ No newline at end of file\n+call(two)\n\\ No newline at end of file\n".into()});
+        let patch = "@@ -1 +1 @@\n-call(one)\n\\ No newline at end of file\n\
+                     +call(two)\n\\ No newline at end of file\n";
+        let review = Review::new(Comparison {
+            old: Some("call(one)".into()),
+            new: Some("call(two)".into()),
+            patch: patch.into(),
+        });
         assert_eq!(review.source_row(Focus::Diff, 2), None);
         assert_eq!(review.source_row(Focus::Diff, 3), Some((1, 0)));
-        for s in 0..2 {
-            assert_eq!(review.changed_words(s, 0), std::slice::from_ref(&(5..8)));
+        for (s, patch) in [(0, 1), (1, 3)] {
+            let words = review.changed_words(s, patch);
+            assert_eq!(words, std::slice::from_ref(&(5..8)));
         }
     }
+    #[test]
+    fn unpaired_changes_only_highlight_the_side_that_contains_them() {
+        let mut r = Review::new(Comparison {
+            old: Some("a\nremoved\nb\nc\n".into()),
+            new: Some("a\nb\nadded\nc\n".into()),
+            patch: "@@ -1,4 +1,4 @@\n a\n-removed\n b\n+added\n c\n".into(),
+        });
+        for (side, patch) in [(0, 2), (1, 4)] {
+            r.goto_patch(patch, 0);
+            for focus in [Focus::Files, Focus::Diff, Focus::source(side)] {
+                assert!(r.show_source_cursor(side, focus));
+                assert!(!r.show_source_cursor(1 - side, focus));
+            }
+            r.docs[side].set(3, 0);
+            r.sync(side);
+            assert!(r.show_source_cursor(1 - side, Focus::source(side)));
+            r.docs[side].set(side + 1, 0);
+            r.sync(side);
+            assert!(!r.show_source_cursor(1 - side, Focus::source(side)));
+        }
+    }
+
     #[test]
     fn paired_replacements_align_in_both_directions() {
         let mut r = Review::new(Comparison {
@@ -420,6 +478,8 @@ mod tests {
         });
         r.goto_patch(4, 0);
         assert_eq!(r.docs[0].cursor_line(), "b");
+        assert!(r.show_source_cursor(0, Focus::New));
+        assert!(r.show_source_cursor(1, Focus::Old));
         r.docs[0].set(0, 0);
         r.sync(0);
         assert_eq!(r.docs[1].cursor_line(), "x");
@@ -432,8 +492,8 @@ mod tests {
         });
         let new = old.replace("l1\n", "L1\n").replace("l11\n", "L11\n");
         let mut r = Review::new(Comparison {
-            old: Some(old),
-            new: Some(new),
+            old: Some(old.into()),
+            new: Some(new.into()),
             patch: "@@ -1,2 +1,2 @@\n-l1\n+L1\n l2\n@@ -10,3 +10,3 @@\n l10\n-l11\n+L11\n l12\n"
                 .into(),
         });
