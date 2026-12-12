@@ -20,6 +20,8 @@ pub struct Comment {
     pub end: usize,
     pub location: String,
     pub code: String,
+    /// Source line of each `code` line; diff lines use the current side, else the previous.
+    pub numbers: Vec<Option<usize>>,
     pub text: String,
 }
 
@@ -106,6 +108,25 @@ impl Comments {
 }
 
 impl App {
+    pub fn comment_hints(&self) -> String {
+        let label = |action| self.keys.label(action);
+        format!(
+            "↑↓ select  Enter jump  {} edit  {} delete  {} copy all  Esc close",
+            label(Key::CommentEdit),
+            label(Key::CommentDelete),
+            label(Key::CommentCopy),
+        )
+    }
+    pub fn quit_prompt(&self) -> String {
+        format!(
+            "Comments only live in this session.\n{} review and copy · {} discard and quit · Esc cancel",
+            self.keys.label(Key::Comments),
+            self.keys.label(Key::Quit),
+        )
+    }
+}
+
+impl App {
     pub fn comment_range(&self) -> (usize, usize) {
         let r = &self.review;
         let (row, mark) = if self.focus == Focus::Diff {
@@ -161,11 +182,17 @@ impl App {
             &r.docs[r.side(self.focus)]
         };
         let mut code = String::new();
+        let mut numbers = Vec::with_capacity(end - start + 1);
         for row in start..=end {
             if row != start {
                 code.push('\n');
             }
             code.push_str(doc.line(row));
+            numbers.push(if self.focus == Focus::Diff {
+                r.rows.get(row).and_then(|r| r.lines[1].or(r.lines[0]))
+            } else {
+                Some(row)
+            });
         }
         self.comments.items.push(Comment {
             mode: self.mode.clone(),
@@ -175,6 +202,7 @@ impl App {
             end,
             location,
             code,
+            numbers,
             text,
         });
         self.review.mark = None;
@@ -228,10 +256,12 @@ impl App {
         };
         let key = event.code;
         let count = self.comments.items.len();
+        let normal = self.keys.action(config::Context::Normal, &event);
+        let list = self.keys.action(config::Context::Comments, &event);
         let next = match panel {
-            Panel::Quit => match key {
-                Char('q') => return Ok(true),
-                Char('C') => Panel::List(0),
+            Panel::Quit => match normal {
+                Some(Key::Quit) => return Ok(true),
+                Some(Key::Comments) => Panel::List(0),
                 _ => return Ok(false),
             },
             Panel::Delete(i) => {
@@ -241,13 +271,11 @@ impl App {
                 }
                 Panel::List(i.min(self.comments.items.len().saturating_sub(1)))
             }
-            Panel::List(i) => match key {
-                Esc | Char('C' | 'q') => return Ok(false),
-                Up | Char('k') => Panel::List(i.saturating_sub(1)),
-                Down | Char('j') => Panel::List((i + 1).min(count.saturating_sub(1))),
-                _ if count == 0 => Panel::List(0),
-                Char('x') | Delete => Panel::Delete(i),
-                Char('e') => {
+            // List actions win over the normal-mode keys used for browsing and closing.
+            Panel::List(i) => match (key, list, normal) {
+                (_, Some(_), _) if count == 0 => Panel::List(0),
+                (_, Some(Key::CommentDelete), _) => Panel::Delete(i),
+                (_, Some(Key::CommentEdit), _) => {
                     let text = self.comments.items[i].text.clone();
                     Panel::Edit {
                         index: Some(i),
@@ -255,15 +283,20 @@ impl App {
                         text,
                     }
                 }
-                Enter => {
-                    self.modal = Some(Modal::Comments(Panel::List(i)));
-                    self.jump_comment(i)?;
-                    return Ok(false);
-                }
-                Char('y') => {
+                (_, Some(Key::CommentCopy), _) => {
                     self.modal = Some(Modal::Comments(Panel::List(i)));
                     self.comments.copy()?;
                     self.notice = format!("Copied {count} review comments for agent");
+                    return Ok(false);
+                }
+                (Esc, ..) | (_, _, Some(Key::Comments | Key::Quit)) => return Ok(false),
+                (Up, ..) | (_, _, Some(Key::Up)) => Panel::List(i.saturating_sub(1)),
+                (Down, ..) | (_, _, Some(Key::Down)) => {
+                    Panel::List((i + 1).min(count.saturating_sub(1)))
+                }
+                (Enter, ..) if count > 0 => {
+                    self.modal = Some(Modal::Comments(Panel::List(i)));
+                    self.jump_comment(i)?;
                     return Ok(false);
                 }
                 _ => Panel::List(i),

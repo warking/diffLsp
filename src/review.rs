@@ -120,6 +120,7 @@ pub struct Row {
 #[derive(Default)]
 pub struct Review {
     pub syntax: [crate::highlight::Syntax; 2],
+    pub brackets: [crate::brackets::Brackets; 2],
     pub docs: [Document; 2],
     pub patch: Document,
     pub rows: Vec<Row>,
@@ -148,9 +149,13 @@ fn header(line: &str) -> Option<[usize; 2]> {
 }
 
 impl Review {
+    /// Starts syntax colouring and scans bracket pairs; both need the file names.
     pub fn highlight(&mut self, old: &str, new: &str) {
         self.syntax = std::array::from_fn(|s| {
             crate::highlight::Syntax::start([old, new][s], self.docs[s].text.clone())
+        });
+        self.brackets = std::array::from_fn(|s| {
+            crate::brackets::Brackets::scan([old, new][s], &self.docs[s].text)
         });
     }
     pub fn poll_colors(&mut self) -> bool {
@@ -306,17 +311,23 @@ impl Review {
             self.docs[1 - s].set((m + row).saturating_sub(n), self.docs[1 - s].col);
         }
     }
-    pub fn hunk(&mut self, forward: bool) {
-        let Some(current) = self.rows.get(self.patch.row).and_then(|r| r.hunk) else {
-            self.from_patch_row(self.hunks.first().copied().unwrap_or(0));
-            return;
-        };
-        let i = if forward {
-            (current + 1) % self.hunks.len()
+    /// Moves to the nearest hunk start after (or before) the patch cursor.
+    /// Returns false, without moving, when there is none in that direction.
+    pub fn hunk(&mut self, forward: bool) -> bool {
+        let row = self.patch.row;
+        let target = if forward {
+            self.hunks.get(self.hunks.partition_point(|&h| h <= row))
         } else {
-            (current + self.hunks.len() - 1) % self.hunks.len()
+            self.hunks
+                .partition_point(|&h| h < row)
+                .checked_sub(1)
+                .map(|i| &self.hunks[i])
         };
-        self.from_patch_row(self.hunks[i]);
+        let Some(&start) = target else {
+            return false;
+        };
+        self.from_patch_row(start);
+        true
     }
     pub fn selected(&self) -> Option<std::ops::RangeInclusive<usize>> {
         self.mark
@@ -355,6 +366,36 @@ mod tests {
         r.sync(0);
         assert_eq!(r.docs[1].cursor_line(), "x");
     }
+    #[test]
+    fn hunk_navigation_stops_at_first_and_last() {
+        let old: String = (1..=12).map(|n| format!("l{n}\n")).collect();
+        let new = old.replace("l1\n", "L1\n").replace("l11\n", "L11\n");
+        let mut r = Review::new(Comparison {
+            old: Some(old),
+            new: Some(new),
+            patch: "@@ -1,2 +1,2 @@\n-l1\n+L1\n l2\n@@ -10,3 +10,3 @@\n l10\n-l11\n+L11\n l12\n"
+                .into(),
+        });
+        // Hunks start at their first change: patch rows 1 and 6.
+        assert_eq!(r.patch.row, 1);
+        assert!(!r.hunk(false));
+        assert_eq!(r.patch.row, 1);
+        assert!(r.hunk(true));
+        assert_eq!(r.patch.row, 6);
+        assert!(!r.hunk(true));
+        assert_eq!(r.patch.row, 6);
+        // From trailing context, back to the start of the current hunk first.
+        r.from_patch_row(8);
+        assert!(r.hunk(false));
+        assert_eq!(r.patch.row, 6);
+        assert!(r.hunk(false));
+        assert_eq!(r.patch.row, 1);
+        // From the hunk header above the first change, forward reaches that change.
+        r.from_patch_row(0);
+        assert!(r.hunk(true));
+        assert_eq!(r.patch.row, 1);
+    }
+
     #[test]
     fn insertion_keeps_unchanged_tail_aligned() {
         let mut review = Review::new(Comparison {

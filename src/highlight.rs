@@ -51,6 +51,51 @@ pub struct Token {
 
 type Batch = Vec<Vec<Token>>;
 
+fn find_syntax(path: &Path, text: &str) -> Option<&'static syntect::parsing::SyntaxReference> {
+    [path.file_name(), path.extension()]
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.to_str())
+        .find_map(|s| SYNTAXES.find_syntax_by_extension(s))
+        .or_else(|| SYNTAXES.find_syntax_by_first_line(text.lines().next()?))
+}
+
+fn parser(syntax: &syntect::parsing::SyntaxReference) -> HighlightLines<'static> {
+    HighlightLines::new(syntax, &THEMES.themes["base16-ocean.dark"])
+}
+
+fn line_tokens(parser: &mut HighlightLines<'_>, line: &str) -> Vec<Token> {
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut end = 0;
+    if let Ok(parts) = parser.highlight_line(line, &SYNTAXES) {
+        for (style, part) in parts {
+            end += part.len();
+            let fg = style.foreground;
+            let color = Color::Rgb(fg.r, fg.g, fg.b);
+            if let Some(last) = tokens.last_mut()
+                && last.color == color
+            {
+                last.end = end;
+            } else {
+                tokens.push(Token { end, color });
+            }
+        }
+    }
+    tokens
+}
+
+/// Highlights a short snippet (e.g. a hover signature) on the calling thread,
+/// using the grammar for `path`. Empty when no grammar matches.
+pub fn snippet(path: &str, text: &str) -> Batch {
+    let Some(syntax) = find_syntax(Path::new(path), text) else {
+        return Batch::new();
+    };
+    let mut parser = parser(syntax);
+    text.split_inclusive('\n')
+        .map(|line| line_tokens(&mut parser, line))
+        .collect()
+}
+
 #[derive(Default)]
 pub struct Syntax {
     lines: Batch,
@@ -67,36 +112,13 @@ impl Syntax {
         // Each immutable revision owns its receiver. Switching files drops it,
         // cancelling the old worker at the next batch and excluding stale colors.
         thread::spawn(move || {
-            let path = Path::new(&path);
-            let Some(syntax) = [path.file_name(), path.extension()]
-                .into_iter()
-                .flatten()
-                .filter_map(|s| s.to_str())
-                .find_map(|s| SYNTAXES.find_syntax_by_extension(s))
-                .or_else(|| SYNTAXES.find_syntax_by_first_line(text.lines().next()?))
-            else {
+            let Some(syntax) = find_syntax(Path::new(&path), &text) else {
                 return;
             };
-            let mut parser = HighlightLines::new(syntax, &THEMES.themes["base16-ocean.dark"]);
+            let mut parser = parser(syntax);
             let mut batch = Vec::new();
             for line in text.split_inclusive('\n') {
-                let mut tokens: Vec<Token> = Vec::new();
-                let mut end = 0;
-                if let Ok(parts) = parser.highlight_line(line, &SYNTAXES) {
-                    for (style, part) in parts {
-                        end += part.len();
-                        let fg = style.foreground;
-                        let color = Color::Rgb(fg.r, fg.g, fg.b);
-                        if let Some(last) = tokens.last_mut()
-                            && last.color == color
-                        {
-                            last.end = end;
-                        } else {
-                            tokens.push(Token { end, color });
-                        }
-                    }
-                }
-                batch.push(tokens);
+                batch.push(line_tokens(&mut parser, line));
                 if batch.len() == 128 && send.send(std::mem::take(&mut batch)).is_err() {
                     return;
                 }

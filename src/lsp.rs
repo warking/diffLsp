@@ -43,6 +43,14 @@ pub enum Lookup {
     References,
 }
 
+/// A hover summary: `code` holds signatures/types (code blocks joined by
+/// newlines, without fences); `docs` holds plain-text documentation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub code: String,
+    pub docs: String,
+}
+
 /// An absolute file path and a zero-based position in UTF-16 code units.
 #[derive(Debug, Clone)]
 pub struct Location {
@@ -66,6 +74,7 @@ pub enum Reply {
     Highlights(u64, Result<Vec<Range>>),
     Symbols(u64, Result<Vec<Symbol>>),
     Locations(u64, Result<Vec<Location>>),
+    Hover(u64, Result<Option<Summary>>),
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +82,7 @@ enum Query {
     Highlights(usize, usize),
     Symbols,
     Lookup(Lookup, usize, usize),
+    Hover(usize, usize),
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +98,7 @@ impl Request {
             Query::Highlights(..) => Reply::Highlights(self.id, Err(error)),
             Query::Symbols => Reply::Symbols(self.id, Err(error)),
             Query::Lookup(..) => Reply::Locations(self.id, Err(error)),
+            Query::Hover(..) => Reply::Hover(self.id, Err(error)),
         }
     }
 }
@@ -95,8 +106,8 @@ impl Request {
 #[derive(Default)]
 struct Mailbox {
     generation: u64,
-    wanted: [Option<Request>; 2],
-    ready: [Option<Reply>; 2],
+    wanted: [Option<Request>; 3],
+    ready: [Option<Reply>; 3],
     failure: Option<String>,
     stop: bool,
 }
@@ -163,6 +174,7 @@ impl Client {
         let slot = match query {
             Query::Highlights(..) => 0,
             Query::Symbols | Query::Lookup(..) => 1,
+            Query::Hover(..) => 2,
         };
         let mut state = self.mailbox.lock().unwrap();
         state.generation += 1;
@@ -187,6 +199,11 @@ impl Client {
     /// Replaces the previous lookup or symbol request, leaving highlights alone.
     pub fn lookup(&self, id: u64, kind: Lookup, line: usize, column: usize) {
         self.request(id, Query::Lookup(kind, line, column));
+    }
+
+    /// Replaces only the previous hover request; column is in UTF-16 units.
+    pub fn hover(&self, id: u64, line: usize, column: usize) {
+        self.request(id, Query::Hover(line, column));
     }
 
     pub fn poll(&self) -> Option<Reply> {
@@ -275,7 +292,7 @@ fn run_server(
     }
     drop(text);
 
-    let mut pending: [Option<Pending>; 2] = [None, None];
+    let mut pending: [Option<Pending>; 3] = [None, None, None];
     let mut next_id = 2;
     loop {
         let wanted = {
@@ -330,7 +347,12 @@ fn run_server(
         let request = pending[i].take().unwrap().request;
         if let Backend::TsServer(file) = &backend {
             let reply = if message["success"] != true {
-                request.error(anyhow!("tsserver: {}", message["message"]))
+                // quickinfo fails with "No content available" when there is nothing to show.
+                if let Query::Hover(..) = request.query {
+                    Reply::Hover(request.id, Ok(None))
+                } else {
+                    request.error(anyhow!("tsserver: {}", message["message"]))
+                }
             } else {
                 match request.query {
                     Query::Highlights(..) => {
@@ -343,6 +365,9 @@ fn run_server(
                         request.id,
                         Ok(tsserver::locations(&message["body"], kind)),
                     ),
+                    Query::Hover(..) => {
+                        Reply::Hover(request.id, Ok(tsserver::summary(&message["body"])))
+                    }
                 }
             };
             mailbox.lock().unwrap().finish(i, request, reply);
@@ -363,6 +388,7 @@ fn run_server(
                 Reply::Symbols(request.id, response.map(|raw| protocol::symbols(raw, uri)))
             }
             Query::Lookup(..) => Reply::Locations(request.id, response.map(protocol::locations)),
+            Query::Hover(..) => Reply::Hover(request.id, response.map(protocol::hover)),
         };
         mailbox.lock().unwrap().finish(i, request, reply);
     }
@@ -388,7 +414,7 @@ mod tests {
         };
         client.highlight(1, 0, 0);
         client.symbols(2);
-        let [Some(highlight), Some(symbols)] = client.mailbox.lock().unwrap().wanted else {
+        let [Some(highlight), Some(symbols), None] = client.mailbox.lock().unwrap().wanted else {
             panic!()
         };
         client.lookup(3, Lookup::References, 0, 0);
@@ -404,6 +430,41 @@ mod tests {
     }
 
     #[test]
+    fn hover_and_lookup_never_replace_each_other() {
+        let (wake, _events) = mpsc::sync_channel(1);
+        let client = Client {
+            mailbox: Arc::default(),
+            wake,
+            worker: None,
+        };
+        client.lookup(1, Lookup::Definition, 0, 0);
+        client.hover(2, 0, 0);
+        let [None, Some(lookup), Some(hover)] = client.mailbox.lock().unwrap().wanted else {
+            panic!()
+        };
+        client.lookup(3, Lookup::Definition, 0, 1);
+        client.hover(4, 0, 1);
+        {
+            let mut state = client.mailbox.lock().unwrap();
+            // Superseded replies are dropped, the replacements are still wanted.
+            state.finish(1, lookup, Reply::Locations(1, Ok(vec![])));
+            state.finish(2, hover, Reply::Hover(2, Ok(None)));
+            let [None, Some(lookup), Some(hover)] = state.wanted else {
+                panic!()
+            };
+            assert_eq!((lookup.id, hover.id), (3, 4));
+            state.finish(2, hover, Reply::Hover(4, Ok(Some(Summary::default()))));
+        }
+        client.lookup(5, Lookup::References, 0, 2);
+        assert!(matches!(client.poll(), Some(Reply::Hover(4, Ok(Some(_))))));
+        client.hover(6, 0, 2);
+        client.mailbox.lock().unwrap().failure = Some("disconnected".into());
+        assert!(matches!(client.poll(), Some(Reply::Locations(5, Err(_)))));
+        assert!(matches!(client.poll(), Some(Reply::Hover(6, Err(_)))));
+        assert!(client.poll().is_none());
+    }
+
+    #[test]
     fn cursor_change_discards_queued_and_late_replies_only_for_highlights() {
         let (wake, _events) = mpsc::sync_channel(1);
         let client = Client {
@@ -413,7 +474,7 @@ mod tests {
         };
         client.symbols(3);
         client.highlight(8, 0, 1);
-        let [Some(old), Some(symbols)] = client.mailbox.lock().unwrap().wanted else {
+        let [Some(old), Some(symbols), None] = client.mailbox.lock().unwrap().wanted else {
             panic!()
         };
         {

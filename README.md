@@ -6,12 +6,13 @@ Git and language servers run as external processes; diffLsp is a single native R
 
 ## Features
 
-- **Side-by-side review** — previous, current and unified diff panes with syntax highlighting and inline word diffs.
+- **Side-by-side review** — previous, current and unified diff panes with syntax highlighting, inline word diffs, and bracket pair guides that highlight the block holding the cursor. Resize the two source panes and hide the file list as you need.
 - **Any comparison** — worktree vs. index, index vs. `HEAD`, two arbitrary revisions, a branch, a commit, or a stash.
 - **Staging** — stage or unstage whole files, hunks, or a marked range of diff lines, then commit.
-- **Code intelligence on both sides** — symbol highlighting, symbol picker, peek definition and all references. Each revision gets its own language server workspace, so historical code resolves against historical code.
+- **Code intelligence on both sides** — symbol highlighting, symbol picker, peek definition with a hover summary (signature and docs), and all references. Each revision gets its own language server workspace, so historical code resolves against historical code.
 - **Navigation** — in-file search, go to line, next/previous occurrence of the highlighted symbol, and a minimap on the pane border showing the cursor and every occurrence.
-- **Review comments** — comment on a line or range, edit or delete comments, browse them in one list, and copy them all as Markdown for an AI agent.
+- **Review comments** — comment on a line or range, edit or delete comments, browse them with their quoted code in one list, and copy them all as Markdown for an AI agent.
+- **Configurable keys** — rebind any action in `~/.config/diffLsp/config.toml`.
 
 ## Install
 
@@ -45,10 +46,15 @@ difflsp -C path/to/repo    # another repository
 | `--no-diff` | Start with the unified diff pane hidden |
 | `--trust` | Allow language servers for this session without asking |
 | `--no-lsp` | Disable language servers |
+| `-V`, `--version` | Print the Git tag of the build, or its commit hash if untagged |
 
-Inside the app, `3`, `4` and `5` pick a branch, commit or stash to review. Press `?` for the full shortcut sheet.
+Inside the app, `3`, `4` and `5` pick a branch, commit or stash to review. Press `?` for the full shortcut sheet, which always shows your configured keys.
 
 ## Keys
+
+These are the defaults; see [Configuration](#configuration) to change them. `Esc`, `Enter` and `Ctrl+C` are fixed.
+
+`Cmd` keys and `Ctrl+M` need a terminal that reports them through the kitty keyboard protocol (such as kitty, Ghostty or WezTerm) and doesn't keep the shortcut for itself. Elsewhere `Ctrl+M` arrives as `Enter` and `Cmd` isn't sent, so use `%` or rebind them.
 
 ### Views and panes
 
@@ -61,6 +67,9 @@ Inside the app, `3`, `4` and `5` pick a branch, commit or stash to review. Press
 | `Enter` | Focus the source of the selected file |
 | `Tab` / `Shift+Tab` | Next / previous pane |
 | `D` | Toggle the unified diff |
+| `Cmd+B` | Show / hide the file list |
+| `Ctrl+Cmd+=` / `Ctrl+Cmd+-` | Widen / narrow the focused source pane |
+| `Ctrl+Cmd+0` | Make both source panes equal |
 | `Esc` | Clear selection, or return to the file list |
 
 ### Movement and search
@@ -73,7 +82,8 @@ Inside the app, `3`, `4` and `5` pick a branch, commit or stash to review. Press
 | `w` / `b` | Next / previous word |
 | `g` / `G` | First / last line |
 | `0` / `$` | Start / end of line |
-| `[` / `]` | Previous / next hunk |
+| `Ctrl+M`, `%` | Jump to the matching bracket; off a bracket, to the end of the enclosing one |
+| `[` / `]` | Previous / next hunk; stops at the first / last |
 | `Ctrl+F` | Search in the current file; `Enter` for the next match |
 | `n` / `N` | Next / previous match after closing search |
 | `Ctrl+G` | Go to line |
@@ -83,8 +93,8 @@ Inside the app, `3`, `4` and `5` pick a branch, commit or stash to review. Press
 | Key | Action |
 |---|---|
 | `s`, `Ctrl+R`, `Cmd+R` | Pick a class or function |
-| `Alt+G` / `Alt+Shift+G` | Next / previous occurrence of the highlighted symbol |
-| `F11` | Peek definition |
+| `Alt+G` / `Alt+Shift+G` | Next / previous occurrence of the highlighted symbol; stops at the first / last |
+| `F11` | Peek definition, with the symbol's signature and docs above the source |
 | `F12` | All references |
 
 `Cmd+R` needs a terminal that forwards the Super key (kitty keyboard protocol); `Ctrl+R` always works.
@@ -108,9 +118,33 @@ Revision comparisons are read-only.
 | `Ctrl+N` | Newline in a comment; `Enter` saves |
 | `C` | Open the comments list |
 
-In the comments list: `Enter` jumps to the code, `e` edits, `x` deletes, `y` copies everything to the clipboard.
+Commented lines get a green `●` in the gutter. The comments list shows each comment under the code it refers to: `Enter` jumps to the code, `e` edits, `x` deletes, `y` copies everything to the clipboard.
 
 The copied Markdown lists each comment with its file, line range, revision and quoted code, ready to paste into a coding agent. Comments live only for the session and are never written to the repository; quitting with uncopied comments asks for confirmation. The clipboard uses `pbcopy` on macOS, `clip.exe` on Windows, and `wl-copy`, `xclip` or `xsel` on Linux.
+
+## Configuration
+
+diffLsp reads `$XDG_CONFIG_HOME/diffLsp/config.toml`, or `~/.config/diffLsp/config.toml` when `XDG_CONFIG_HOME` is unset. The file is optional; a mistake in it (unknown action, bad key, conflicting bindings) stops diffLsp at startup with the file path and the problem.
+
+```toml
+[keys]
+peek_definition = "ctrl+k"          # a string or a list; replaces the default keys
+references = ["F12", "shift+F12"]
+half_page_down = []                 # unbind
+symbols = ["s", "ctrl+p"]
+```
+
+A key is a character (`"G"` and `"g"` differ) or a named key — `tab`, `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right`, `f1`–`f24` — optionally prefixed with `ctrl+`, `alt+`, `shift+` and `cmd+` (also `super+`). `esc`, `enter` and `ctrl+c` cannot be rebound. A key you assign is taken from any action that only had it as a default; two actions you configure yourself may not share a key.
+
+| Group | Actions |
+|---|---|
+| Views | `worktree` `staged` `branches` `commits` `stashes` `find_file` `refresh` `commit` `help` `quit` |
+| Panes | `next_pane` `prev_pane` `toggle_diff` `toggle_files` `grow_pane` `shrink_pane` `reset_panes` |
+| Movement | `down` `up` `left` `right` `half_page_down` `half_page_up` `page_down` `page_up` `next_word` `prev_word` `first_line` `last_line` `line_start` `line_end` `match_bracket` `next_hunk` `prev_hunk` |
+| Search | `search` `search_next` `search_prev` `goto_line` |
+| Code intelligence | `symbols` `next_occurrence` `prev_occurrence` `peek_definition` `references` |
+| Staging and comments | `stage` `select` `comment` `comments` |
+| Comments list | `comment_edit` `comment_delete` `comment_copy` |
 
 ## Language servers
 

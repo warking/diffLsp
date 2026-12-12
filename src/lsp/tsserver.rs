@@ -1,8 +1,8 @@
 //! The npm TypeScript SDK speaks tsserver, not JSON-RPC. Input is one JSON
 //! request per line. Responses use the same Content-Length framing as LSP.
-use super::{Location, Lookup, Query, Range, Symbol, sorted_locations};
+use super::{Location, Lookup, Query, Range, Summary, Symbol, sorted_locations};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 pub(super) fn query(id: u64, query: Query, file: &Path) -> Value {
     let (command, arguments) = match query {
@@ -10,6 +10,10 @@ pub(super) fn query(id: u64, query: Query, file: &Path) -> Value {
         Query::Highlights(line, column) => (
             "documentHighlights",
             json!({"file":file,"filesToSearch":[file],"line":line+1,"offset":column+1}),
+        ),
+        Query::Hover(line, column) => (
+            "quickinfo",
+            json!({"file":file,"line":line+1,"offset":column+1}),
         ),
         Query::Lookup(kind, line, column) => {
             let command = match kind {
@@ -61,6 +65,42 @@ pub(super) fn ranges(body: &Value, file: &Path) -> Vec<Range> {
             (start < end).then_some(Range { start, end })
         })
         .collect()
+}
+
+/// Either a plain string or an array of SymbolDisplayPart.
+fn display(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::String(text) => Cow::Borrowed(text),
+        Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect(),
+        _ => Cow::Borrowed(""),
+    }
+}
+
+pub(super) fn summary(body: &Value) -> Option<Summary> {
+    let code = body["displayString"].as_str().unwrap_or_default().trim();
+    let mut docs = display(&body["documentation"]).trim().to_owned();
+    let mut separator = "\n\n";
+    for tag in body["tags"].as_array().into_iter().flatten() {
+        let Some(name) = tag["name"].as_str() else {
+            continue;
+        };
+        if !docs.is_empty() {
+            docs.push_str(separator);
+        }
+        separator = "\n";
+        docs.push('@');
+        docs.push_str(name);
+        let text = display(&tag["text"]);
+        let text = text.trim();
+        if !text.is_empty() {
+            docs.push(' ');
+            docs.push_str(text);
+        }
+    }
+    (!code.is_empty() || !docs.is_empty()).then(|| Summary {
+        code: code.into(),
+        docs,
+    })
 }
 
 pub(super) fn symbols(tree: &Value) -> Vec<Symbol> {
@@ -118,6 +158,37 @@ mod tests {
             [(&a, 1, 4), (&b, 0, 3)]
         );
         assert!(locations(&Value::Null, Lookup::Definition).is_empty());
+    }
+
+    #[test]
+    fn quickinfo_joins_documentation_and_tags() {
+        let file = Path::new("/w/a.ts");
+        let req = query(5, Query::Hover(1, 2), file);
+        assert_eq!(req["command"], "quickinfo");
+        assert_eq!(req["arguments"], json!({"file":file,"line":2,"offset":3}));
+        let body = json!({"displayString":"const x: number","documentation":" The x. "});
+        assert_eq!(
+            summary(&body),
+            Some(Summary {
+                code: "const x: number".into(),
+                docs: "The x.".into()
+            })
+        );
+        let body = json!({"displayString":"function f(a: string): void",
+            "documentation":[{"text":"Does ","kind":"text"},{"text":"f","kind":"text"}],
+            "tags":[{"name":"param","text":[{"text":"a"},{"text":" — the input"}]},
+                {"name":"deprecated"},{"name":"returns","text":"nothing"}]});
+        assert_eq!(
+            summary(&body).unwrap().docs,
+            "Does f\n\n@param a — the input\n@deprecated\n@returns nothing"
+        );
+        let body = json!({"displayString":"","documentation":[],"tags":[{"name":"internal"}]});
+        assert_eq!(summary(&body).unwrap().docs, "@internal");
+        assert_eq!(
+            summary(&json!({"displayString":"","documentation":""})),
+            None
+        );
+        assert_eq!(summary(&Value::Null), None);
     }
 
     #[test]

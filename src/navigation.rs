@@ -1,5 +1,5 @@
 use crate::{
-    lsp::{Location, Lookup},
+    lsp::{Location, Lookup, Summary},
     review::Document,
 };
 use std::path::{Path, PathBuf};
@@ -19,8 +19,29 @@ impl Action {
     }
 }
 
+/// Hover text for the symbol under the cursor, shown above a peeked definition.
+pub enum Hover {
+    Loading,
+    /// The summary and syntax colors for each line of its `code`.
+    Ready(Summary, Vec<Vec<crate::highlight::Token>>),
+    Unavailable,
+}
+impl Hover {
+    /// Colors the signature with the grammar of the file the cursor is in.
+    pub fn ready(path: &str, summary: Option<Summary>) -> Self {
+        match summary {
+            Some(summary) => {
+                let colors = crate::highlight::snippet(path, &summary.code);
+                Self::Ready(summary, colors)
+            }
+            None => Self::Unavailable,
+        }
+    }
+}
+
 pub struct Peek {
     pub action: Action,
+    pub hover: Hover,
     pub side: usize,
     pub items: Vec<Location>,
     pub index: usize,
@@ -42,6 +63,7 @@ impl Peek {
         }
         let mut peek = Self {
             action,
+            hover: Hover::Unavailable,
             side,
             items,
             index: 0,

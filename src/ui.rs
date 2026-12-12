@@ -20,6 +20,11 @@ const GREEN: Color = Color::Rgb(126, 222, 165);
 const BAR: Color = Color::Rgb(31, 41, 56);
 const ACTIVE: Color = Color::Rgb(52, 76, 107);
 const HIT: Color = Color::Rgb(122, 85, 30);
+/// Bracket pair guides: unobtrusive by default, highlighted for the block holding the cursor.
+const GUIDE: Color = Color::Rgb(52, 62, 78);
+const GUIDE_ACTIVE: Color = Color::Rgb(229, 192, 123);
+/// Background for the bracket matching the one under the cursor.
+const PARTNER: Color = Color::Rgb(70, 84, 108);
 
 fn panel(f: &mut Frame, area: Rect, title: &str, active: bool) -> Rect {
     let block = Block::bordered()
@@ -245,6 +250,19 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
         .map(width)
         .sum::<usize>())
     .saturating_sub(inner.width.saturating_sub(gutter + 4) as usize);
+    let end = (start + inner.height as usize).min(doc.len());
+    let brackets = &review.brackets[s];
+    let guides: Vec<_> = if diff {
+        Vec::new()
+    } else {
+        brackets.guides(start..end).collect()
+    };
+    let cursor = (doc.row, doc.col);
+    let (active_pair, partner) = if active && !diff {
+        (brackets.enclosing(cursor, true), brackets.partner(cursor))
+    } else {
+        (None, None)
+    };
     for (i, mut rect) in inner.rows().enumerate() {
         let n = start + i;
         if n >= doc.len() {
@@ -287,7 +305,7 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
         f.buffer_mut().set_style(rect, style);
         if a.comments.items.iter().any(|note| {
             note.side == focus
-                && note.start == n
+                && (note.start..=note.end).contains(&n)
                 && note.mode == a.mode
                 && note.file == a.files[a.index].path
         }) {
@@ -332,7 +350,125 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
             n,
             paint,
         );
+        if !diff {
+            decorate(
+                f,
+                rect,
+                line,
+                n,
+                scroll,
+                &guides,
+                active_pair,
+                partner,
+                (current && active).then_some(doc.col),
+            );
+        }
     }
+}
+
+/// Draws bracket pair guides in the leading whitespace of a source row (and
+/// across blank rows), the active guide last, then marks the matching bracket.
+#[allow(clippy::too_many_arguments)]
+fn decorate(
+    f: &mut Frame,
+    rect: Rect,
+    line: &str,
+    row: usize,
+    scroll: usize,
+    guides: &[&crate::brackets::Guide],
+    active_pair: Option<crate::brackets::Pair>,
+    partner: Option<crate::brackets::Pos>,
+    cursor: Option<usize>,
+) {
+    let cell_of = |chars: usize| line.chars().take(chars).map(width).sum::<usize>();
+    let blank = line.trim().is_empty();
+    let indent: usize = line
+        .chars()
+        .take_while(|c| c.is_whitespace())
+        .map(width)
+        .sum();
+    let cursor_cell = cursor.map(cell_of);
+    let mut draw = |column: usize, color: Color| {
+        if (column < indent || blank)
+            && column >= scroll
+            && column - scroll < rect.width as usize
+            && Some(column) != cursor_cell
+        {
+            f.buffer_mut()[(rect.x + (column - scroll) as u16, rect.y)]
+                .set_char('│')
+                .set_fg(color);
+        }
+    };
+    let mut active = None;
+    for guide in guides.iter().filter(|g| g.lines.contains(&row)) {
+        if Some(guide.pair) == active_pair {
+            active = Some(guide.column);
+        } else {
+            draw(guide.column, GUIDE);
+        }
+    }
+    if let Some(column) = active {
+        draw(column, GUIDE_ACTIVE);
+    }
+    if let Some((partner_row, partner_col)) = partner
+        && partner_row == row
+        && let Some(x) = cell_of(partner_col).checked_sub(scroll)
+        && x < rect.width as usize
+    {
+        f.buffer_mut()[(rect.x + x as u16, rect.y)]
+            .set_style(Style::new().bg(PARTNER).fg(Color::White).bold());
+    }
+}
+
+/// Signature (syntax-colored) then docs, like VS Code's hover; `None` when the
+/// peek has no summary. Truncated to `max` rows with an ellipsis row.
+fn summary_rows(
+    hover: &crate::navigation::Hover,
+    width: usize,
+    max: usize,
+) -> Option<Vec<SummaryRow<'_>>> {
+    use crate::navigation::Hover;
+    let mut rows = Vec::new();
+    match hover {
+        Hover::Unavailable => return None,
+        Hover::Loading => rows.push(SummaryRow::Docs("Loading symbol summary…".into())),
+        Hover::Ready(summary, colors) => {
+            // Wrap long signatures by rendering the same line at successive offsets.
+            // Code rows are indented by one cell, so each row holds width - 1 cells.
+            let span = width.saturating_sub(1).max(1);
+            for (k, line) in summary.code.lines().enumerate() {
+                let tokens = colors.get(k).map_or(&[][..], Vec::as_slice);
+                let cells: usize = line.chars().map(self::width).sum();
+                for part in 0..cells.div_ceil(span).max(1) {
+                    rows.push(SummaryRow::Code(line, tokens, part * span));
+                }
+            }
+            if !summary.docs.is_empty() {
+                if !rows.is_empty() {
+                    rows.push(SummaryRow::Docs(String::new()));
+                }
+                rows.extend(
+                    feedback::wrap(&summary.docs, width.saturating_sub(2))
+                        .into_iter()
+                        .map(SummaryRow::Docs),
+                );
+            }
+            if rows.is_empty() {
+                return None;
+            }
+        }
+    }
+    if rows.len() > max {
+        rows.truncate(max.saturating_sub(1));
+        rows.push(SummaryRow::Docs("…".into()));
+    }
+    Some(rows)
+}
+
+enum SummaryRow<'a> {
+    /// A signature line, its colors, and the cell offset where this row starts.
+    Code(&'a str, &'a [crate::highlight::Token], usize),
+    Docs(String),
 }
 
 fn peek(f: &mut Frame, p: &crate::navigation::Peek) {
@@ -349,14 +485,22 @@ fn peek(f: &mut Frame, p: &crate::navigation::Peek) {
         p.items.len()
     );
     let inner = panel(f, rect, &title, true);
+    let summary = summary_rows(
+        &p.hover,
+        inner.width as usize,
+        (inner.height as usize / 3).max(3),
+    );
+    // Header row plus content; zero rows when there is nothing to summarize.
+    let summary_height = summary.as_ref().map_or(0, |rows| rows.len() as u16 + 1);
     let count = if p.expanded {
         1
     } else {
         p.items
             .len()
-            .min((inner.height.saturating_sub(3) as usize / 3).clamp(1, 9))
+            .min((inner.height.saturating_sub(3 + summary_height) as usize / 3).clamp(1, 9))
     };
-    let [heading, list, divider, preview, hints] = Layout::vertical([
+    let [about, heading, list, divider, preview, hints] = Layout::vertical([
+        Constraint::Length(summary_height),
         Constraint::Length(1),
         Constraint::Length(count as u16),
         Constraint::Length(1),
@@ -364,6 +508,32 @@ fn peek(f: &mut Frame, p: &crate::navigation::Peek) {
         Constraint::Length(1),
     ])
     .areas(inner);
+    if let Some(rows) = summary {
+        let mut area = about.rows();
+        if let Some(header) = area.next() {
+            f.render_widget(
+                Paragraph::new(" Summary".fg(Color::Yellow).bold()).bg(BAR),
+                header,
+            );
+        }
+        for (summary_row, mut row) in rows.into_iter().zip(area) {
+            match summary_row {
+                SummaryRow::Code(line, tokens, offset) => {
+                    row.x += 1;
+                    row.width = row.width.saturating_sub(1);
+                    f.buffer_mut().set_style(row, Style::new().fg(TEXT));
+                    let paint = Paint {
+                        tokens,
+                        ..Paint::default()
+                    };
+                    code(f, row, line, offset, None, 0, paint);
+                }
+                SummaryRow::Docs(text) => {
+                    f.render_widget(Paragraph::new(format!(" {text}")).fg(TEXT), row)
+                }
+            }
+        }
+    }
     f.render_widget(
         Paragraph::new(" LINE :COL   FILE").bg(BAR).fg(DIM).bold(),
         heading,
@@ -428,12 +598,37 @@ fn peek(f: &mut Frame, p: &crate::navigation::Peek) {
         );
     }
 }
+/// Footer hints with the first configured key of each action; unbound actions are omitted.
+fn hint_bar(
+    keys: &crate::config::Keymap,
+    items: &[(Option<crate::config::Action>, &str)],
+) -> String {
+    let mut out = String::new();
+    for &(action, text) in items {
+        let label = match action {
+            Some(action) => match keys.labels(action).into_iter().next() {
+                Some(label) => label,
+                None => continue,
+            },
+            None => String::new(),
+        };
+        out.push_str("  ");
+        if !label.is_empty() {
+            out.push_str(&label);
+            out.push(' ');
+        }
+        out.push_str(text);
+        out.push(' ');
+    }
+    out
+}
+
 fn modal(f: &mut Frame, a: &App, m: &Modal) {
     let full = f.area();
     let w = full.width.saturating_sub(2).min(74);
     let h = full.height.saturating_sub(2).min(match m {
         Modal::Pick(_) => 18,
-        Modal::Help(scroll) => return help::draw(f, *scroll),
+        Modal::Help(scroll) => return help::draw(f, *scroll, &a.keys),
         Modal::Peek(p) => return peek(f, p),
         Modal::Comments(p) => return feedback::draw(f, a, p),
         Modal::Search(_) | Modal::Line(_) => 4,
@@ -538,7 +733,7 @@ pub fn draw(f: &mut Frame, a: &App) {
         "   1 Worktree   2 Staged   3 Branches   4 Commits   5 Stashes".fg(DIM),
     ]);
     f.render_widget(Paragraph::new(title).bg(BAR).fg(TEXT), header);
-    let sidebar = if body.width >= 108 || a.focus == Focus::Files {
+    let sidebar = if (a.show_files && body.width >= 108) || a.focus == Focus::Files {
         (body.width / 4).clamp(16, 36)
     } else {
         0
@@ -559,7 +754,11 @@ pub fn draw(f: &mut Frame, a: &App) {
         let diff_height = diff_height(main.height, a.show_diff);
         let [sources, patch] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(diff_height)]).areas(main);
-        let [left, right] = Layout::horizontal([Constraint::Ratio(1, 2); 2]).areas(sources);
+        let [left, right] = Layout::horizontal([
+            Constraint::Ratio(a.split.into(), 100),
+            Constraint::Ratio((100 - a.split).into(), 100),
+        ])
+        .areas(sources);
         pane(f, a, left, Focus::Old, &format!("Previous · {old}"));
         pane(f, a, right, Focus::New, &format!("Current · {new}"));
         if a.show_diff {
@@ -583,12 +782,45 @@ pub fn draw(f: &mut Frame, a: &App) {
             .bg(BAR),
         status,
     );
+    use crate::config::Action as K;
     let hints = if a.comments.mark.is_some() || a.review.mark.is_some() {
-        " a comment on selection   Esc clear   C comments   ? keys"
+        hint_bar(
+            &a.keys,
+            &[
+                (Some(K::Comment), "comment on selection"),
+                (None, "Esc clear"),
+                (Some(K::Comments), "comments"),
+                (Some(K::Help), "keys"),
+            ],
+        )
     } else if a.focus == Focus::Files {
-        " ? keys   C comments   Enter read   / find   Space stage/unstage   D diff   q quit"
+        hint_bar(
+            &a.keys,
+            &[
+                (Some(K::Help), "keys"),
+                (Some(K::Comments), "comments"),
+                (None, "Enter read"),
+                (Some(K::FindFile), "find"),
+                (Some(K::Stage), "stage/unstage"),
+                (Some(K::ToggleDiff), "diff"),
+                (Some(K::Quit), "quit"),
+            ],
+        )
     } else {
-        " ? keys  v select  a comment  C comments  ^F find  ^G line  ^R symbols  F11 peek  F12 refs"
+        hint_bar(
+            &a.keys,
+            &[
+                (Some(K::Help), "keys"),
+                (Some(K::Select), "select"),
+                (Some(K::Comment), "comment"),
+                (Some(K::Comments), "comments"),
+                (Some(K::Search), "find"),
+                (Some(K::GotoLine), "line"),
+                (Some(K::Symbols), "symbols"),
+                (Some(K::PeekDefinition), "peek"),
+                (Some(K::References), "refs"),
+            ],
+        )
     };
     f.render_widget(hints.fg(ACCENT), keys);
     if let Some(m) = &a.modal {

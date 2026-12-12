@@ -1,119 +1,186 @@
 use super::*;
 
-type Group = (&'static str, &'static [(&'static str, &'static str)]);
+use crate::config::{Action, Keymap};
+
+/// A keycap source: a fixed key, or every binding of a configurable action.
+enum Cap {
+    Fixed(&'static str),
+    Bound(Action),
+}
+use Cap::{Bound, Fixed};
+
+type Entry = (&'static [Cap], &'static str);
 
 // Adjacent groups share a heading row in the two-column layout.
-const GROUPS: &[Group] = &[
+const GROUPS: &[(&str, &[Entry])] = &[
     (
         "Views & files",
         &[
-            ("1", "Worktree changes"),
-            ("2", "Staged changes"),
-            ("3", "Compare branch to HEAD"),
-            ("4", "Review a commit"),
-            ("5", "Review a stash"),
-            ("/", "Find changed file"),
-            ("r R", "Refresh changes"),
+            (&[Bound(Action::Worktree)], "Worktree changes"),
+            (&[Bound(Action::Staged)], "Staged changes"),
+            (&[Bound(Action::Branches)], "Compare branch to HEAD"),
+            (&[Bound(Action::Commits)], "Review a commit"),
+            (&[Bound(Action::Stashes)], "Review a stash"),
+            (&[Bound(Action::FindFile)], "Find changed file"),
+            (&[Bound(Action::Refresh)], "Refresh changes"),
         ],
     ),
     (
         "Search & jumps",
         &[
-            ("Ctrl+F", "Find text in current file"),
-            ("Enter", "Next search match"),
-            ("Esc", "Close search"),
-            ("n", "Next match after closing"),
-            ("N", "Prior match after closing"),
-            ("Ctrl+G", "Go to line"),
-            ("[ ]", "Previous / next hunk"),
+            (&[Bound(Action::Search)], "Find text in current file"),
+            (&[Fixed("Enter")], "Next search match"),
+            (&[Fixed("Esc")], "Close search"),
+            (&[Bound(Action::SearchNext)], "Next match after closing"),
+            (&[Bound(Action::SearchPrev)], "Prior match after closing"),
+            (&[Bound(Action::GotoLine)], "Go to line"),
+            (
+                &[Bound(Action::PrevHunk), Bound(Action::NextHunk)],
+                "Previous / next hunk",
+            ),
         ],
     ),
     (
         "Panes",
         &[
-            ("Enter", "Focus source"),
-            ("Tab", "Next pane"),
-            ("Shift+Tab", "Previous pane"),
-            ("D", "Toggle unified diff"),
-            ("Esc", "Clear mark or focus files"),
+            (&[Fixed("Enter")], "Focus source"),
+            (&[Bound(Action::NextPane)], "Next pane"),
+            (&[Bound(Action::PrevPane)], "Previous pane"),
+            (&[Bound(Action::ToggleDiff)], "Toggle unified diff"),
+            (&[Bound(Action::ToggleFiles)], "Show / hide file list"),
+            (
+                &[Bound(Action::GrowPane), Bound(Action::ShrinkPane)],
+                "Widen / narrow pane",
+            ),
+            (&[Bound(Action::ResetPanes)], "Equal source panes"),
+            (&[Fixed("Esc")], "Clear mark or focus files"),
         ],
     ),
     (
         "Code intelligence",
         &[
-            ("s Ctrl+R Cmd+R", "Find a symbol"),
-            ("Alt+G", "Next occurrence"),
-            ("Alt+Shift+G", "Previous occurrence"),
-            ("F11", "Peek definition"),
-            ("F12", "List all references"),
+            (&[Bound(Action::Symbols)], "Find a symbol"),
+            (&[Bound(Action::NextOccurrence)], "Next occurrence"),
+            (&[Bound(Action::PrevOccurrence)], "Previous occurrence"),
+            (&[Bound(Action::PeekDefinition)], "Peek definition"),
+            (&[Bound(Action::References)], "List all references"),
         ],
     ),
     (
         "Movement",
         &[
-            ("↓ j ↑ k", "Move down / up"),
-            ("← h → l", "Move left / right"),
-            ("d u", "Half page down / up"),
-            ("PageUp PageDown", "Page up / down"),
-            ("w b", "Next / previous word"),
-            ("g G", "First / last line"),
-            ("Home 0", "Start of line"),
-            ("End $", "End of line"),
+            (&[Bound(Action::Down), Bound(Action::Up)], "Move down / up"),
+            (
+                &[Bound(Action::Left), Bound(Action::Right)],
+                "Move left / right",
+            ),
+            (
+                &[Bound(Action::HalfPageDown), Bound(Action::HalfPageUp)],
+                "Half page down / up",
+            ),
+            (
+                &[Bound(Action::PageUp), Bound(Action::PageDown)],
+                "Page up / down",
+            ),
+            (
+                &[Bound(Action::NextWord), Bound(Action::PrevWord)],
+                "Next / previous word",
+            ),
+            (
+                &[Bound(Action::FirstLine), Bound(Action::LastLine)],
+                "First / last line",
+            ),
+            (&[Bound(Action::LineStart)], "Start of line"),
+            (&[Bound(Action::LineEnd)], "End of line"),
+            (&[Bound(Action::MatchBracket)], "Matching bracket"),
         ],
     ),
     (
         "Stage / unstage & commit",
         &[
-            ("Space", "File in the sidebar"),
-            ("Space", "Hunk in source or diff"),
-            ("v", "Mark lines in the diff"),
-            ("↑ ↓", "Extend the marked range"),
-            ("Space", "Apply marked lines"),
-            ("c", "Commit staged changes"),
-            ("Enter", "Confirm commit message"),
+            (&[Bound(Action::Stage)], "File in the sidebar"),
+            (&[Bound(Action::Stage)], "Hunk in source or diff"),
+            (&[Bound(Action::Select)], "Mark lines in the diff"),
+            (
+                &[Bound(Action::Down), Bound(Action::Up)],
+                "Extend the marked range",
+            ),
+            (&[Bound(Action::Stage)], "Apply marked lines"),
+            (&[Bound(Action::Commit)], "Commit staged changes"),
+            (&[Fixed("Enter")], "Confirm commit message"),
         ],
     ),
     (
         "Review comments",
         &[
-            ("v", "Select lines, then move"),
-            ("a", "Comment on line or range"),
-            ("Ctrl+N", "Insert newline"),
-            ("Enter", "Save comment"),
-            ("C", "All session comments"),
+            (&[Bound(Action::Select)], "Select lines, then move"),
+            (&[Bound(Action::Comment)], "Comment on line or range"),
+            (&[Fixed("Ctrl+N")], "Insert newline"),
+            (&[Fixed("Enter")], "Save comment"),
+            (&[Bound(Action::Comments)], "All session comments"),
         ],
     ),
     (
         "In the comments list",
         &[
-            ("↑ ↓", "Browse comments"),
-            ("Enter", "Jump to source"),
-            ("e", "Edit comment"),
-            ("x", "Delete comment"),
-            ("y", "Copy all for agent"),
+            (&[Fixed("↑ ↓")], "Browse comments"),
+            (&[Fixed("Enter")], "Jump to source"),
+            (&[Bound(Action::CommentEdit)], "Edit comment"),
+            (&[Bound(Action::CommentDelete)], "Delete comment"),
+            (&[Bound(Action::CommentCopy)], "Copy all for agent"),
         ],
     ),
     (
         "Session",
         &[
-            ("y n", "Allow / deny LSP session"),
-            ("?", "Toggle shortcuts"),
-            ("q Ctrl+C", "Quit"),
+            (&[Fixed("y n")], "Allow / deny LSP session"),
+            (&[Bound(Action::Help)], "Toggle shortcuts"),
+            (&[Bound(Action::Quit), Fixed("Ctrl+C")], "Quit"),
         ],
     ),
     (
         "Pickers & results",
         &[
-            ("↑ ↓", "Select a result"),
-            ("Enter", "Open selected result"),
-            ("Esc", "Close picker or results"),
+            (&[Fixed("↑ ↓")], "Select a result"),
+            (&[Fixed("Enter")], "Open selected result"),
+            (&[Fixed("Esc")], "Close picker or results"),
         ],
     ),
 ];
 
-fn bands(columns: usize) -> impl Iterator<Item = (&'static [Group], usize)> {
-    GROUPS.chunks(columns).map(|groups| {
-        let entries = groups.iter().map(|(_, keys)| keys.len()).max().unwrap();
+/// A help group resolved against the keymap; rows whose actions are all unbound are dropped.
+struct Group {
+    title: &'static str,
+    rows: Vec<(Vec<String>, &'static str)>,
+}
+
+fn groups(keys: &Keymap) -> Vec<Group> {
+    GROUPS
+        .iter()
+        .map(|&(title, entries)| Group {
+            title,
+            rows: entries
+                .iter()
+                .filter_map(|&(caps, action)| {
+                    let labels: Vec<String> = caps
+                        .iter()
+                        .flat_map(|cap| match cap {
+                            Fixed(caps) => {
+                                caps.split_ascii_whitespace().map(str::to_string).collect()
+                            }
+                            Bound(action) => keys.labels(*action),
+                        })
+                        .collect();
+                    (!labels.is_empty()).then_some((labels, action))
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn bands(groups: &[Group], columns: usize) -> impl Iterator<Item = (&[Group], usize)> {
+    groups.chunks(columns).map(|groups| {
+        let entries = groups.iter().map(|group| group.rows.len()).max().unwrap();
         (groups, entries + 2) // Heading, shortcuts, then a blank row.
     })
 }
@@ -126,14 +193,17 @@ struct Sheet {
 }
 
 impl Sheet {
-    fn new(area: Rect) -> Self {
+    fn new(area: Rect, groups: &[Group]) -> Self {
         // Two 37-cell columns, a two-cell gutter, side padding and borders.
         let (columns, width) = if area.width >= 80 {
             (2, area.width.min(106))
         } else {
             (1, area.width.min(54))
         };
-        let rows = bands(columns).map(|(_, height)| height).sum::<usize>() - 1;
+        let rows = bands(groups, columns)
+            .map(|(_, height)| height)
+            .sum::<usize>()
+            - 1;
         let height = area.height.min(rows as u16 + 3); // Borders and footer.
         let popup = Rect::new(
             area.x + (area.width - width) / 2,
@@ -154,28 +224,37 @@ impl Sheet {
     }
 }
 
-pub(crate) fn max_scroll(area: Rect) -> usize {
-    Sheet::new(area).max_scroll()
+pub(crate) fn max_scroll(area: Rect, keys: &Keymap) -> usize {
+    Sheet::new(area, &groups(keys)).max_scroll()
 }
 
-fn shortcut(f: &mut Frame, row: Rect, keys: &str, action: &str) {
+fn shortcut(f: &mut Frame, row: Rect, keys: &[String], action: &str) {
+    // Align actions, allowing extra room for longer shortcuts and aliases.
+    let offset = row.width.saturating_sub(25).clamp(12, 16);
+    let action_width = Span::raw(action).width() as u16;
     let mut x = row.x;
-    for key in keys.split_ascii_whitespace() {
-        let label = key.fg(ACCENT).bold();
+    for (i, key) in keys.iter().enumerate() {
+        let label = key.as_str().fg(ACCENT).bold();
         let width = label.width() as u16;
+        // Extra aliases yield to the action text; nothing spills past the row.
+        let action_x = (x + width + 3).max(row.x + offset);
+        if x + width + 2 > row.right() || (i > 0 && action_x + action_width > row.right()) {
+            break;
+        }
         let cap = Rect::new(x, row.y, width + 2, 1);
         f.buffer_mut().set_style(cap, Style::new().bg(BAR));
         f.render_widget(label, Rect::new(x + 1, row.y, width, 1));
         x += width + 3;
     }
-    // Align actions, allowing extra room for longer shortcuts and aliases.
-    let offset = row.width.saturating_sub(25).clamp(12, 16);
     x = x.max(row.x + offset);
-    f.render_widget(action.fg(TEXT), Rect::new(x, row.y, row.right() - x, 1));
+    if x < row.right() {
+        f.render_widget(action.fg(TEXT), Rect::new(x, row.y, row.right() - x, 1));
+    }
 }
 
-pub(super) fn draw(f: &mut Frame, scroll: usize) {
-    let sheet = Sheet::new(f.area());
+pub(super) fn draw(f: &mut Frame, scroll: usize, keys: &Keymap) {
+    let groups = groups(keys);
+    let sheet = Sheet::new(f.area(), &groups);
     let scroll = scroll.min(sheet.max_scroll());
     let end = scroll + sheet.visible;
     f.render_widget(Clear, sheet.popup);
@@ -188,18 +267,18 @@ pub(super) fn draw(f: &mut Frame, scroll: usize) {
 
     let stride = inner.width / sheet.columns as u16;
     let mut start = 0;
-    for (groups, height) in bands(sheet.columns) {
+    for (band, height) in bands(&groups, sheet.columns) {
         if start >= end {
             break;
         }
-        for (i, &(title, entries)) in groups.iter().enumerate() {
+        for (i, group) in band.iter().enumerate() {
             let x = inner.x + 1 + i as u16 * stride;
-            for index in start.max(scroll)..end.min(start + entries.len() + 1) {
+            for index in start.max(scroll)..end.min(start + group.rows.len() + 1) {
                 let row = Rect::new(x, inner.y + (index - scroll) as u16, stride - 2, 1);
                 if index == start {
-                    f.render_widget(title.fg(GREEN).bold(), row);
+                    f.render_widget(group.title.fg(GREEN).bold(), row);
                 } else {
-                    let (keys, action) = entries[index - start - 1];
+                    let (keys, action) = &group.rows[index - start - 1];
                     shortcut(f, row, keys, action);
                 }
             }
@@ -222,23 +301,28 @@ pub(super) fn draw(f: &mut Frame, scroll: usize) {
     f.render_widget(Paragraph::new(hints).centered().bg(BAR), footer);
 }
 
+#[cfg(test)]
+fn pages(width: u16, keys: &Keymap) -> String {
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, 11)).unwrap();
+    let last = max_scroll(Rect::new(0, 0, width, 11), keys);
+    let mut pages = String::new();
+    for offset in (0..last).step_by(8).chain([usize::MAX]) {
+        let frame = terminal.draw(|f| draw(f, offset, keys)).unwrap();
+        for row in frame.buffer.content.chunks(width as usize) {
+            for cell in row {
+                pages.push_str(cell.symbol());
+            }
+            pages.push('\n');
+        }
+    }
+    pages
+}
+
 #[test]
 fn shortcuts_fit_at_minimum_width_and_column_breakpoint() {
-    use ratatui::backend::TestBackend;
-
+    let keys = Keymap::default();
     for width in [42, 80] {
-        let mut terminal = Terminal::new(TestBackend::new(width, 11)).unwrap();
-        let last = max_scroll(Rect::new(0, 0, width, 11));
-        let mut pages = String::new();
-        for offset in (0..last).step_by(8).chain([usize::MAX]) {
-            let frame = terminal.draw(|f| draw(f, offset)).unwrap();
-            for row in frame.buffer.content.chunks(width as usize) {
-                for cell in row {
-                    pages.push_str(cell.symbol());
-                }
-                pages.push('\n');
-            }
-        }
+        let pages = pages(width, &keys);
         for &(title, entries) in GROUPS {
             assert!(pages.contains(title), "{width}: {title}");
             for &(_, action) in entries {
@@ -246,5 +330,21 @@ fn shortcuts_fit_at_minimum_width_and_column_breakpoint() {
             }
         }
         assert!(pages.contains("? Esc q Close"));
+    }
+}
+
+#[test]
+fn shortcuts_follow_the_keymap() {
+    let config = "[keys]\n\
+        peek_definition = \"ctrl+k\"\n\
+        references = []\n\
+        symbols = [\"alt+shift+f1\", \"alt+shift+f2\", \"alt+shift+f3\", \"alt+shift+f4\", \"alt+shift+f5\"]\n";
+    let keys = crate::config::Config::parse(config).unwrap().keys;
+    for width in [42, 80, 120] {
+        let pages = pages(width, &keys);
+        assert!(pages.contains("Ctrl+K"), "{width}");
+        assert!(!pages.contains("F11"), "{width}");
+        assert!(!pages.contains("List all references"), "{width}");
+        assert!(pages.contains("Alt+Shift+F1"), "{width}");
     }
 }

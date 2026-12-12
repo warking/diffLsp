@@ -15,7 +15,12 @@ pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
     match p {
         Panel::Quit => {
             let inner = panel(f, rect, "Uncopied comments", true);
-            f.render_widget(Paragraph::new("Comments only live in this session.\nC review and copy · q discard and quit · Esc cancel").fg(TEXT).wrap(Wrap{trim:false}),inner);
+            f.render_widget(
+                Paragraph::new(a.quit_prompt())
+                    .fg(TEXT)
+                    .wrap(Wrap { trim: false }),
+                inner,
+            );
         }
         Panel::Delete(i) => {
             let inner = panel(f, rect, "Delete this comment?", true);
@@ -106,47 +111,148 @@ pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
                 );
                 return;
             }
-            let count = items.len().min((inner.height as usize / 3).max(1));
-            let [list, meta, body, hints] = Layout::vertical([
-                Constraint::Length(count as u16),
-                Constraint::Length(1),
+            let [feed, hints] = Layout::vertical([
                 Constraint::Min(1),
                 Constraint::Length(if inner.width < 62 { 2 } else { 1 }),
             ])
             .areas(inner);
-            for ((j, n), row) in items
-                .iter()
-                .enumerate()
-                .skip(top(*i, items.len(), count))
-                .zip(list.rows())
-            {
-                let label = format!(
-                    " {:>2}  {}   {}",
-                    j + 1,
-                    n.location,
-                    n.text.lines().next().unwrap_or_default()
-                );
-                f.render_widget(Paragraph::new(label).style(selected(j == *i)), row);
+            // Cards are rebuilt per frame: comment counts are small, and widths change on resize.
+            let mut lines = Vec::new();
+            let mut start = 0;
+            for (j, note) in items.iter().enumerate() {
+                if j == *i {
+                    start = lines.len();
+                }
+                card(&mut lines, note, j, j == *i, feed.width as usize);
             }
-            let note = &items[*i];
+            // Top-align the selected card, but never scroll past the end of the feed.
+            let scroll = start.min(lines.len().saturating_sub(feed.height as usize));
+            for (line, row) in lines.into_iter().skip(scroll).zip(feed.rows()) {
+                f.render_widget(Paragraph::new(line), row);
+            }
             f.render_widget(
-                Paragraph::new(format!(" {} · {}", note.comparison(), note.location))
-                    .bg(BAR)
-                    .fg(GREEN),
-                meta,
-            );
-            f.render_widget(
-                Paragraph::new(note.text.as_str())
-                    .fg(TEXT)
-                    .wrap(Wrap { trim: false }),
-                body,
-            );
-            f.render_widget(
-                Paragraph::new("↑↓ select  Enter jump  e edit  x delete  y copy all  Esc close")
+                Paragraph::new(a.comment_hints())
                     .fg(ACCENT)
                     .wrap(Wrap { trim: true }),
                 hints,
             );
         }
+    }
+}
+
+const MAX_CODE_LINES: usize = 8;
+
+fn card(
+    out: &mut Vec<Line<'static>>,
+    note: &crate::app::comments::Comment,
+    index: usize,
+    active: bool,
+    width: usize,
+) {
+    let bar = || -> Span<'static> { if active { "▌".fg(ACCENT) } else { " ".into() } };
+    out.push(
+        Line::from(vec![
+            bar(),
+            format!("{:>2}  ", index + 1).fg(DIM),
+            note.location.clone().bold(),
+            format!("  {}", note.comparison()).fg(DIM),
+        ])
+        .style(if active {
+            Style::new().bg(ACTIVE).fg(Color::White)
+        } else {
+            Style::new().bg(BAR).fg(GREEN)
+        }),
+    );
+    let diff = note.side == Focus::Diff;
+    let code: Vec<&str> = note.code.split('\n').collect();
+    for (k, text) in code.iter().take(MAX_CODE_LINES).enumerate() {
+        let number = note
+            .numbers
+            .get(k)
+            .copied()
+            .flatten()
+            .map_or_else(|| "     ".into(), |n| format!("{:>5}", n + 1));
+        let color = match text.as_bytes().first() {
+            Some(b'+') if diff => GREEN,
+            Some(b'-') if diff => RED,
+            _ => TEXT,
+        };
+        out.push(Line::from(vec![
+            bar(),
+            format!("{number} │ ").fg(DIM),
+            text.replace('\t', "    ").fg(color),
+        ]));
+    }
+    if code.len() > MAX_CODE_LINES {
+        out.push(Line::from(vec![
+            bar(),
+            format!("        … {} more lines", code.len() - MAX_CODE_LINES).fg(DIM),
+        ]));
+    }
+    // Comment body: word-wrapped beneath a marker, so it reads apart from the quoted code.
+    let indent = 4;
+    for (k, row) in wrap(&note.text, width.saturating_sub(indent + 1))
+        .into_iter()
+        .enumerate()
+    {
+        out.push(Line::from(vec![
+            bar(),
+            if k == 0 {
+                " ✎  ".fg(Color::Yellow)
+            } else {
+                "    ".into()
+            },
+            row.fg(Color::White),
+        ]));
+    }
+    out.push(Line::default());
+}
+
+/// Word-wrap to terminal cells, breaking words that are wider than a row.
+pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut row = String::new();
+        let mut used = 0;
+        for word in paragraph.split(' ') {
+            let w: usize = word.chars().map(super::width).sum();
+            if used > 0 && used + 1 + w > width {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            if used > 0 {
+                row.push(' ');
+                used += 1;
+            }
+            for c in word.chars() {
+                let cw = super::width(c);
+                if used + cw > width && used > 0 {
+                    rows.push(std::mem::take(&mut row));
+                    used = 0;
+                }
+                if c == '\t' {
+                    row.push_str("    ");
+                } else {
+                    row.push(c);
+                }
+                used += cw;
+            }
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap;
+
+    #[test]
+    fn wrap_breaks_on_words_and_splits_long_words() {
+        assert_eq!(wrap("ab cd ef", 5), ["ab cd", "ef"]);
+        assert_eq!(wrap("abcdefg", 3), ["abc", "def", "g"]);
+        assert_eq!(wrap("a\n\nb", 4), ["a", "", "b"]);
+        assert_eq!(wrap("中文字", 4), ["中文", "字"]);
     }
 }

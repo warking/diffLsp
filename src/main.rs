@@ -1,4 +1,6 @@
 mod app;
+mod brackets;
+mod config;
 mod git;
 mod highlight;
 mod lsp;
@@ -20,6 +22,7 @@ use git::{Mode, Repo};
 use std::{env, io, path::PathBuf, time::Duration};
 
 const USAGE: &str = "difflsp [-C DIR] [--staged | BASE TIP] [--no-diff] [--no-lsp | --trust]
+difflsp --version
 
 Review working changes (index to disk), staged changes (HEAD to index),
 or two Git revisions. Git uses PATH. Trusted language servers also search
@@ -40,6 +43,11 @@ fn main() -> Result<()> {
                 println!("{USAGE}");
                 return Ok(());
             }
+            "-V" | "--version" => {
+                // Set by build.rs: the Git tag on HEAD, else the commit hash.
+                println!("difflsp {}", env!("DIFFLSP_VERSION"));
+                return Ok(());
+            }
             "-C" => root = args.next().context("-C requires a directory")?.into(),
             "--staged" | "--cached" => staged = true,
             "--no-diff" => show_diff = false,
@@ -56,7 +64,9 @@ fn main() -> Result<()> {
         (false, [base, tip]) => app::between(&repo, base, tip)?,
         _ => bail!(USAGE),
     };
-    let mut app = app::App::new(repo, mode, show_diff, trust)?;
+    // Load before entering the alternate screen so a config error prints normally.
+    let config = config::Config::load()?;
+    let mut app = app::App::new(repo, mode, show_diff, trust, config.keys)?;
     let mut terminal = ratatui::try_init()?;
     // Kitty disambiguation makes Super+R distinguishable from plain 'r'.
     let enhanced = execute!(

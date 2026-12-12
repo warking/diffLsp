@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::{Location, Lookup, Query, Range, Symbol, sorted_locations};
+use super::{Location, Lookup, Query, Range, Summary, Symbol, sorted_locations};
 use url::Url;
 
 pub(super) fn initialize(folder: &Value, deno: bool) -> Value {
@@ -13,6 +13,7 @@ pub(super) fn initialize(folder: &Value, deno: bool) -> Value {
             "textDocument":{
                 "synchronization":{}, "documentHighlight":{}, "references":{},
                 "definition":{"linkSupport":true},
+                "hover":{"contentFormat":["markdown", "plaintext"]},
                 "documentSymbol":{
                     "hierarchicalDocumentSymbolSupport":true,
                     "symbolKind":{"valueSet": (1..=26).collect::<Vec<_>>()}
@@ -28,13 +29,17 @@ pub(super) fn initialize(folder: &Value, deno: bool) -> Value {
 
 pub(super) fn query(id: u64, query: Query, uri: &str, references: bool) -> Value {
     let mut params = json!({"textDocument":{"uri":uri}});
-    if let Query::Highlights(line, column) | Query::Lookup(_, line, column) = query {
+    if let Query::Highlights(line, column)
+    | Query::Lookup(_, line, column)
+    | Query::Hover(line, column) = query
+    {
         params["position"] = json!({"line":line, "character":column});
     }
     let method = match query {
         Query::Symbols => "textDocument/documentSymbol",
         Query::Highlights(..) if !references => "textDocument/documentHighlight",
         Query::Lookup(Lookup::Definition, ..) => "textDocument/definition",
+        Query::Hover(..) => "textDocument/hover",
         Query::Highlights(..) | Query::Lookup(Lookup::References, ..) => {
             params["context"] = json!({"includeDeclaration":true});
             "textDocument/references"
@@ -180,9 +185,156 @@ pub(super) fn symbols(raw: &Value, uri: &str) -> Vec<Symbol> {
     out
 }
 
+fn append(target: &mut String, text: &str, separator: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if !target.is_empty() {
+        target.push_str(separator);
+    }
+    target.push_str(text);
+}
+
+fn is_rule(line: &str) -> bool {
+    let mut marks = line.chars().filter(|c| !c.is_whitespace());
+    let Some(first @ ('-' | '*' | '_')) = marks.next() else {
+        return false;
+    };
+    let mut count = 1;
+    marks.all(|c| {
+        count += 1;
+        c == first
+    }) && count >= 3
+}
+
+/// Fenced blocks become code; everything else, minus rules, becomes docs.
+fn markdown(text: &str, out: &mut Summary) {
+    fn blank(docs: &mut String) {
+        if !docs.is_empty() && !docs.ends_with("\n\n") {
+            docs.push('\n');
+        }
+    }
+    fn flush(block: &str, out: &mut Summary) {
+        append(
+            &mut out.code,
+            block.trim_start_matches('\n').trim_end(),
+            "\n",
+        );
+    }
+    let mut docs = String::new();
+    // The closing fence must use the same character, at least as many times.
+    let mut fence: Option<(char, usize, String)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let marker = trimmed
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '`' | '~'))
+            .map(|c| (c, trimmed.chars().take_while(|&x| x == c).count()))
+            .filter(|&(_, n)| n >= 3);
+        if let Some((mark, size, block)) = &mut fence {
+            if marker.is_some_and(|(c, n)| {
+                c == *mark && n >= *size && trimmed.trim_start_matches(c).is_empty()
+            }) {
+                flush(block, out);
+                fence = None;
+                blank(&mut docs);
+            } else {
+                block.push_str(line);
+                block.push('\n');
+            }
+            continue;
+        }
+        if let Some((mark, size)) = marker {
+            fence = Some((mark, size, String::new()));
+            blank(&mut docs);
+        } else if trimmed.is_empty() || is_rule(trimmed) {
+            blank(&mut docs);
+        } else {
+            docs.push_str(line.trim_end());
+            docs.push('\n');
+        }
+    }
+    if let Some((_, _, block)) = fence {
+        flush(&block, out);
+    }
+    append(&mut out.docs, docs.trim(), "\n\n");
+}
+
+fn marked(item: &Value, out: &mut Summary) {
+    match item {
+        Value::String(text) => markdown(text, out),
+        Value::Object(_) => {
+            let value = item["value"].as_str().unwrap_or_default();
+            match item["kind"].as_str() {
+                Some("markdown") => markdown(value, out),
+                Some(_) => append(&mut out.docs, value.trim(), "\n\n"),
+                // MarkedString {language, value} is always code.
+                None => append(
+                    &mut out.code,
+                    value.trim_start_matches('\n').trim_end(),
+                    "\n",
+                ),
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn hover(raw: &Value) -> Option<Summary> {
+    let mut summary = Summary::default();
+    match &raw["contents"] {
+        Value::Array(items) => items.iter().for_each(|item| marked(item, &mut summary)),
+        item => marked(item, &mut summary),
+    }
+    (!summary.code.is_empty() || !summary.docs.is_empty()).then_some(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_splits_markdown_fences_from_docs() {
+        let req = query(4, Query::Hover(2, 5), "file:///x", false);
+        assert_eq!(req["method"], "textDocument/hover");
+        assert_eq!(req["params"]["position"], json!({"line":2,"character":5}));
+        let markup = json!({"contents":{"kind":"markdown",
+            "value":"```typescript\nfunction foo(a: number): string\n```\n---\n\nConverts **a**.\n\n\n*@param* `a` — input\n"}});
+        assert_eq!(
+            hover(&markup),
+            Some(Summary {
+                code: "function foo(a: number): string".into(),
+                docs: "Converts **a**.\n\n*@param* `a` — input".into(),
+            })
+        );
+        let plain = json!({"contents":{"kind":"plaintext","value":"  let x: i32\n"}});
+        assert_eq!(
+            hover(&plain),
+            Some(Summary {
+                code: String::new(),
+                docs: "let x: i32".into()
+            })
+        );
+        let object = json!({"contents":{"language":"rust","value":"fn main()"}});
+        assert_eq!(hover(&object).unwrap().code, "fn main()");
+        let mixed = json!({"contents":[{"language":"go","value":"func A()"},
+            "Docs one.\n```go\nfunc B()\n```\nDocs two.", "", {"language":"go","value":""}]});
+        assert_eq!(
+            hover(&mixed),
+            Some(Summary {
+                code: "func A()\nfunc B()".into(),
+                docs: "Docs one.\n\nDocs two.".into(),
+            })
+        );
+        assert_eq!(hover(&Value::Null), None);
+        assert_eq!(hover(&json!({"contents":[]})), None);
+        assert_eq!(hover(&json!({"contents":""})), None);
+        assert_eq!(
+            hover(&json!({"contents":{"kind":"markdown","value":"\n---\n"}})),
+            None
+        );
+    }
 
     #[test]
     fn explicit_lookup_is_independent_of_highlight_fallback() {

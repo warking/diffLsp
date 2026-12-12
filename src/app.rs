@@ -1,4 +1,5 @@
 use crate::{
+    config::{self, Action as Key, Keymap},
     git::{File, Mode, Repo},
     lsp::Lookup,
     navigation::{self, Action, Peek},
@@ -79,15 +80,26 @@ pub struct App {
     pub focus: Focus,
     pub review: Review,
     pub show_diff: bool,
+    /// Whether the file list shows beside the sources (wide terminals only).
+    pub show_files: bool,
+    /// Width of the previous-revision pane, in percent of the source area.
+    pub split: u16,
     pub notice: String,
     pub modal: Option<Modal>,
     pub semantic: Semantic,
     pub search: String,
     pub comments: Comments,
+    pub keys: Keymap,
 }
 
 impl App {
-    pub fn new(repo: Repo, mode: Mode, show_diff: bool, trust: Option<bool>) -> Result<Self> {
+    pub fn new(
+        repo: Repo,
+        mode: Mode,
+        show_diff: bool,
+        trust: Option<bool>,
+        keys: Keymap,
+    ) -> Result<Self> {
         let mut a = Self {
             repo,
             branch: String::new(),
@@ -97,11 +109,14 @@ impl App {
             focus: Focus::Files,
             review: Review::default(),
             show_diff,
+            show_files: true,
+            split: 50,
             notice: String::new(),
             modal: None,
             semantic: Semantic::new(trust),
             search: String::new(),
             comments: Comments::default(),
+            keys,
         };
         a.refresh(a.mode.clone())?;
         if matches!(a.mode, Mode::Working)
@@ -177,9 +192,9 @@ impl App {
         }
         Ok(())
     }
-    fn picker(&self, key: char) -> Result<Picker> {
+    fn picker(&self, key: Key) -> Result<Picker> {
         let (title, items) = match key {
-            '/' => (
+            Key::FindFile => (
                 "Find changed file",
                 self.files
                     .iter()
@@ -187,7 +202,7 @@ impl App {
                     .map(|(i, f)| (f.path.clone(), Choice::File(i)))
                     .collect(),
             ),
-            '3' => (
+            Key::Branches => (
                 "Compare local branch to HEAD",
                 self.repo
                     .run(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])?
@@ -195,7 +210,7 @@ impl App {
                     .map(|s| (s.into(), Choice::Branch(s.into())))
                     .collect(),
             ),
-            '4' => (
+            Key::Commits => (
                 "Review commit",
                 self.repo
                     .run(&["log", "-200", "--format=%H%x09%P%x09%h %s"])?
@@ -249,7 +264,8 @@ impl App {
                     End => isize::MAX,
                     _ => 0,
                 };
-                let max = crate::ui::help::max_scroll(ratatui::layout::Rect::new(0, 0, w, h));
+                let max =
+                    crate::ui::help::max_scroll(ratatui::layout::Rect::new(0, 0, w, h), &self.keys);
                 self.modal = Some(Modal::Help(scroll.saturating_add_signed(step).min(max)));
             }
             Modal::Peek(mut peek) => {
@@ -445,19 +461,23 @@ impl App {
         }];
         self.review.mark = None;
     }
-    fn navigate(&mut self, key: KeyCode) {
-        let step = match key {
-            Char('d' | 'u') if self.focus != Focus::Files => {
+    fn navigate(&mut self, action: Key) {
+        let step = match action {
+            Key::HalfPageDown | Key::HalfPageUp if self.focus != Focus::Files => {
                 let height = crossterm::terminal::size().map_or(0, |(_, h)| h);
                 let half = crate::ui::half_page(height, self.show_diff, self.focus);
-                if key == Char('d') { half } else { -half }
+                if action == Key::HalfPageDown {
+                    half
+                } else {
+                    -half
+                }
             }
-            Char('j') | Down => 1,
-            Char('k') | Up => -1,
-            PageUp => -12,
-            PageDown => 12,
-            Char('G') => isize::MAX,
-            Char('g') => isize::MIN,
+            Key::Down => 1,
+            Key::Up => -1,
+            Key::PageUp => -12,
+            Key::PageDown => 12,
+            Key::LastLine => isize::MAX,
+            Key::FirstLine => isize::MIN,
             _ => 0,
         };
         if self.focus == Focus::Files {
@@ -479,12 +499,12 @@ impl App {
             return;
         }
         let doc = if diff { &mut r.patch } else { &mut r.docs[s] };
-        match key {
-            Char('h') | Left => doc.set(doc.row, doc.col.saturating_sub(1)),
-            Char('l') | Right => doc.set(doc.row, doc.col + 1),
-            Home | Char('0') => doc.set(doc.row, 0),
-            End | Char('$') => doc.set(doc.row, usize::MAX),
-            Char('w' | 'b') => doc.word(key == Char('w')),
+        match action {
+            Key::Left => doc.set(doc.row, doc.col.saturating_sub(1)),
+            Key::Right => doc.set(doc.row, doc.col + 1),
+            Key::LineStart => doc.set(doc.row, 0),
+            Key::LineEnd => doc.set(doc.row, usize::MAX),
+            Key::NextWord | Key::PrevWord => doc.word(action == Key::NextWord),
             _ if step != 0 => doc.set(doc.row.saturating_add_signed(step), doc.col),
             _ => return,
         }
@@ -564,103 +584,38 @@ impl App {
         let key = event.code;
         self.notice.clear();
         let interrupt = key == Char('c') && event.modifiers.contains(Mod::CONTROL);
-        if matches!(self.modal, Some(Modal::Comments(_))) {
+        // Ctrl+C quits from anywhere; a second press on the uncopied warning confirms.
+        if interrupt && matches!(self.modal, Some(Modal::Comments(Panel::Quit))) {
+            return Ok(true);
+        }
+        if !interrupt && matches!(self.modal, Some(Modal::Comments(_))) {
             return self.comment_key(event);
         }
-        if interrupt || (key == Char('q') && self.modal.is_none()) {
+        // Esc, Enter and Ctrl+C are reserved, so they never resolve to an action.
+        let action = self.keys.action(config::Context::Normal, &event);
+        if interrupt || (action == Some(Key::Quit) && self.modal.is_none()) {
             if self.comments.dirty {
                 self.modal = Some(Modal::Comments(Panel::Quit));
                 return Ok(false);
             }
             return Ok(true);
         }
+        if matches!(self.modal, Some(Modal::Help(_)))
+            && matches!(action, Some(Key::Help | Key::Quit))
+        {
+            self.modal = None;
+            return Ok(false);
+        }
         if self.modal.is_some() {
             self.modal_key(key)?;
             return Ok(false);
         }
-        let command = event
-            .modifiers
-            .intersects(Mod::CONTROL | Mod::SUPER | Mod::META);
         match key {
-            Char('r' | 'R') if command => self.request(Action::Symbols)?,
-            Char('f' | 'F') if command => {
-                self.focus_source()?;
-                self.modal = Some(Modal::Search(String::new()));
-            }
-            Char('g' | 'G') if command => {
-                self.focus_source()?;
-                self.modal = Some(Modal::Line(String::new()));
-            }
-            Char('g' | 'G') if event.modifiers.contains(Mod::ALT) => {
-                let forward = key == Char('g') && !event.modifiers.contains(Mod::SHIFT);
-                let (i, n) = self
-                    .semantic
-                    .occurrence(&mut self.review, self.focus, forward)?;
-                self.notice = format!("Occurrence {i} of {n}");
-            }
-            _ if command => {}
-            Char('C') => self.modal = Some(Modal::Comments(Panel::List(0))),
-            Char('a') => {
-                self.comment_location()?;
-                self.modal = Some(Modal::Comments(Panel::Edit {
-                    index: None,
-                    text: String::new(),
-                    cursor: 0,
-                }));
-            }
-            Char('v') if matches!(self.focus, Focus::Old | Focus::New) => {
-                let row = self.review.docs[self.review.side(self.focus)].row;
-                self.comments.mark = if self.comments.mark.is_some() {
-                    None
-                } else {
-                    Some(row)
-                };
-            }
-            Char('?') => self.modal = Some(Modal::Help(0)),
-            Char('n' | 'N') => self.find(key == Char('n'), false)?,
-            F(11) => self.request(Action::Lookup(Lookup::Definition))?,
-            F(12) => self.request(Action::Lookup(Lookup::References))?,
-            Char('1' | '2') => {
-                self.refresh(if key == Char('1') {
-                    Mode::Working
-                } else {
-                    Mode::Staged
-                })?;
-                self.focus = Focus::Files;
-            }
-            Char(k @ ('3' | '4' | '5' | '/')) => self.modal = Some(Modal::Pick(self.picker(k)?)),
-            Char('r' | 'R') => self.refresh(self.mode.clone())?,
-            Char('c') if !matches!(self.mode, Mode::Between(..)) => {
-                self.modal = Some(Modal::Commit(String::new()))
-            }
-            Char(' ') if self.comments.mark.is_some() => {
-                self.notice = "a comment · Esc clear selection".into()
-            }
-            Char(' ') => self.stage()?,
-            Char('D') => {
-                self.show_diff = !self.show_diff;
-                if self.focus == Focus::Diff {
-                    self.focus = Focus::source(self.review.side(self.focus));
-                    self.review.mark = None;
-                }
-            }
-            Char('v') if self.focus == Focus::Diff => {
-                self.review.mark = if self.review.mark.is_none() {
-                    Some(self.review.patch.row)
-                } else {
-                    None
-                }
-            }
-            Char('s') => self.request(Action::Symbols)?,
             Esc => {
                 self.search.clear();
                 if self.comments.mark.take().is_none() && self.review.mark.take().is_none() {
                     self.focus = Focus::Files;
                 }
-            }
-            Tab | BackTab => {
-                self.comments.mark = None;
-                self.cycle(key == Tab && !event.modifiers.contains(Mod::SHIFT));
             }
             Enter if self.focus == Focus::Files && self.review.docs.iter().any(|d| d.present) => {
                 self.focus = self.review.preferred()
@@ -669,8 +624,11 @@ impl App {
                 self.focus = Focus::source(self.review.side(self.focus));
                 self.review.mark = None;
             }
-            Char('[' | ']') => self.review.hunk(key == Char(']')),
-            _ => self.navigate(key),
+            _ => {
+                if let Some(action) = action {
+                    self.run(action)?;
+                }
+            }
         }
         if self.modal.is_none()
             && self.semantic.trust.is_none()
@@ -679,5 +637,142 @@ impl App {
             self.modal = Some(Modal::Trust(None));
         }
         Ok(false)
+    }
+    fn run(&mut self, action: Key) -> Result<()> {
+        match action {
+            Key::Symbols => self.request(Action::Symbols)?,
+            Key::Search => {
+                self.focus_source()?;
+                self.modal = Some(Modal::Search(String::new()));
+            }
+            Key::GotoLine => {
+                self.focus_source()?;
+                self.modal = Some(Modal::Line(String::new()));
+            }
+            Key::NextOccurrence | Key::PrevOccurrence => {
+                let forward = action == Key::NextOccurrence;
+                use crate::semantic::Occurrence;
+                self.notice =
+                    match self
+                        .semantic
+                        .occurrence(&mut self.review, self.focus, forward)?
+                    {
+                        Occurrence::Moved(i, n) => format!("Occurrence {i} of {n}"),
+                        Occurrence::First(n) => format!("First occurrence · 1 of {n}"),
+                        Occurrence::Last(n) => format!("Last occurrence · {n} of {n}"),
+                    };
+            }
+            Key::Comments => self.modal = Some(Modal::Comments(Panel::List(0))),
+            Key::Comment => {
+                self.comment_location()?;
+                self.modal = Some(Modal::Comments(Panel::Edit {
+                    index: None,
+                    text: String::new(),
+                    cursor: 0,
+                }));
+            }
+            Key::Select if matches!(self.focus, Focus::Old | Focus::New) => {
+                let row = self.review.docs[self.review.side(self.focus)].row;
+                self.comments.mark = if self.comments.mark.is_some() {
+                    None
+                } else {
+                    Some(row)
+                };
+            }
+            Key::Help => self.modal = Some(Modal::Help(0)),
+            Key::SearchNext | Key::SearchPrev => self.find(action == Key::SearchNext, false)?,
+            Key::PeekDefinition => self.request(Action::Lookup(Lookup::Definition))?,
+            Key::References => self.request(Action::Lookup(Lookup::References))?,
+            Key::Worktree | Key::Staged => {
+                self.refresh(if action == Key::Worktree {
+                    Mode::Working
+                } else {
+                    Mode::Staged
+                })?;
+                self.focus = Focus::Files;
+            }
+            Key::FindFile | Key::Branches | Key::Commits | Key::Stashes => {
+                self.modal = Some(Modal::Pick(self.picker(action)?))
+            }
+            Key::Refresh => self.refresh(self.mode.clone())?,
+            Key::Commit if !matches!(self.mode, Mode::Between(..)) => {
+                self.modal = Some(Modal::Commit(String::new()))
+            }
+            Key::Stage if self.comments.mark.is_some() => {
+                self.notice = format!(
+                    "{} comment · Esc clear selection",
+                    self.keys.label(Key::Comment)
+                )
+            }
+            Key::Stage => self.stage()?,
+            Key::ToggleDiff => {
+                self.show_diff = !self.show_diff;
+                if self.focus == Focus::Diff {
+                    self.focus = Focus::source(self.review.side(self.focus));
+                    self.review.mark = None;
+                }
+            }
+            Key::Select if self.focus == Focus::Diff => {
+                self.review.mark = if self.review.mark.is_none() {
+                    Some(self.review.patch.row)
+                } else {
+                    None
+                }
+            }
+            Key::NextPane | Key::PrevPane => {
+                self.comments.mark = None;
+                self.cycle(action == Key::NextPane);
+            }
+            Key::MatchBracket => {
+                let s = self.focus_source()?;
+                let r = &mut self.review;
+                let doc = &mut r.docs[s];
+                let at = (doc.row, doc.col);
+                let brackets = &r.brackets[s];
+                // On a bracket: its partner. Elsewhere: the end of the enclosing pair.
+                let (row, col) = brackets
+                    .partner(at)
+                    .or_else(|| brackets.enclosing(at, false).map(|pair| pair.close))
+                    .context("No enclosing bracket")?;
+                doc.set(row, col);
+                r.sync(s);
+            }
+            Key::ToggleFiles => {
+                self.show_files = !self.show_files;
+                if !self.show_files
+                    && self.focus == Focus::Files
+                    && self.review.docs.iter().any(|d| d.present)
+                {
+                    self.focus = self.review.preferred();
+                }
+            }
+            Key::GrowPane | Key::ShrinkPane | Key::ResetPanes => {
+                // Resize the focused side; from the file list, the previous (left) side.
+                let left = match self.focus {
+                    Focus::New => false,
+                    Focus::Diff => self.review.side(self.focus) == 0,
+                    Focus::Old | Focus::Files => true,
+                };
+                self.split = match action {
+                    Key::ResetPanes => 50,
+                    _ if (action == Key::GrowPane) == left => (self.split + 5).min(85),
+                    _ => self.split.saturating_sub(5).max(15),
+                };
+                self.notice = format!("Previous {}% · Current {}%", self.split, 100 - self.split);
+            }
+            Key::NextHunk | Key::PrevHunk => {
+                let forward = action == Key::NextHunk;
+                if !self.review.hunk(forward) {
+                    self.notice = match (self.review.hunks.is_empty(), forward) {
+                        (true, _) => "No hunks",
+                        (false, true) => "Last hunk",
+                        (false, false) => "First hunk",
+                    }
+                    .into();
+                }
+            }
+            _ => self.navigate(action),
+        }
+        Ok(())
     }
 }
