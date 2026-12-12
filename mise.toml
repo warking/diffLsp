@@ -1,0 +1,22 @@
+[tools]
+rust = "1.91.1"
+
+[tasks]
+build = "cargo build --locked"
+release = "cargo build --locked --release"
+check = "cargo check --locked --all-targets"
+test = "cargo test --locked"
+fmt = "cargo fmt --all"
+lint = "cargo clippy --locked --all-targets"
+
+[tasks.install]
+description = "Install the release binary to ~/.local/bin"
+depends = ["release"]
+run = '''
+mkdir -p "$HOME/.local/bin"
+install -m 755 target/release/difflsp "$HOME/.local/bin/difflsp"
+'''
+[tasks.run]
+description = "Run diffLsp with optional CLI arguments"
+run = "cargo run --locked --"
+raw = true
