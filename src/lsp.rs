@@ -321,6 +321,28 @@ impl Drop for Client {
     }
 }
 
+#[cfg(test)]
+impl Client {
+    /// A client without a server: requests stay pending until a test answers them.
+    pub(crate) fn idle() -> Self {
+        let (wake, _) = mpsc::sync_channel(1);
+        Self {
+            mailbox: Arc::default(),
+            wake,
+            worker: None,
+            reaper: Arc::default(),
+        }
+    }
+
+    /// Answers the pending highlight request and returns its ID.
+    pub(crate) fn answer_highlights(&self, hits: Vec<Range>) -> Option<u64> {
+        let mut state = self.mailbox.lock().unwrap();
+        let request = state.wanted[Query::Highlights(0, 0).slot()]?;
+        state.finish(request, Reply::Highlights(request.id, Ok(hits)));
+        Some(request.id)
+    }
+}
+
 struct Pending {
     request: Request,
     wire_id: u64,

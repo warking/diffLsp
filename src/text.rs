@@ -4,8 +4,8 @@
 use unicode_width::UnicodeWidthChar;
 
 /// Cells a tab occupies everywhere: rendering, guides and wrapping.
-pub const TAB_WIDTH: usize = 4;
-const TAB: &str = "    ";
+pub const TAB: &str = "    ";
+const TAB_WIDTH: usize = TAB.len();
 
 /// Terminal cells for one char. Control chars other than tab count as one cell.
 pub fn width(c: char) -> usize {

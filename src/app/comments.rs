@@ -126,9 +126,6 @@ impl App {
             self.keys.label(Action::Quit),
         )
     }
-}
-
-impl App {
     pub fn comment_range(&self) -> (usize, usize) {
         let r = &self.review;
         if self.focus == Focus::Diff {

@@ -2,35 +2,21 @@ use super::*;
 use crate::app::comments::Panel;
 
 pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
-    let rect = popup(
-        f,
-        100,
-        match p {
-            Panel::Quit | Panel::Delete(_) => 7,
-            Panel::Edit { .. } => 12,
-            Panel::List(_) => 26,
-        },
-    );
+    let rect = match p {
+        Panel::Quit | Panel::Delete(_) => popup(f, 100, 7),
+        Panel::Edit { .. } => popup(f, 100, 12),
+        Panel::List(_) => shared_bounds(f.area(), a.popup),
+    };
     let items = &a.comments.items;
     match p {
-        Panel::Quit => {
-            let inner = panel(f, rect, "Uncopied comments", true);
-            f.render_widget(
-                Paragraph::new(a.quit_prompt())
-                    .fg(TEXT)
-                    .wrap(Wrap { trim: false }),
-                inner,
-            );
-        }
-        Panel::Delete(i) => {
-            let inner = panel(f, rect, "Delete this comment?", true);
-            f.render_widget(
-                Paragraph::new(format!("{}\n\ny delete · Esc cancel", items[*i].location))
-                    .fg(RED)
-                    .wrap(Wrap { trim: false }),
-                inner,
-            );
-        }
+        Panel::Quit => message(f, rect, "Uncopied comments", &a.quit_prompt(), TEXT),
+        Panel::Delete(i) => message(
+            f,
+            rect,
+            "Delete this comment?",
+            &format!("{}\n\ny delete · Esc cancel", items[*i].location),
+            RED,
+        ),
         Panel::Edit {
             index,
             input,
@@ -41,6 +27,7 @@ pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
             } else {
                 "Add comment"
             };
+            let editor = EditorRows::new(input, rect.width - 2);
             let inner = panel(f, rect, title, true);
             let [loc, body, help] = Layout::vertical([
                 Constraint::Length(1),
@@ -49,43 +36,62 @@ pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
             ])
             .areas(inner);
             f.render_widget(Paragraph::new(location.as_str()).fg(GREEN).bg(BAR), loc);
-            editor(f, body, input);
+            editor.draw(f, body);
             f.render_widget("Enter save · ^N newline · Esc cancel".fg(ACCENT), help);
         }
         Panel::List(i) => {
-            let inner = panel(
-                f,
-                rect,
-                &format!("Review comments · {} · session only", items.len()),
-                true,
-            );
+            let title = format!("Review comments · {} · session only", items.len());
             if items.is_empty() {
                 let text = format!(
                     "No comments yet.\nFocus code, select with {}, then press {}.\nEsc close",
                     a.keys.label(Action::Select),
                     a.keys.label(Action::Comment),
                 );
-                f.render_widget(Paragraph::new(text).fg(TEXT), inner);
-                return;
+                let rect = fit_popup(f, rect, 3);
+                return message(f, rect, &title, &text, TEXT);
             }
-            let [feed, hints] = Layout::vertical([
-                Constraint::Min(1),
-                Constraint::Length(if inner.width < 62 { 2 } else { 1 }),
-            ])
-            .areas(inner);
-            // Cards are rebuilt per frame: comment counts are small, and widths change on resize.
-            let mut lines = Vec::new();
-            let mut start = 0;
-            for (j, note) in items.iter().enumerate() {
-                if j == *i {
-                    start = lines.len();
-                }
-                card(&mut lines, note, j, j == *i, feed.width as usize);
+            let width = rect.width - 2;
+            let mut height = 0;
+            let mut cards = Vec::with_capacity(items.len());
+            for note in items {
+                let body = text::wrap(&note.text, width as usize - 5, usize::MAX);
+                let quoted = note.numbers.len().min(MAX_CODE_LINES + 1);
+                let start = height;
+                height += 1 + quoted + body.len() + 1; // Header, excerpt, text, separator.
+                cards.push((start..height, body));
             }
+            height -= 1; // No separator after the last comment.
+            let hint_rows = if width < 62 { 2 } else { 1 };
+            let rect = fit_popup(f, rect, height + hint_rows as usize);
+            let inner = panel(f, rect, &title, true);
+            let [feed, hints] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(hint_rows)]).areas(inner);
             // Top-align the selected card, but never scroll past the end of the feed.
-            let scroll = start.min(lines.len().saturating_sub(feed.height as usize));
-            for (line, row) in lines.into_iter().skip(scroll).zip(feed.rows()) {
-                f.render_widget(Paragraph::new(line), row);
+            let max = height.saturating_sub(feed.height as usize);
+            let scroll = cards[*i].0.start.min(max);
+            if max > 0 {
+                scrollbar(
+                    f,
+                    Rect::new(rect.x, feed.y, rect.width, feed.height),
+                    scroll,
+                    max,
+                );
+            }
+            let end = scroll + feed.height as usize;
+            let mut lines = Vec::with_capacity(feed.height as usize);
+            for (j, (range, body)) in cards.into_iter().enumerate() {
+                if range.start >= end {
+                    break;
+                }
+                if range.end <= scroll {
+                    continue;
+                }
+                card(&mut lines, &items[j], j, j == *i, body);
+                let skip = scroll.saturating_sub(range.start);
+                let offset = range.start.saturating_sub(scroll);
+                for (line, row) in lines.drain(..).skip(skip).zip(feed.rows().skip(offset)) {
+                    f.render_widget(Paragraph::new(line), row);
+                }
             }
             f.render_widget(
                 Paragraph::new(a.comment_hints())
@@ -99,19 +105,19 @@ pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
 
 const MAX_CODE_LINES: usize = 8;
 
-fn card(
-    out: &mut Vec<Line<'static>>,
-    note: &crate::app::comments::Comment,
+fn card<'a>(
+    out: &mut Vec<Line<'a>>,
+    note: &'a crate::app::comments::Comment,
     index: usize,
     active: bool,
-    width: usize,
+    body: Vec<String>,
 ) {
     let bar = || -> Span<'static> { if active { "▌".fg(ACCENT) } else { " ".into() } };
     out.push(
         Line::from(vec![
             bar(),
             format!("{:>2}  ", index + 1).fg(DIM),
-            note.location.clone().bold(),
+            note.location.as_str().bold(),
             format!("  {}", note.comparison()).fg(DIM),
         ])
         .style(if active {
@@ -121,15 +127,9 @@ fn card(
         }),
     );
     let diff = note.side == Focus::Diff;
-    let code: Vec<&str> = note.code.split('\n').collect();
-    let tab = " ".repeat(crate::text::TAB_WIDTH);
-    for (k, text) in code.iter().take(MAX_CODE_LINES).enumerate() {
-        let number = note
-            .numbers
-            .get(k)
-            .copied()
-            .flatten()
-            .map_or_else(|| "     ".into(), |n| format!("{:>5}", n + 1));
+    let code = note.code.split('\n').zip(&note.numbers);
+    for (text, number) in code.take(MAX_CODE_LINES) {
+        let number = number.map_or_else(|| "     ".into(), |n| format!("{:>5}", n + 1));
         let color = match text.as_bytes().first() {
             Some(b'+') if diff => GREEN,
             Some(b'-') if diff => RED,
@@ -138,21 +138,25 @@ fn card(
         out.push(Line::from(vec![
             bar(),
             format!("{number} │ ").fg(DIM),
-            text.replace('\t', &tab).fg(color),
+            if text.contains('\t') {
+                text.replace('\t', text::TAB).fg(color)
+            } else {
+                text.fg(color)
+            },
         ]));
     }
-    if code.len() > MAX_CODE_LINES {
+    if note.numbers.len() > MAX_CODE_LINES {
         out.push(Line::from(vec![
             bar(),
-            format!("        … {} more lines", code.len() - MAX_CODE_LINES).fg(DIM),
+            format!(
+                "        … {} more lines",
+                note.numbers.len() - MAX_CODE_LINES
+            )
+            .fg(DIM),
         ]));
     }
     // Comment body: word-wrapped beneath a marker, so it reads apart from the quoted code.
-    let indent = 4;
-    for (k, row) in crate::text::wrap(&note.text, width.saturating_sub(indent + 1), usize::MAX)
-        .into_iter()
-        .enumerate()
-    {
+    for (k, row) in body.into_iter().enumerate() {
         out.push(Line::from(vec![
             bar(),
             if k == 0 {

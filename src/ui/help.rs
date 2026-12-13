@@ -142,7 +142,11 @@ const GROUPS: &[(&str, &[Entry])] = &[
         "Pickers & results",
         &[
             (&[Fixed("↑ ↓")], "Select a result"),
-            (&[Fixed("Enter")], "Open selected result"),
+            (&[Fixed("Enter")], "Open file / return"),
+            (&[Fixed("Tab / Shift+Tab")], "Cycle branch filter"),
+            (&[Fixed("Tab / Shift+Tab")], "Cycle symbol order"),
+            (&[Fixed("Alt+← →"), Fixed("Shift+← →")], "List width"),
+            (&[Fixed("Alt+↓ ↑")], "List height"),
             (&[Fixed("Tab → ←")], "Commit list / details"),
             (&[Fixed("Esc")], "Close picker or results"),
         ],
@@ -184,39 +188,34 @@ fn groups(keys: &Keymap) -> Vec<Group<'_>> {
 fn bands<'g, 'k>(
     groups: &'g [Group<'k>],
     columns: usize,
+    lines: usize,
 ) -> impl Iterator<Item = (&'g [Group<'k>], usize)> {
-    groups.chunks(columns).map(|groups| {
+    groups.chunks(columns).map(move |groups| {
         let entries = groups.iter().map(|group| group.rows.len()).max().unwrap();
-        (groups, entries + 2) // Heading, shortcuts, then a blank row.
+        (groups, entries * lines + 2) // Heading, shortcuts, then a blank row.
     })
 }
 
 struct Sheet {
-    popup: Rect,
     columns: usize,
+    lines: usize,
     rows: usize,
     visible: usize,
 }
 
 impl Sheet {
     fn new(area: Rect, groups: &[Group]) -> Self {
-        // Two 37-cell columns, a two-cell gutter, side padding and borders.
-        let (columns, width) = if area.width >= 80 {
-            (2, area.width.min(106))
-        } else {
-            (1, area.width.min(54))
-        };
-        let rows = bands(groups, columns)
+        let columns = if area.width >= 80 { 2 } else { 1 };
+        let lines = if area.width < 42 { 2 } else { 1 };
+        let rows = bands(groups, columns, lines)
             .map(|(_, height)| height)
             .sum::<usize>()
             - 1;
-        let height = rows as u16 + 3; // Borders and footer.
-        let popup = centered(area, width, height);
         Self {
-            popup,
             columns,
+            lines,
             rows,
-            visible: popup.height.saturating_sub(3) as usize,
+            visible: (area.height.saturating_sub(3) as usize).min(rows),
         }
     }
 
@@ -253,44 +252,58 @@ fn shortcut(f: &mut Frame, row: Rect, keys: &[&str], action: &str) {
     }
 }
 
-pub(super) fn draw(f: &mut Frame, scroll: usize, keys: &Keymap) {
+pub(super) fn draw(f: &mut Frame, rect: Rect, scroll: usize, keys: &Keymap) {
     let groups = groups(keys);
-    let sheet = Sheet::new(f.area(), &groups);
+    let sheet = Sheet::new(rect, &groups);
+    let width = if sheet.columns == 2 { 106 } else { 54 };
+    let rect = centered(rect, width, sheet.visible as u16 + 3);
+    f.render_widget(Clear, rect);
     let scroll = scroll.min(sheet.max_scroll());
     let end = scroll + sheet.visible;
-    f.render_widget(Clear, sheet.popup);
-    let inner = panel(f, sheet.popup, "Keyboard shortcuts", true);
+    let title = if rect.width < 42 {
+        "Shortcuts"
+    } else {
+        "Keyboard shortcuts"
+    };
+    let inner = panel(f, rect, title, true);
     if sheet.max_scroll() > 0 {
         let progress = format!(" {}–{end} / {} ", scroll + 1, sheet.rows);
-        let top = Rect::new(inner.x, sheet.popup.y, inner.width - 1, 1);
+        let top = Rect::new(inner.x, rect.y, inner.width - 1, 1);
         f.render_widget(Line::from(progress).fg(TEXT).right_aligned(), top);
     }
 
     let stride = inner.width / sheet.columns as u16;
     let mut start = 0;
-    for (band, height) in bands(&groups, sheet.columns) {
+    for (band, height) in bands(&groups, sheet.columns, sheet.lines) {
         if start >= end {
             break;
         }
         for (i, group) in band.iter().enumerate() {
             let x = inner.x + 1 + i as u16 * stride;
-            for index in start.max(scroll)..end.min(start + group.rows.len() + 1) {
+            for index in start.max(scroll)..end.min(start + group.rows.len() * sheet.lines + 1) {
                 let row = Rect::new(x, inner.y + (index - scroll) as u16, stride - 2, 1);
                 if index == start {
                     f.render_widget(group.title.fg(GREEN).bold(), row);
                 } else {
-                    let (keys, action) = &group.rows[index - start - 1];
-                    shortcut(f, row, keys, action);
+                    let i = index - start - 1;
+                    let (keys, action) = &group.rows[i / sheet.lines];
+                    if sheet.lines == 1 {
+                        shortcut(f, row, keys, action);
+                    } else if i % 2 == 0 {
+                        shortcut(f, row, keys, "");
+                    } else {
+                        f.render_widget(action.fg(TEXT), row);
+                    }
                 }
             }
         }
         start += height;
     }
 
-    let scroll_keys = if inner.width >= 52 {
-        "↑↓  j/k  PageUp  PageDown"
-    } else {
-        "↑↓ j/k PgUp PgDn"
+    let scroll_keys = match inner.width {
+        52.. => "↑↓  j/k  PageUp  PageDown",
+        40.. => "↑↓ j/k PgUp PgDn",
+        _ => "↑↓",
     };
     let hints = Line::from(vec![
         scroll_keys.fg(ACCENT).bold(),
@@ -308,7 +321,7 @@ fn pages(width: u16, keys: &Keymap) -> String {
     let last = max_scroll(Rect::new(0, 0, width, 11), keys);
     let mut pages = String::new();
     for offset in (0..last).step_by(8).chain([usize::MAX]) {
-        let frame = terminal.draw(|f| draw(f, offset, keys)).unwrap();
+        let frame = terminal.draw(|f| draw(f, f.area(), offset, keys)).unwrap();
         for row in frame.buffer.content.chunks(width as usize) {
             for cell in row {
                 pages.push_str(cell.symbol());

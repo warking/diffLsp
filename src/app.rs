@@ -4,7 +4,7 @@ use crate::{
     lsp::Lookup,
     navigation::{self, Peek, Request},
     review::{Focus, Review},
-    semantic::{Occurrence, Semantic},
+    semantic::Semantic,
 };
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode::*, KeyEvent, KeyModifiers as Mod};
@@ -60,7 +60,7 @@ mod picker;
 mod watch;
 use comments::{Comments, Panel};
 pub use input::Input;
-pub use picker::{Choice, Details, Picker};
+pub use picker::{BranchFilter, Choice, Details, Picker, SymbolOrder};
 
 pub enum Modal {
     Help(usize),
@@ -74,9 +74,18 @@ pub enum Modal {
     Waiting(u64, Request),
 }
 
+/// Keep history anchored at the selected tip even when browsing older commits.
+struct ReviewBranch {
+    reference: String,
+    tip: String,
+}
+
 pub struct App {
     pub repo: Repo,
     pub branch: String,
+    review_branch: Option<ReviewBranch>,
+    branch_filter: BranchFilter,
+    symbol_order: SymbolOrder,
     pub mode: Mode,
     /// Active header view among 1–5 (`None` for CLI `BASE TIP` comparisons).
     pub view: Option<Action>,
@@ -103,6 +112,7 @@ pub struct App {
     pub comments: Comments,
     pub keys: Keymap,
     pub current_line: config::CurrentLine,
+    pub popup: config::PopupSize,
 }
 
 impl App {
@@ -116,6 +126,9 @@ impl App {
         let mut a = Self {
             repo,
             branch: String::new(),
+            review_branch: None,
+            branch_filter: BranchFilter::Both,
+            symbol_order: SymbolOrder::File,
             mode,
             view: None,
             files: vec![],
@@ -136,6 +149,7 @@ impl App {
             comments: Comments::default(),
             keys: config.keys,
             current_line: config.current_line,
+            popup: config.popup,
         };
         let mut files = a.repo.files(&a.mode)?;
         if matches!(a.mode, Mode::Working) && files.is_empty() {
@@ -148,6 +162,12 @@ impl App {
         a.set_comparison(a.mode.clone(), None, files)?;
         Ok(a)
     }
+    pub fn review_branch(&self) -> Option<&str> {
+        self.review_branch
+            .as_ref()
+            .map(|branch| picker::branch_name(&branch.reference))
+    }
+
     fn refresh(&mut self, mode: Mode, view: Option<Action>) -> Result<()> {
         let files = self.repo.files(&mode)?;
         self.set_comparison(mode, view, files)
@@ -165,6 +185,9 @@ impl App {
             Mode::Staged => Some(Action::Staged),
             Mode::Between(..) => view,
         };
+        if !matches!(self.view, Some(Action::Branches | Action::Commits)) {
+            self.review_branch = None;
+        }
         self.mode = mode;
         self.files = files;
         self.branch = branch;
@@ -263,16 +286,19 @@ impl App {
     fn choose(&mut self, choice: Choice) -> Result<()> {
         match choice {
             Choice::File(i) => self.open_file(i),
-            Choice::Branch(branch) => {
-                self.refresh(self.repo.between(&branch, "HEAD")?, Some(Action::Branches))?
+            Choice::Branch(reference) => {
+                let tip = self.repo.resolve(&reference, "commit")?;
+                let head = self.repo.resolve("HEAD", "commit")?;
+                self.refresh(Mode::Between(tip.clone(), head), Some(Action::Branches))?;
+                self.review_branch = Some(ReviewBranch { reference, tip });
             }
-            Choice::Commit(parent, id) => {
-                let base = if parent.is_empty() {
+            Choice::Commit(commit) => {
+                let base = if commit.parent.is_empty() {
                     self.repo.empty_tree()?
                 } else {
-                    parent
+                    commit.parent
                 };
-                self.refresh(Mode::Between(base, id), Some(Action::Commits))?;
+                self.refresh(Mode::Between(base, commit.id), Some(Action::Commits))?;
             }
             Choice::Stash(id) => self.refresh(
                 self.repo.between(&format!("{id}^1"), &id)?,
@@ -297,15 +323,16 @@ impl App {
                     .map(|(i, f)| (f.path.clone(), Choice::File(i)))
                     .collect(),
             ),
-            Action::Branches => (
-                "Compare local branch to HEAD",
-                self.repo
-                    .branches()?
-                    .into_iter()
-                    .map(|b| (b.clone(), Choice::Branch(b)))
-                    .collect(),
-            ),
-            Action::Commits => return Ok(Picker::commits("Review commit", self.repo.commits()?)),
+            Action::Branches => {
+                return Ok(Picker::branches(self.repo.branches()?, self.branch_filter));
+            }
+            Action::Commits => {
+                let tip = self
+                    .review_branch
+                    .as_ref()
+                    .map_or("HEAD", |branch| branch.tip.as_str());
+                return Ok(Picker::commits("Review commit", self.repo.commits(tip)?));
+            }
             _ => (
                 "Review stash",
                 self.repo
@@ -336,7 +363,8 @@ impl App {
                 }
                 self.modal = Some(Modal::Help(scroll));
                 let (w, h) = crossterm::terminal::size()?;
-                let page = h.saturating_sub(3).max(1) as isize;
+                let area = ratatui::layout::Rect::new(0, 0, w, h);
+                let page = area.height.saturating_sub(3).max(1) as isize;
                 let step = match key {
                     Char('j') | Down => 1,
                     Char('k') | Up => -1,
@@ -346,50 +374,15 @@ impl App {
                     End => isize::MAX,
                     _ => 0,
                 };
-                let max =
-                    crate::ui::help::max_scroll(ratatui::layout::Rect::new(0, 0, w, h), &self.keys);
-                self.modal = Some(Modal::Help(scroll.saturating_add_signed(step).min(max)));
+                let max = crate::ui::help::max_scroll(area, &self.keys);
+                self.modal = Some(Modal::Help(
+                    scroll.min(max).saturating_add_signed(step).min(max),
+                ));
             }
             Modal::Peek(mut peek) => {
-                let step = match key {
-                    Up | Char('k') => -1,
-                    Down | Char('j') => 1,
-                    PageUp => -8,
-                    PageDown => 8,
-                    Home => isize::MIN,
-                    End => isize::MAX,
-                    Enter if peek.expanded => {
-                        peek.expanded = false;
-                        peek.select(peek.index);
-                        0
-                    }
-                    Enter => {
-                        let item = &peek.items[peek.index];
-                        let target = peek.relative(&item.path);
-                        let s = peek.side;
-                        if let Some(index) = self
-                            .files
-                            .iter()
-                            .position(|f| std::path::Path::new(f.side_path(s)) == target)
-                        {
-                            self.open_file(index);
-                            self.choose(Choice::Jump(s, item.line, item.column))?;
-                            return Ok(false);
-                        }
-                        peek.expanded = true;
-                        0
-                    }
-                    _ => 0,
-                };
-                if step != 0 {
-                    if peek.expanded {
-                        let doc = &mut peek.source;
-                        doc.set(doc.row.saturating_add_signed(step), 0);
-                    } else {
-                        peek.select(peek.index.saturating_add_signed(step));
-                    }
-                }
+                let result = self.peek_key(&mut peek, event);
                 self.modal = Some(Modal::Peek(peek));
+                result?;
             }
             Modal::Search(mut query) => {
                 if key == Enter {
@@ -446,6 +439,12 @@ impl App {
                 if let Some(index) = picker.key(event) {
                     self.choose(picker.items.swap_remove(index).1)?;
                 } else {
+                    if let Some(filter) = picker.branch_filter {
+                        self.branch_filter = filter;
+                    }
+                    if let Some(order) = picker.symbol_order() {
+                        self.symbol_order = order;
+                    }
                     self.modal = Some(Modal::Pick(picker));
                 }
             }
@@ -515,26 +514,51 @@ impl App {
             .unwrap();
         self.review.mark = None;
     }
-    fn navigate(&mut self, action: Action) {
-        let step = match action {
-            Action::HalfPageDown | Action::HalfPageUp if self.focus != Focus::Files => {
-                let (width, height) = crossterm::terminal::size().unwrap_or_default();
-                let half = crate::ui::half_page(self, width, height);
-                if action == Action::HalfPageDown {
-                    half
-                } else {
-                    -half
+    fn peek_key(&mut self, peek: &mut Peek, event: &KeyEvent) -> Result<()> {
+        if event.code == Enter {
+            if peek.expanded.take().is_some() {
+                peek.select(peek.index);
+            } else {
+                let file = self
+                    .loaded
+                    .and_then(|i| self.files.get(i))
+                    .context("No file selected")?;
+                self.semantic.expand(peek, file, &mut self.notice)?;
+            }
+            return Ok(());
+        }
+        let action = self.keys.action(config::Context::Normal, event);
+        if let Some(reader) = &mut peek.expanded {
+            let Some(action) = action else { return Ok(()) };
+            let doc = &mut peek.source;
+            match action {
+                Action::NextOccurrence | Action::PrevOccurrence => {
+                    self.notice = reader
+                        .highlights
+                        .occurrence(doc, peek.side, action == Action::NextOccurrence)?
+                        .notice();
+                }
+                Action::MatchBracket => navigation::match_bracket(doc, &reader.brackets)?,
+                _ => {
+                    navigation::move_cursor(doc, action, reader.page.get());
                 }
             }
-            Action::Down => 1,
-            Action::Up => -1,
-            Action::PageUp => -12,
-            Action::PageDown => 12,
-            Action::LastLine => isize::MAX,
-            Action::FirstLine => isize::MIN,
-            _ => 0,
-        };
+        } else {
+            let step = match event.code {
+                Home => isize::MIN,
+                End => isize::MAX,
+                _ => action.map_or(0, |a| navigation::vertical_step(a, 8, 0)),
+            };
+            if step != 0 {
+                peek.select(peek.index.saturating_add_signed(step));
+            }
+        }
+        Ok(())
+    }
+
+    fn navigate(&mut self, action: Action) {
         if self.focus == Focus::Files {
+            let step = navigation::vertical_step(action, 12, 0);
             let next = self
                 .index
                 .saturating_add_signed(step)
@@ -542,18 +566,18 @@ impl App {
             self.select_file(next);
             return;
         }
+        let page = if matches!(action, Action::HalfPageDown | Action::HalfPageUp) {
+            let (width, height) = crossterm::terminal::size().unwrap_or_default();
+            crate::ui::pane_rows(self, width, height)
+        } else {
+            12
+        };
         let r = &mut self.review;
         let s = r.side(self.focus);
         let diff = self.focus == Focus::Diff;
         let doc = if diff { &mut r.patch } else { &mut r.docs[s] };
-        match action {
-            Action::Left => doc.set(doc.row, doc.col.saturating_sub(1)),
-            Action::Right => doc.set(doc.row, doc.col + 1),
-            Action::LineStart => doc.set(doc.row, 0),
-            Action::LineEnd => doc.set(doc.row, usize::MAX),
-            Action::NextWord | Action::PrevWord => doc.word(action == Action::NextWord),
-            _ if step != 0 => doc.set(doc.row.saturating_add_signed(step), doc.col),
-            _ => return,
+        if !navigation::move_cursor(doc, action, page) {
+            return;
         }
         if diff {
             r.goto_patch(r.patch.row, r.patch.col);
@@ -632,6 +656,7 @@ impl App {
             file,
             &self.review,
             self.focus,
+            self.symbol_order,
             &mut self.modal,
             &mut self.notice,
         ) || colors_changed
@@ -640,6 +665,23 @@ impl App {
     pub fn key(&mut self, event: KeyEvent) -> Result<bool> {
         let key = event.code;
         self.notice.clear();
+        if matches!(
+            self.modal,
+            Some(Modal::Peek(_) | Modal::Comments(Panel::List(_)))
+        ) {
+            let direction = match (event.modifiers, key) {
+                (Mod::ALT, Left | Right | Up | Down) | (Mod::SHIFT, Left | Right) => Some(key),
+                // macOS terminals may send Option+Left/Right as Esc+b/f.
+                (Mod::ALT, Char('b')) => Some(Left),
+                (Mod::ALT, Char('f')) => Some(Right),
+                _ => None,
+            };
+            if let Some(direction) = direction {
+                self.popup.resize(direction)?;
+                self.notice = format!("Popup: {}% × {}%", self.popup.width, self.popup.height);
+                return Ok(false);
+            }
+        }
         let interrupt = key == Char('c') && event.modifiers.contains(Mod::CONTROL);
         // Ctrl+C quits from anywhere; a second press on the uncopied warning confirms.
         if interrupt && matches!(self.modal, Some(Modal::Comments(Panel::Quit))) {
@@ -723,15 +765,10 @@ impl App {
             }
             Action::NextOccurrence | Action::PrevOccurrence => {
                 let forward = action == Action::NextOccurrence;
-                self.notice =
-                    match self
-                        .semantic
-                        .occurrence(&mut self.review, self.focus, forward)?
-                    {
-                        Occurrence::Moved(i, n) => format!("Occurrence {i} of {n}"),
-                        Occurrence::First(n) => format!("First occurrence · 1 of {n}"),
-                        Occurrence::Last(n) => format!("Last occurrence · {n} of {n}"),
-                    };
+                self.notice = self
+                    .semantic
+                    .occurrence(&mut self.review, self.focus, forward)?
+                    .notice();
             }
             Action::Comments => self.modal = Some(Modal::Comments(Panel::List(0))),
             Action::Comment => {
@@ -794,15 +831,7 @@ impl App {
             Action::MatchBracket => {
                 let s = self.focus_source()?;
                 let r = &mut self.review;
-                let doc = &mut r.docs[s];
-                let at = (doc.row, doc.col);
-                let brackets = &r.brackets[s];
-                // On a bracket: its partner. Elsewhere: the end of the enclosing pair.
-                let (row, col) = brackets
-                    .partner(at)
-                    .or_else(|| brackets.enclosing(at, false).map(|pair| pair.close))
-                    .context("No enclosing bracket")?;
-                doc.set(row, col);
+                navigation::match_bracket(&mut r.docs[s], &r.brackets[s])?;
                 r.sync(s);
             }
             Action::ToggleFiles => {
@@ -850,6 +879,160 @@ mod tests {
     use super::*;
 
     #[test]
+    fn expanded_lookup_navigates_without_replacing_the_result_or_review() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        let path = dir.path().join("test.rs");
+        std::fs::write(&path, "fn example() {\n    let next = 1;\n    next\n}\n")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        let original = (app.review.docs[1].row, app.review.docs[1].col);
+        for kind in [Lookup::Definition, Lookup::References] {
+            let items = [0, 1].map(|line| crate::lsp::Location {
+                path: path.clone(),
+                line,
+                column: 4,
+            });
+            let mut peek = Peek::new(
+                Request::Lookup(kind),
+                1,
+                items.into(),
+                dir.path().to_owned(),
+            );
+            peek.select(1);
+            app.modal = Some(Modal::Peek(Box::new(peek)));
+            app.key(Enter.into())?;
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))?;
+            let frame = terminal.draw(|f| crate::ui::draw(f, &app))?;
+            let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+            assert!(text.contains("2/4 · test.rs") && text.contains("Enter results"));
+            for key in [
+                F(11),
+                F(12),
+                Char('?'),
+                Char('s'),
+                Char('a'),
+                Char('C'),
+                Char('3'),
+            ] {
+                app.key(key.into())?;
+            }
+            for c in ['f', 'g', 'r'] {
+                app.key(KeyEvent::new(Char(c), Mod::CONTROL))?;
+            }
+            for (key, pos) in [
+                (Char('w'), (1, 8)),
+                (Char('b'), (1, 4)),
+                (Right, (1, 5)),
+                (Left, (1, 4)),
+                (Char('%'), (3, 0)),
+                (Char('%'), (0, 13)),
+                (Home, (0, 0)),
+                (Char('G'), (3, 0)),
+                (Char('g'), (0, 0)),
+            ] {
+                app.key(key.into())?;
+                let Some(Modal::Peek(p)) = &app.modal else {
+                    panic!("lookup replaced")
+                };
+                assert!(p.expanded.is_some());
+                assert_eq!((p.source.row, p.source.col), pos);
+            }
+            app.key(Enter.into())?;
+            let Some(Modal::Peek(p)) = &app.modal else {
+                panic!("lost result list")
+            };
+            assert!(p.expanded.is_none());
+            assert_eq!((p.index, p.source.row, p.source.col), (1, 1, 4));
+            app.key(Esc.into())?;
+            assert!(app.modal.is_none());
+            assert_eq!((app.review.docs[1].row, app.review.docs[1].col), original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_results_follow_list_movement_keys() -> Result<()> {
+        fn press(app: &mut App, key: crossterm::event::KeyCode) -> Result<usize> {
+            app.key(key.into())?;
+            let Some(Modal::Peek(p)) = &app.modal else {
+                panic!("lookup closed")
+            };
+            assert!(p.expanded.is_none());
+            assert_eq!(p.source.row, p.index, "preview follows the selection");
+            Ok(p.index)
+        }
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        let path = dir.path().join("test.rs");
+        std::fs::write(&path, "x\n".repeat(30))?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        let items = (0..30)
+            .map(|line| crate::lsp::Location {
+                path: path.clone(),
+                line,
+                column: 0,
+            })
+            .collect();
+        let peek = Peek::new(
+            Request::Lookup(Lookup::References),
+            1,
+            items,
+            dir.path().to_owned(),
+        );
+        app.modal = Some(Modal::Peek(Box::new(peek)));
+        assert_eq!(press(&mut app, Char('j'))?, 1);
+        assert_eq!(press(&mut app, Down)?, 2);
+        assert_eq!(press(&mut app, Char('k'))?, 1);
+        assert_eq!(press(&mut app, Up)?, 0);
+        assert_eq!(press(&mut app, Up)?, 0);
+        assert!(press(&mut app, PageDown)? > 1);
+        assert_eq!(press(&mut app, PageUp)?, 0);
+        assert_eq!(press(&mut app, Char('G'))?, 29);
+        assert_eq!(press(&mut app, Down)?, 29);
+        assert_eq!(press(&mut app, Char('g'))?, 0);
+        assert_eq!(press(&mut app, End)?, 29);
+        assert_eq!(press(&mut app, Home)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn expanded_file_gets_syntax_colors_without_language_server_trust() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        let path = dir.path().join("test.rs");
+        std::fs::write(&path, "fn main() {}\n")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        let item = crate::lsp::Location {
+            path,
+            line: 0,
+            column: 3,
+        };
+        let peek = Peek::new(
+            Request::Lookup(Lookup::Definition),
+            1,
+            vec![item],
+            dir.path().to_owned(),
+        );
+        app.modal = Some(Modal::Peek(Box::new(peek)));
+        app.key(Enter.into())?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.tick();
+            let Some(Modal::Peek(p)) = &app.modal else {
+                panic!("lookup closed")
+            };
+            if !p.expanded.as_ref().unwrap().syntax.tokens(0).is_empty() {
+                return Ok(());
+            }
+            assert!(Instant::now() < deadline, "syntax colors never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn comparison_cache_lru_and_clear() {
         let mut cache = ComparisonCache::default();
         let c = Comparison {
@@ -869,6 +1052,39 @@ mod tests {
         cache.clear();
         assert!(cache.get(1).is_none());
         assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn reviewing_older_commits_keeps_branch_history_without_checkout() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q", "-b", "develop"])?;
+        repo.run(&["config", "user.name", "Test"])?;
+        repo.run(&["config", "user.email", "test@example.org"])?;
+        let tree = repo.empty_tree()?;
+        let head = repo.run(&["commit-tree", &tree, "-m", "base"])?;
+        let head = head.trim();
+        let tip = repo.run(&["commit-tree", &tree, "-p", head, "-m", "remote"])?;
+        let tip = tip.trim();
+        repo.run(&["update-ref", "HEAD", head])?;
+        let remote = "refs/remotes/origin/topic";
+        repo.run(&["update-ref", remote, tip])?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        app.choose(Choice::Branch(remote.into()))?;
+        assert_eq!(app.review_branch(), Some("origin/topic"));
+        assert_eq!(app.mode, Mode::Between(tip.into(), head.into()));
+        app.repo.run(&["update-ref", remote, head])?;
+        let history = app.picker(Action::Commits)?;
+        assert_eq!(history.commit().unwrap().id, tip);
+        app.choose(history.items.into_iter().nth(1).unwrap().1)?;
+        assert_eq!(app.review_branch(), Some("origin/topic"));
+        assert_eq!(app.picker(Action::Commits)?.commit().unwrap().id, tip);
+        assert_eq!(app.repo.head_name()?, "develop");
+        assert_eq!(app.repo.resolve("HEAD", "commit")?, head);
+        app.run(Action::Worktree)?;
+        assert_eq!(app.review_branch(), None);
+        assert_eq!(app.picker(Action::Commits)?.commit().unwrap().id, head);
+        Ok(())
     }
 
     #[test]

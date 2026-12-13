@@ -1,4 +1,4 @@
-//! User configuration: key bindings and current-line highlighting.
+//! User configuration: key bindings, current-line highlighting and popup size.
 
 use anyhow::{Context as _, anyhow, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -10,6 +10,108 @@ use std::path::PathBuf;
 pub struct Config {
     pub keys: Keymap,
     pub current_line: CurrentLine,
+    pub popup: PopupSize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PopupSize {
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Default for PopupSize {
+    fn default() -> Self {
+        Self {
+            width: 70,
+            height: 70,
+        }
+    }
+}
+
+impl PopupSize {
+    const MIN: u16 = 40;
+    pub const MAX: u16 = 80;
+
+    fn configure(&mut self, table: &toml::Table) -> anyhow::Result<()> {
+        for (key, value) in table {
+            let axis = match key.as_str() {
+                "width" => &mut self.width,
+                "height" => &mut self.height,
+                _ => bail!("unknown setting `popup.{key}`"),
+            };
+            *axis = value
+                .as_integer()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|n| (Self::MIN..=Self::MAX).contains(n))
+                .with_context(|| {
+                    format!(
+                        "popup.{key} must be an integer from {} to {}",
+                        Self::MIN,
+                        Self::MAX
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    pub fn resize(&mut self, key: KeyCode) -> anyhow::Result<()> {
+        let axis = match key {
+            KeyCode::Left | KeyCode::Right => &mut self.width,
+            KeyCode::Up | KeyCode::Down => &mut self.height,
+            _ => unreachable!(),
+        };
+        let delta = if matches!(key, KeyCode::Right | KeyCode::Up) {
+            5
+        } else {
+            -5
+        };
+        let next = axis
+            .saturating_add_signed(delta)
+            .clamp(Self::MIN, Self::MAX);
+        if next == *axis {
+            return Ok(());
+        }
+        *axis = next;
+        let path = Config::path().context("Cannot save popup size: no config directory")?;
+        self.save(&path)
+            .with_context(|| format!("Saving popup size to {}", path.display()))
+    }
+
+    fn save(self, path: &std::path::Path) -> anyhow::Result<()> {
+        use std::{fs, io::Write};
+        use toml_edit::{DocumentMut, Value};
+        // Follow a dotfiles symlink without replacing the link on atomic rename.
+        let target = if path.is_symlink() {
+            path.canonicalize()?
+        } else {
+            path.to_owned()
+        };
+        let dir = target.parent().context("Missing config directory")?;
+        fs::create_dir_all(dir)?;
+        let mut doc = match fs::read_to_string(&target) {
+            Ok(text) => text.parse::<DocumentMut>()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DocumentMut::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let table = doc
+            .entry("popup")
+            .or_insert(toml_edit::table())
+            .as_table_like_mut()
+            .context("popup must be a table")?;
+        for (key, n) in [("width", self.width), ("height", self.height)] {
+            let mut value = Value::from(i64::from(n));
+            if let Some(old) = table.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
+                *value.decor_mut() = old.decor().clone();
+                *old = value;
+            } else {
+                table.insert(key, toml_edit::Item::Value(value));
+            }
+        }
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        write!(file, "{doc}")?;
+        file.persist(target)?;
+        Ok(())
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -90,6 +192,7 @@ impl Config {
             match section.as_str() {
                 "keys" => config.keys.configure(settings)?,
                 "current_line" => config.current_line.configure(settings)?,
+                "popup" => config.popup.configure(settings)?,
                 _ => bail!("unknown section `{section}`"),
             }
         }
@@ -588,6 +691,27 @@ mod tests {
         let keys = Config::parse("[keys]\nhalf_page_down = []\n").unwrap().keys;
         assert_eq!(normal(&keys, KeyCode::Char('d'), NONE), None);
         assert!(keys.labels(Action::HalfPageDown).is_empty());
+    }
+
+    #[test]
+    fn popup_size_round_trip_preserves_comments_and_keys() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("diffLsp/config.toml");
+        let size = PopupSize {
+            width: 80,
+            height: 40,
+        };
+        size.save(&path)?;
+        assert_eq!(Config::parse(&std::fs::read_to_string(&path)?)?.popup, size);
+        let keys = "# custom keys\n[keys]\nquit = 'z'\n";
+        std::fs::write(&path, format!("{keys}\n[popup]\nwidth = 60 # preferred\n"))?;
+        size.save(&path)?;
+        let text = std::fs::read_to_string(&path)?;
+        assert!(text.contains(keys) && text.contains("width = 80 # preferred"));
+        assert_eq!(Config::parse(&text)?.popup, size);
+        assert!(Config::parse("[popup]\nheight = 81").is_err());
+        assert!(Config::parse("[popup]\nwidth = 39").is_err());
+        Ok(())
     }
 
     #[test]

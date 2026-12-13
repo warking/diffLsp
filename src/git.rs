@@ -406,17 +406,24 @@ impl Repo {
             .into())
     }
 
+    /// Full refs keep same-named local and remote-tracking branches unambiguous.
     pub fn branches(&self) -> Result<Vec<String>> {
         Ok(self
-            .run(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])?
+            .run(&[
+                "for-each-ref",
+                "--format=%(refname)%09%(symref)",
+                "refs/heads",
+                "refs/remotes",
+            ])?
             .lines()
-            .map(Into::into)
+            // Skip symbolic aliases such as origin/HEAD.
+            .filter_map(|line| line.strip_suffix('\t').map(str::to_owned))
             .collect())
     }
 
-    /// The latest 200 commits with the files each changed against its first
-    /// parent (the comparison a review of that commit shows), in one git call.
-    pub fn commits(&self) -> Result<Vec<Commit>> {
+    /// The latest 200 commits reachable from the given tip, each with the files
+    /// it changed against its first parent (the comparison a review shows).
+    pub fn commits(&self, tip: &str) -> Result<Vec<Commit>> {
         let log = self.run(&[
             "log",
             "-200",
@@ -425,6 +432,8 @@ impl Repo {
             "--name-status",
             "--date=format:%Y-%m-%d %H:%M",
             LOG_FORMAT,
+            tip,
+            "--",
         ])?;
         Ok(parse_log(&log))
     }
@@ -930,6 +939,27 @@ mod tests {
         Ok((dir, repo))
     }
 
+    #[test]
+    fn branches_distinguish_namespaces_and_skip_remote_aliases() -> Result<()> {
+        let (_dir, repo) = setup()?;
+        repo.run(&["symbolic-ref", "HEAD", "refs/heads/origin/main"])?;
+        fs::write(repo.root.join("file"), "base")?;
+        repo.run(&["add", "file"])?;
+        commit(&repo)?;
+        repo.run(&["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+        repo.run(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ])?;
+        repo.run(&["update-ref", "refs/tags/main", "HEAD"])?;
+        assert_eq!(
+            repo.branches()?,
+            ["refs/heads/origin/main", "refs/remotes/origin/main"]
+        );
+        Ok(())
+    }
+
     fn commit(repo: &Repo) -> Result<()> {
         repo.run(&[
             "-c",
@@ -1080,7 +1110,7 @@ mod tests {
         fs::write(repo.root.join("a"), "one\n")?;
         repo.run(&["add", "a"])?;
         commit(&repo)?;
-        let root = repo.commits()?.remove(0);
+        let root = repo.commits("HEAD")?.remove(0);
         assert!(root.parent.is_empty());
         // The real `git log` output parses into the root commit's added file.
         let files: Vec<_> = root

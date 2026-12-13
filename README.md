@@ -48,7 +48,11 @@ difflsp -C path/to/repo    # another repository
 | `--no-lsp` | Disable language servers |
 | `-V`, `--version` | Print the Git tag of the build, or its commit hash if untagged |
 
-Inside the app, `3`, `4` and `5` pick a branch, commit or stash to review. The commit list shows each commit's hash and age, with the selected commit's full message, author, date and changed files beside it; typing matches messages, authors and file paths. `Tab` (or `→` at the end of the search text) moves into the details, where `↑↓`, `PgUp`/`PgDn` and `Home`/`End` scroll; `Tab` or `←` goes back to the list. Press `?` for the full shortcut sheet, which always shows your configured keys.
+Inside the app, `3`, `4` and `5` pick a branch, commit or stash to review. The branch picker shows both local and remote-tracking branches by default. `Tab` and `Shift+Tab` cycle between Local, Remote and Both without clearing your search. Remote branches come from your last fetch.
+
+Selecting a branch compares its tip to `HEAD` without changing your checkout. The header shows the review branch and the checked-out branch separately. Press `4` to browse history from the selected tip. Each commit shows only its changes against its first parent, so its file list can differ from the branch comparison. Return to Worktree (`1`) or Staged (`2`) to browse `HEAD` again.
+
+The commit list shows each commit's hash and age, with the selected commit's full message, author, date and changed files beside it; typing matches messages, authors and file paths. `Tab` (or `→` at the end of the search text) moves into the details, where `↑↓`, `PgUp`/`PgDn` and `Home`/`End` scroll; `Tab` or `←` goes back to the list. Press `?` for the full shortcut sheet, which always shows your configured keys.
 
 ## Keys
 
@@ -85,7 +89,7 @@ Worktree (`1`) watches for changes automatically, including new files, deletions
 | `g` / `G` | First / last line |
 | `0` / `$` | Start / end of line |
 | `Ctrl+M`, `%` | Jump to the matching bracket; off a bracket, to the end of the enclosing one |
-| `[` / `]` | Previous / next hunk; stops at the first / last |
+| `[` / `]` | Previous / next hunk; the footer shows the current hunk and total for the file |
 | `Ctrl+F` | Search in the current file; `Enter` for the next match |
 | `n` / `N` | Next / previous match after closing search |
 | `Ctrl+G` | Go to line |
@@ -94,10 +98,17 @@ Worktree (`1`) watches for changes automatically, including new files, deletions
 
 | Key | Action |
 |---|---|
-| `s`, `Ctrl+R`, `Cmd+R` | Pick a class or function |
+| `s`, `Ctrl+R`, `Cmd+R` | Pick a symbol in the current file |
+| `Tab` / `Shift+Tab` in Symbols | Cycle Name, File and Type order without clearing the search |
 | `Alt+G` / `Alt+Shift+G` | Next / previous occurrence of the highlighted symbol; stops at the first / last |
 | `F11` | Peek definition, with the symbol's signature and docs above the source |
 | `F12` | All references |
+
+Symbols start in File order (line, then column). Name sorts alphabetically. Type groups classes, structs, interfaces and enums first, then functions, constructors, methods, operators and local functions. Each group follows file order. The symbol order and branch filter are remembered independently until you quit.
+
+Definition and reference lists show the selected location, total locations and distinct file count. A scrollbar on the right tracks longer lists.
+
+Press `Enter` on a result to read that file in the same popup. Use the usual cursor, word, line, page and half-page keys, `%` for matching brackets and `Alt+G` / `Alt+Shift+G` for highlighted occurrences. `Enter` returns to the selected result; `Esc` closes the lookup. Commands that would open another popup are disabled in the reader.
 
 `Cmd+R` needs a terminal that forwards the Super key (kitty keyboard protocol); `Ctrl+R` always works.
 
@@ -128,9 +139,17 @@ The copied Markdown lists each comment with its file, line range, revision and q
 
 diffLsp reads `$XDG_CONFIG_HOME/diffLsp/config.toml`, or `~/.config/diffLsp/config.toml` when `XDG_CONFIG_HOME` is unset. The file is optional; a mistake in it (unknown action, bad key, conflicting bindings) stops diffLsp at startup with the file path and the problem.
 
+Definition (`F11`), References (`F12`) and the comments list (`C`) share the size saved under `[popup]`. Use `Alt+←` / `Alt+→` for width and `Alt+↓` / `Alt+↑` for maximum height. For terminals that intercept horizontal shortcuts, `Shift+←` / `Shift+→` and `Alt+B` / `Alt+F` also work.
+
+Dimensions are saved automatically as percentages of the terminal (40–80, in steps of 5). Short previews shrink to fit. Other popups keep their own sizes, so filtering a list leaves its search field in place.
+
 The source and unified diff panes underline the current line by default, keeping addition, deletion and selection backgrounds visible. Set `style = "whole_line"` to use a background instead. The optional `color` sets the underline or background in all panes. Omit it for distinct focused and unfocused colors. Terminals without underline color support may use the text color.
 
 ```toml
+[popup]
+width = 70
+height = 70
+
 [current_line]
 style = "underline"                 # or "whole_line"
 color = "#72D3EB"                   # optional: #RRGGBB or a name like "cyan"

@@ -1,6 +1,10 @@
 use crate::{
-    lsp::{Location, Lookup, Summary},
+    brackets::Brackets,
+    config::Action,
+    highlight::Syntax,
+    lsp::{Client, Location, Lookup, Summary},
     review::Document,
+    semantic::Highlights,
 };
 use std::path::{Path, PathBuf};
 
@@ -39,28 +43,46 @@ impl Hover {
     }
 }
 
+pub enum ReaderClient {
+    Review,
+    Dedicated(Client),
+    Unavailable,
+}
+
+pub struct Expanded {
+    pub syntax: Syntax,
+    pub brackets: Brackets,
+    pub highlights: Highlights,
+    pub page: std::cell::Cell<isize>,
+    pub client: ReaderClient,
+}
+
 pub struct Peek {
     pub action: Request,
     pub hover: Hover,
     pub side: usize,
     pub items: Vec<Location>,
+    pub file_count: usize,
     pub index: usize,
     pub source: Document,
     pub root: PathBuf,
-    pub expanded: bool,
+    pub expanded: Option<Expanded>,
 }
 impl Peek {
     /// `root` is canonical (see `Workspace::prepare`), like the paths servers return.
     pub fn new(action: Request, side: usize, items: Vec<Location>, root: PathBuf) -> Self {
+        // Both backends return locations sorted by path, line and column.
+        let file_count = items.chunk_by(|a, b| a.path == b.path).count();
         let mut peek = Self {
             action,
             hover: Hover::Unavailable,
             side,
             items,
+            file_count,
             index: 0,
             source: Document::default(),
             root,
-            expanded: false,
+            expanded: None,
         };
         peek.select(0);
         peek
@@ -84,6 +106,48 @@ impl Peek {
         self.index = index;
         self.source.jump(item.line, item.column);
     }
+}
+
+pub fn vertical_step(action: Action, page: isize, half: isize) -> isize {
+    match action {
+        Action::Up => -1,
+        Action::Down => 1,
+        Action::HalfPageUp => -half,
+        Action::HalfPageDown => half,
+        Action::PageUp => -page,
+        Action::PageDown => page,
+        Action::FirstLine => isize::MIN,
+        Action::LastLine => isize::MAX,
+        _ => 0,
+    }
+}
+
+pub fn move_cursor(doc: &mut Document, action: Action, page: isize) -> bool {
+    match action {
+        Action::Left => doc.set(doc.row, doc.col.saturating_sub(1)),
+        Action::Right => doc.set(doc.row, doc.col + 1),
+        Action::LineStart => doc.set(doc.row, 0),
+        Action::LineEnd => doc.set(doc.row, usize::MAX),
+        Action::NextWord | Action::PrevWord => doc.word(action == Action::NextWord),
+        _ => {
+            let step = vertical_step(action, page, (page / 2).max(1));
+            if step == 0 {
+                return false;
+            }
+            doc.set(doc.row.saturating_add_signed(step), doc.col);
+        }
+    }
+    true
+}
+
+pub fn match_bracket(doc: &mut Document, brackets: &Brackets) -> anyhow::Result<()> {
+    let at = (doc.row, doc.col);
+    let (row, col) = brackets
+        .partner(at)
+        .or_else(|| brackets.enclosing(at, false).map(|pair| pair.close))
+        .ok_or_else(|| anyhow::anyhow!("No enclosing bracket"))?;
+    doc.set(row, col);
+    Ok(())
 }
 
 // Search the two slices on either side of the cursor in travel order, wrapping

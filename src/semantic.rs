@@ -1,8 +1,8 @@
 use crate::{
-    app::{Choice, Modal, Picker},
+    app::{Modal, Picker, SymbolOrder},
     git::{File, Mode, Repo},
     lsp::{Client, Location, Lookup, Range, Reaper, Reply, Summary, Symbol},
-    navigation::{Hover, Peek, Request},
+    navigation::{Hover, Peek, ReaderClient, Request},
     review::{Document, Focus, Review},
     workspace::Workspace,
 };
@@ -22,12 +22,17 @@ pub struct Semantic {
     /// Workers of closed clients; joined when finished, the rest when this drops.
     reaper: Arc<Reaper>,
     next: u64,
+    pub highlights: Highlights,
+    /// The definition request whose hover is wanted; Loading until the hover arrives.
+    hover: Option<(u64, Hover)>,
+}
+
+#[derive(Default)]
+pub struct Highlights {
     position: Option<(usize, usize, usize)>,
     due: Option<Instant>,
     active: Option<u64>,
     hits: Vec<Range>,
-    /// The definition request whose hover is wanted; Loading until the hover arrives.
-    hover: Option<(u64, Hover)>,
 }
 
 /// Result of occurrence navigation: the new 1-based position, or the end that stopped it.
@@ -36,6 +41,16 @@ pub enum Occurrence {
     Moved(usize, usize),
     First(usize),
     Last(usize),
+}
+
+impl Occurrence {
+    pub fn notice(self) -> String {
+        match self {
+            Self::Moved(i, n) => format!("Occurrence {i} of {n}"),
+            Self::First(n) => format!("First occurrence · 1 of {n}"),
+            Self::Last(n) => format!("Last occurrence · {n} of {n}"),
+        }
+    }
 }
 
 /// The only place language-server errors gain their prefix.
@@ -64,10 +79,7 @@ impl Semantic {
     }
     pub fn close_file(&mut self) {
         self.clients = [None, None];
-        self.position = None;
-        self.active = None;
-        self.due = None;
-        self.hits.clear();
+        self.highlights = Highlights::default();
         self.hover = None;
     }
     fn client(&mut self, path: &str, doc: &Document, s: usize) -> Result<&Client> {
@@ -114,12 +126,89 @@ impl Semantic {
         focus: Focus,
         forward: bool,
     ) -> Result<Occurrence> {
-        let side = r.side(focus);
-        let doc = &mut r.docs[side];
         ensure!(
-            matches!(focus, Focus::Old | Focus::New)
-                && self.position == Some((side, doc.row, doc.col))
-                && !self.hits.is_empty(),
+            matches!(focus, Focus::Old | Focus::New),
+            "No highlighted occurrences"
+        );
+        let side = r.side(focus);
+        let result = self
+            .highlights
+            .occurrence(&mut r.docs[side], side, forward)?;
+        if matches!(result, Occurrence::Moved(..)) {
+            r.sync(side);
+        }
+        Ok(result)
+    }
+
+    pub fn expand(&self, peek: &mut Peek, file: &File, notice: &mut String) -> Result<()> {
+        let item = &peek.items[peek.index];
+        let doc = &peek.source;
+        ensure!(
+            doc.present && item.line < doc.len(),
+            "Source preview unavailable"
+        );
+        let path = peek.relative(&item.path);
+        let name = path.to_string_lossy();
+        let client = if path == std::path::Path::new(file.side_path(peek.side)) {
+            ReaderClient::Review
+        } else if self.trust == Some(true)
+            && let Some(workspaces) = &self.workspaces
+        {
+            match Client::start(
+                workspaces[peek.side].clone(),
+                &name,
+                doc.text.clone(),
+                &self.reaper,
+            ) {
+                Ok(client) => ReaderClient::Dedicated(client),
+                Err(e) => {
+                    *notice = lsp_notice(&e);
+                    ReaderClient::Unavailable
+                }
+            }
+        } else {
+            ReaderClient::Unavailable
+        };
+        peek.expanded = Some(crate::navigation::Expanded {
+            syntax: crate::highlight::Syntax::start(&name, doc.text.clone()),
+            brackets: crate::brackets::Brackets::scan(&name, &doc.text),
+            highlights: Highlights::default(),
+            page: std::cell::Cell::new(1),
+            client,
+        });
+        Ok(())
+    }
+}
+
+impl Highlights {
+    fn track(&mut self, target: Option<(usize, usize, usize)>) -> bool {
+        if self.position == target {
+            return false;
+        }
+        self.position = target;
+        self.active = None;
+        self.hits.clear();
+        self.due = target.map(|_| Instant::now() + Duration::from_millis(120));
+        true
+    }
+
+    fn ready(&mut self) -> bool {
+        if self.due.is_some_and(|t| Instant::now() >= t) {
+            self.due = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn occurrence(
+        &mut self,
+        doc: &mut Document,
+        side: usize,
+        forward: bool,
+    ) -> Result<Occurrence> {
+        ensure!(
+            self.position == Some((side, doc.row, doc.col)) && !self.hits.is_empty(),
             "No highlighted occurrences"
         );
         let cursor = (doc.row, doc.utf16());
@@ -145,46 +234,116 @@ impl Semantic {
         doc.jump(row, col);
         // Retain the entire set during rapid, repeated key presses.
         self.position = Some((side, doc.row, doc.col));
-        r.sync(side);
         Ok(Occurrence::Moved(index + 1, count))
     }
     pub fn ranges(&self, row: usize) -> &[Range] {
         &self.hits[self.hits.partition_point(|range| range.end.0 < row)..]
     }
+    // A client has one highlight slot. When the reader takes it, a pending
+    // review request must be scheduled again on return, even at the same cursor.
+    fn yield_slot(&mut self) {
+        if self.active.take().is_some() {
+            self.due = Some(Instant::now());
+        }
+    }
+
+    fn receive(&mut self, id: u64, result: Result<Vec<Range>>, notice: &mut String) -> bool {
+        if self.active != Some(id) {
+            return false;
+        }
+        self.active = None;
+        match result {
+            Ok(mut hits) => {
+                hits.sort_unstable_by_key(|h| h.start);
+                hits.dedup_by_key(|h| h.start);
+                self.hits = hits;
+            }
+            Err(e) => *notice = lsp_notice(&e),
+        }
+        true
+    }
+}
+
+impl Semantic {
+    fn tick_reader(
+        &mut self,
+        reader: &mut crate::navigation::Expanded,
+        doc: &Document,
+        side: usize,
+        notice: &mut String,
+    ) -> bool {
+        let mut dirty = reader.syntax.poll();
+        let hits = &mut reader.highlights;
+        dirty |= hits.track(Some((side, doc.row, doc.col)));
+        if self.trust != Some(true) {
+            return dirty;
+        }
+        if hits.ready() {
+            let client = match &reader.client {
+                ReaderClient::Review => {
+                    self.highlights.yield_slot();
+                    self.clients[side].as_ref().and_then(|c| c.as_ref().ok())
+                }
+                ReaderClient::Dedicated(client) => Some(client),
+                ReaderClient::Unavailable => None,
+            };
+            if let Some(client) = client.filter(|c| !c.failed()) {
+                self.next += 1;
+                hits.active = Some(self.next);
+                client.highlight(self.next, doc.row, doc.utf16());
+            }
+        }
+        if let ReaderClient::Dedicated(client) = &reader.client
+            && let Some(Reply::Highlights(id, result)) = client.poll()
+        {
+            dirty |= hits.receive(id, result, notice);
+        }
+        dirty
+    }
+
     pub fn tick(
         &mut self,
         file: &File,
         r: &Review,
         focus: Focus,
+        symbol_order: SymbolOrder,
         modal: &mut Option<Modal>,
         notice: &mut String,
     ) -> bool {
-        if self.trust != Some(true) {
-            return false;
-        }
         self.reaper.reap();
-        let side = r.side(focus);
-        let doc = &r.docs[side];
-        let target = matches!(focus, Focus::Old | Focus::New).then_some((side, doc.row, doc.col));
         let mut dirty = false;
-        if self.position != target {
-            self.position = target;
-            self.active = None;
-            self.hits.clear();
-            self.due = target.map(|_| Instant::now() + Duration::from_millis(120));
-            dirty = true;
-        }
-        if self.due.is_some_and(|t| Instant::now() >= t) {
-            self.due = None;
-            dirty |= self.highlight(file.side_path(side), doc, side, notice);
+        if let Some(Modal::Peek(peek)) = modal
+            && let Some(reader) = &mut peek.expanded
+        {
+            dirty |= self.tick_reader(reader, &peek.source, peek.side, notice);
+        } else if self.trust == Some(true) {
+            let side = r.side(focus);
+            let doc = &r.docs[side];
+            let target =
+                matches!(focus, Focus::Old | Focus::New).then_some((side, doc.row, doc.col));
+            dirty |= self.highlights.track(target);
+            if self.highlights.ready() {
+                dirty |= self.highlight(file.side_path(side), doc, side, notice);
+            }
         }
         for s in 0..2 {
             while let Some(reply) = self.poll(s) {
                 dirty |= match reply {
-                    Reply::Highlights(id, result) => self.on_highlights(id, result, notice),
+                    Reply::Highlights(id, result) => {
+                        if let Some(Modal::Peek(peek)) = modal
+                            && let Some(reader) = &mut peek.expanded
+                            && reader.highlights.active == Some(id)
+                        {
+                            reader.highlights.receive(id, result, notice)
+                        } else {
+                            self.highlights.receive(id, result, notice)
+                        }
+                    }
                     Reply::Locations(id, result) => self.on_locations(id, result, s, modal, notice),
                     Reply::Hover(id, result) => self.on_hover(id, result, file.side_path(s), modal),
-                    Reply::Symbols(id, result) => on_symbols(id, result, s, modal, notice),
+                    Reply::Symbols(id, result) => {
+                        on_symbols(id, result, s, symbol_order, modal, notice)
+                    }
                 };
             }
         }
@@ -206,7 +365,7 @@ impl Semantic {
         match self.client(path, doc, side) {
             Ok(client) => {
                 client.highlight(id, doc.row, doc.utf16());
-                self.active = Some(id);
+                self.highlights.active = Some(id);
                 false
             }
             Err(e) => {
@@ -214,21 +373,6 @@ impl Semantic {
                 true
             }
         }
-    }
-    fn on_highlights(&mut self, id: u64, result: Result<Vec<Range>>, notice: &mut String) -> bool {
-        if self.active != Some(id) {
-            return false;
-        }
-        self.active = None;
-        match result {
-            Ok(mut hits) => {
-                hits.sort_unstable_by_key(|h| h.start);
-                hits.dedup_by_key(|h| h.start);
-                self.hits = hits;
-            }
-            Err(e) => *notice = lsp_notice(&e),
-        }
-        true
     }
     fn on_locations(
         &mut self,
@@ -289,6 +433,7 @@ fn on_symbols(
     id: u64,
     result: Result<Vec<Symbol>>,
     s: usize,
+    order: SymbolOrder,
     modal: &mut Option<Modal>,
     notice: &mut String,
 ) -> bool {
@@ -299,23 +444,7 @@ fn on_symbols(
     match result {
         Err(e) => *notice = lsp_notice(&e),
         Ok(symbols) if symbols.is_empty() => *notice = "No classes or functions found".into(),
-        Ok(symbols) => {
-            let title = if s == 0 {
-                "Previous · Symbols"
-            } else {
-                "Current · Symbols"
-            };
-            let choices = symbols
-                .into_iter()
-                .map(|sym| {
-                    (
-                        format!(" {:>5}  {:<11} {}", sym.line + 1, sym.kind, sym.name),
-                        Choice::Jump(s, sym.line, sym.column),
-                    )
-                })
-                .collect();
-            *modal = Some(Modal::Pick(Picker::new(title, choices)));
-        }
+        Ok(symbols) => *modal = Some(Modal::Pick(Picker::symbols(s, symbols, order))),
     }
     true
 }
@@ -329,17 +458,20 @@ mod tests {
         review.docs[1] = crate::review::Document::new(Some("𐐀foo foo".into()));
         review.docs[1].set(0, 2);
         let mut state = Semantic {
-            position: Some((1, 0, 2)),
-            hits: vec![
-                Range {
-                    start: (0, 2),
-                    end: (0, 5),
-                },
-                Range {
-                    start: (0, 6),
-                    end: (0, 9),
-                },
-            ],
+            highlights: Highlights {
+                position: Some((1, 0, 2)),
+                hits: vec![
+                    Range {
+                        start: (0, 2),
+                        end: (0, 5),
+                    },
+                    Range {
+                        start: (0, 6),
+                        end: (0, 9),
+                    },
+                ],
+                ..Highlights::default()
+            },
             ..Semantic::default()
         };
         // Cursor starts inside the first hit: backward stays, forward stops at the last.
@@ -384,6 +516,137 @@ mod tests {
     }
 
     #[test]
+    fn reader_on_the_loaded_file_returns_the_highlight_slot_to_the_review() -> Result<()> {
+        fn client(state: &Semantic) -> &Client {
+            state.clients[1].as_ref().unwrap().as_ref().unwrap()
+        }
+        let tmp = tempfile::tempdir()?;
+        let repo = Repo::from_root(tmp.path().into());
+        repo.run(&["init", "-q"])?;
+        std::fs::write(tmp.path().join("main.rs"), "fn main() {}\n")?;
+        let file = repo.files(&Mode::Working)?.remove(0);
+        let mut state = Semantic::new(Some(true));
+        state.reset(&repo, &Mode::Working);
+        state.clients[1] = Some(Ok(Client::idle()));
+        let mut review = Review::default();
+        review.docs[1] = Document::new(Some("fn main() {}\n".into()));
+        let mut notice = String::new();
+        let mut tick = |state: &mut Semantic, modal: &mut Option<Modal>| {
+            state.tick(
+                &file,
+                &review,
+                Focus::New,
+                SymbolOrder::File,
+                modal,
+                &mut notice,
+            );
+        };
+        let hit = |column| Range {
+            start: (0, column),
+            end: (0, column + 4),
+        };
+
+        // The review asks for highlights at its cursor.
+        state.highlights.position = Some((1, 0, 0));
+        state.highlights.due = Some(Instant::now());
+        let mut modal = None;
+        tick(&mut state, &mut modal);
+        assert!(state.highlights.active.is_some());
+
+        // Expanding a result in the loaded file takes the client's only highlight slot.
+        let item = Location {
+            path: tmp.path().join("main.rs"),
+            line: 0,
+            column: 3,
+        };
+        let mut peek = Peek::new(
+            Request::Lookup(Lookup::References),
+            1,
+            vec![item],
+            tmp.path().into(),
+        );
+        let position = (1, peek.source.row, peek.source.col);
+        peek.expanded = Some(crate::navigation::Expanded {
+            syntax: Default::default(),
+            brackets: Default::default(),
+            highlights: Highlights {
+                position: Some(position),
+                due: Some(Instant::now()),
+                ..Highlights::default()
+            },
+            page: std::cell::Cell::new(1),
+            client: ReaderClient::Review,
+        });
+        let mut modal = Some(Modal::Peek(Box::new(peek)));
+        tick(&mut state, &mut modal);
+        assert!(state.highlights.active.is_none());
+        assert!(client(&state).answer_highlights(vec![hit(3)]).is_some());
+        tick(&mut state, &mut modal);
+        let Some(Modal::Peek(peek)) = &modal else {
+            panic!("lookup closed")
+        };
+        assert_eq!(
+            peek.expanded.as_ref().unwrap().highlights.ranges(0).len(),
+            1
+        );
+        assert!(state.highlights.ranges(0).is_empty());
+
+        // Closing the reader asks again at the unchanged review cursor.
+        modal = None;
+        tick(&mut state, &mut modal);
+        let retried = client(&state).answer_highlights(vec![hit(0)]);
+        assert!(retried.is_some() && retried == state.highlights.active);
+        tick(&mut state, &mut modal);
+        assert_eq!(state.highlights.ranges(0).len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_review_highlights_retry_once_and_discard_late_replies() {
+        let mut hits = Highlights {
+            position: Some((1, 3, 5)),
+            active: Some(9),
+            ..Highlights::default()
+        };
+        hits.yield_slot();
+        let mut notice = String::new();
+        hits.receive(9, Err(anyhow!("stale")), &mut notice);
+        assert!(notice.is_empty());
+        hits.track(Some((1, 3, 5)));
+        assert!(hits.ready());
+        hits.yield_slot();
+        assert!(!hits.ready());
+    }
+
+    #[test]
+    fn late_highlight_cannot_move_the_reader_after_a_cursor_change() {
+        let mut hits = Highlights::default();
+        let mut doc = Document::new(Some("one two one".into()));
+        hits.track(Some((1, 0, 0)));
+        hits.active = Some(7);
+        doc.set(0, 4);
+        hits.track(Some((1, 0, 4)));
+        hits.active = Some(8);
+        let mut notice = String::new();
+        let old = Range {
+            start: (0, 8),
+            end: (0, 11),
+        };
+        assert!(!hits.receive(7, Ok(vec![old]), &mut notice));
+        assert!(hits.occurrence(&mut doc, 1, true).is_err());
+        assert_eq!(doc.col, 4);
+        let current = Range {
+            start: (0, 4),
+            end: (0, 7),
+        };
+        assert!(hits.receive(8, Ok(vec![current]), &mut notice));
+        assert_eq!(
+            hits.occurrence(&mut doc, 1, true).unwrap(),
+            Occurrence::Last(1)
+        );
+    }
+
+    #[test]
     fn failed_start_is_reported_once_until_the_file_closes() {
         let tmp = tempfile::tempdir().unwrap();
         let mut state = Semantic::new(Some(true));
@@ -395,7 +658,7 @@ mod tests {
         assert!(notice.starts_with("LSP: ") && !notice.starts_with("LSP: LSP"));
         notice.clear();
         assert!(!state.highlight("notes.unknown", &doc, 1, &mut notice));
-        assert!(notice.is_empty() && state.active.is_none());
+        assert!(notice.is_empty() && state.highlights.active.is_none());
         // Explicit requests still explain the remembered failure.
         assert!(state.client("notes.unknown", &doc, 1).is_err());
         state.close_file();

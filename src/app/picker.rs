@@ -1,26 +1,113 @@
 //! Shared filtering and keyboard handling for file, revision and symbol pickers.
-use super::Input;
-use crate::git::Commit;
+use super::{Input, Mod};
+use crate::{git::Commit, lsp::Symbol};
 use crossterm::event::{KeyCode, KeyCode::*, KeyEvent};
 use std::cell::Cell;
 
 pub enum Choice {
     File(usize),
-    Commit(String, String),
+    Commit(Box<Commit>),
     Branch(String),
     Stash(String),
     Jump(usize, usize, usize),
 }
 
+pub(super) fn branch_name(reference: &str) -> &str {
+    reference.splitn(3, '/').nth(2).unwrap_or(reference)
+}
+
+impl Choice {
+    pub fn is_remote_branch(&self) -> bool {
+        matches!(self, Self::Branch(name) if name.starts_with("refs/remotes/"))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum BranchFilter {
+    Local,
+    Remote,
+    Both,
+}
+
+impl BranchFilter {
+    fn cycle(self, reverse: bool) -> Self {
+        use BranchFilter::*;
+        match (self, reverse) {
+            (Both, false) | (Remote, true) => Local,
+            (Local, false) | (Both, true) => Remote,
+            (Remote, false) | (Local, true) => Both,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum SymbolOrder {
+    Name,
+    File,
+    Type,
+}
+
+struct SymbolRow {
+    item: usize,
+    name_start: usize,
+    position: (usize, usize),
+    rank: u8,
+}
+
+struct SymbolList {
+    order: SymbolOrder,
+    rows: Vec<SymbolRow>,
+}
+
+impl SymbolList {
+    fn cycle(&mut self, reverse: bool, lower: &[String]) {
+        use SymbolOrder::*;
+        self.order = match (self.order, reverse) {
+            (Type, false) | (File, true) => Name,
+            (Name, false) | (Type, true) => File,
+            (File, false) | (Name, true) => Type,
+        };
+        self.sort(lower);
+    }
+
+    fn sort(&mut self, lower: &[String]) {
+        match self.order {
+            SymbolOrder::Name => self
+                .rows
+                .sort_unstable_by_key(|r| (&lower[r.item][r.name_start..], r.position, r.item)),
+            SymbolOrder::File => self.rows.sort_unstable_by_key(|r| (r.position, r.item)),
+            SymbolOrder::Type => self
+                .rows
+                .sort_unstable_by_key(|r| (r.rank, r.position, r.item)),
+        }
+    }
+}
+
+fn symbol_rank(kind: &str) -> u8 {
+    match kind {
+        "class" => 0,
+        "struct" => 1,
+        "interface" => 2,
+        "enum" => 3,
+        "function" => 4,
+        "constructor" => 5,
+        "method" => 6,
+        "operator" => 7,
+        "local function" => 8,
+        _ => 9,
+    }
+}
+
 pub struct Picker {
     pub title: &'static str,
     pub items: Vec<(String, Choice)>,
-    pub commits: Vec<Commit>,
+    pub branch_filter: Option<BranchFilter>,
+    symbols: Option<SymbolList>,
     pub details: Details,
     query: Input,
     pub selected: usize,
     lower: Vec<String>,
-    /// Original indices, only populated when the query is nonempty.
+    /// Original indices, only populated when a filter is active.
     filtered: Vec<usize>,
 }
 
@@ -30,10 +117,23 @@ impl Picker {
             title,
             lower: items
                 .iter()
-                .map(|(label, _)| label.to_lowercase())
+                .map(|(label, choice)| {
+                    let mut lower = label.to_lowercase();
+                    if let Choice::Commit(c) = choice {
+                        for text in [c.message.as_str(), c.author.as_str()]
+                            .into_iter()
+                            .chain(c.files.iter().map(|f| f.path.as_str()))
+                        {
+                            lower.push('\n');
+                            lower.push_str(&text.to_lowercase());
+                        }
+                    }
+                    lower
+                })
                 .collect(),
             items,
-            commits: Vec::new(),
+            branch_filter: None,
+            symbols: None,
             details: Details::default(),
             query: Input::default(),
             selected: 0,
@@ -41,30 +141,87 @@ impl Picker {
         }
     }
 
-    pub fn commits(title: &'static str, commits: Vec<Commit>) -> Self {
-        let items = commits
-            .iter()
-            .map(|c| {
-                let label = format!("{}  {}", c.short, c.age);
-                (label, Choice::Commit(c.parent.clone(), c.id.clone()))
+    pub fn branches(refs: Vec<String>, filter: BranchFilter) -> Self {
+        let items = refs
+            .into_iter()
+            .map(|reference| {
+                (
+                    branch_name(&reference).to_owned(),
+                    Choice::Branch(reference),
+                )
+            })
+            .collect();
+        let mut picker = Self::new("Compare branch to HEAD", items);
+        picker.branch_filter = Some(filter);
+        picker.refilter();
+        picker
+    }
+
+    pub fn symbols(side: usize, symbols: Vec<Symbol>, order: SymbolOrder) -> Self {
+        let title = if side == 0 {
+            "Previous · Symbols"
+        } else {
+            "Current · Symbols"
+        };
+        let mut rows = Vec::with_capacity(symbols.len());
+        let items = symbols
+            .into_iter()
+            .enumerate()
+            .map(|(item, sym)| {
+                let label = format!(" {:>5}  {:<11} {}", sym.line + 1, sym.kind, sym.name);
+                rows.push(SymbolRow {
+                    item,
+                    // The line and kind prefix is ASCII, unchanged by lowercasing.
+                    name_start: label.len() - sym.name.len(),
+                    position: (sym.line, sym.column),
+                    rank: symbol_rank(sym.kind),
+                });
+                (label, Choice::Jump(side, sym.line, sym.column))
             })
             .collect();
         let mut picker = Self::new(title, items);
-        for (lower, c) in picker.lower.iter_mut().zip(&commits) {
-            for text in [c.message.as_str(), c.author.as_str()]
-                .into_iter()
-                .chain(c.files.iter().map(|f| f.path.as_str()))
-            {
-                lower.push('\n');
-                lower.push_str(&text.to_lowercase());
-            }
-        }
-        picker.commits = commits;
+        let mut list = SymbolList { order, rows };
+        list.sort(&picker.lower);
+        picker.symbols = Some(list);
         picker
+    }
+
+    pub(super) fn symbol_order(&self) -> Option<SymbolOrder> {
+        self.symbols.as_ref().map(|list| list.order)
+    }
+
+    pub fn tabs(&self) -> Option<([&'static str; 3], usize)> {
+        if let Some(filter) = self.branch_filter {
+            Some(([" Local ", " Remote ", " Both "], filter as usize))
+        } else {
+            let symbols = self.symbols.as_ref()?;
+            Some(([" Name ", " File ", " Type "], symbols.order as usize))
+        }
+    }
+
+    pub fn commits(title: &'static str, commits: Vec<Commit>) -> Self {
+        let items = commits
+            .into_iter()
+            .map(|c| {
+                (
+                    format!("{}  {}", c.short, c.age),
+                    Choice::Commit(Box::new(c)),
+                )
+            })
+            .collect();
+        Self::new(title, items)
     }
 
     pub fn query(&self) -> &Input {
         &self.query
+    }
+
+    fn item_at(&self, i: usize) -> usize {
+        self.symbols.as_ref().map_or(i, |list| list.rows[i].item)
+    }
+
+    fn unfiltered(&self) -> bool {
+        self.query.text.is_empty() && matches!(self.branch_filter, None | Some(BranchFilter::Both))
     }
 
     fn refilter(&mut self) {
@@ -72,30 +229,44 @@ impl Picker {
         self.details.focused = false;
         self.details.scroll = 0;
         self.filtered.clear();
-        if !self.query.text.is_empty() {
-            let query = self.query.text.to_lowercase();
-            self.filtered.extend(
-                self.lower
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, text)| text.contains(&query))
-                    .map(|(i, _)| i),
-            );
+        if self.unfiltered() {
+            return;
+        }
+        let query = self.query.text.to_lowercase();
+        for position in 0..self.items.len() {
+            let i = self.item_at(position);
+            let include = match self.branch_filter {
+                Some(BranchFilter::Local) => !self.items[i].1.is_remote_branch(),
+                Some(BranchFilter::Remote) => self.items[i].1.is_remote_branch(),
+                _ => true,
+            };
+            if include && self.lower[i].contains(&query) {
+                self.filtered.push(i);
+            }
         }
     }
 
     pub fn matching(&self) -> impl ExactSizeIterator<Item = usize> {
-        let all = self.query.text.is_empty();
+        let all = self.unfiltered();
         let len = if all {
             self.items.len()
         } else {
             self.filtered.len()
         };
-        (0..len).map(move |i| if all { i } else { self.filtered[i] })
+        (0..len).map(move |i| {
+            if all {
+                self.item_at(i)
+            } else {
+                self.filtered[i]
+            }
+        })
     }
 
     pub fn commit(&self) -> Option<&Commit> {
-        self.commits.get(self.matching().nth(self.selected)?)
+        match &self.items[self.matching().nth(self.selected)?].1 {
+            Choice::Commit(c) => Some(c),
+            _ => None,
+        }
     }
 
     pub(super) fn paste(&mut self, text: &str) {
@@ -109,6 +280,17 @@ impl Picker {
         let shown = self.details.shown.get();
         match event.code {
             Tab | BackTab if shown => self.details.focused = !self.details.focused,
+            Tab | BackTab => {
+                let reverse = event.code == BackTab || event.modifiers.contains(Mod::SHIFT);
+                if let Some(filter) = self.branch_filter {
+                    self.branch_filter = Some(filter.cycle(reverse));
+                } else if let Some(symbols) = &mut self.symbols {
+                    symbols.cycle(reverse, &self.lower);
+                } else {
+                    return None;
+                }
+                self.refilter();
+            }
             Right if shown && self.query.cursor == self.query.text.len() => {
                 self.details.focused = true;
             }
@@ -187,6 +369,88 @@ mod tests {
         picker.key(&key(Backspace));
         picker.key(&key(Backspace));
         assert_eq!(picker.key(&key(Enter)), Some(0));
+    }
+
+    #[test]
+    fn branch_filters_preserve_search_and_confirm_the_original_ref() {
+        let mut picker = Picker::branches(
+            vec![
+                "refs/heads/feature/test".into(),
+                "refs/heads/origin/main".into(),
+                "refs/remotes/origin/main".into(),
+                "refs/remotes/upstream/topic".into(),
+            ],
+            BranchFilter::Both,
+        );
+        let key = |code| KeyEvent::new(code, Mod::NONE);
+        assert!(picker.matching().eq(0..4));
+        picker.key(&key(Down));
+        picker.key(&key(Tab));
+        assert!(picker.matching().eq([0, 1]));
+        assert_eq!(picker.key(&key(Enter)), Some(0));
+        picker.paste("MAIN");
+        assert_eq!(picker.key(&key(Enter)), Some(1));
+        picker.key(&key(Tab));
+        assert!(picker.matching().eq([2]));
+        assert_eq!(picker.key(&key(Enter)), Some(2));
+        picker.key(&key(Tab));
+        assert!(picker.matching().eq([1, 2]));
+        picker.key(&key(BackTab));
+        assert!(picker.matching().eq([2]));
+        picker.paste("x");
+        assert_eq!(picker.key(&key(Enter)), None);
+    }
+
+    #[test]
+    fn symbol_order_uses_positions_and_preserves_filtered_jump_targets() {
+        let symbol = |name: &str, kind, line, column| Symbol {
+            name: name.into(),
+            kind,
+            line,
+            column,
+        };
+        let mut picker = Picker::symbols(
+            0,
+            vec![
+                symbol("run", "method", 9, 8),
+                symbol("Zebra", "class", 7, 0),
+                symbol("alpha", "function", 3, 10),
+                symbol("run", "function", 3, 2),
+                symbol("Data", "struct", 1, 0),
+                symbol("Beta", "local function", 2, 0),
+            ],
+            SymbolOrder::Name,
+        );
+        let key = |code| KeyEvent::new(code, Mod::NONE);
+        let positions = |p: &Picker| {
+            p.matching()
+                .map(|i| match p.items[i].1 {
+                    Choice::Jump(0, line, col) => (line, col),
+                    _ => panic!("wrong jump target"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            positions(&picker),
+            [(3, 10), (2, 0), (1, 0), (3, 2), (9, 8), (7, 0)]
+        );
+        picker.key(&key(Tab));
+        assert_eq!(
+            positions(&picker),
+            [(1, 0), (2, 0), (3, 2), (3, 10), (7, 0), (9, 8)]
+        );
+        picker.key(&key(Tab));
+        assert_eq!(
+            positions(&picker),
+            [(7, 0), (1, 0), (3, 2), (3, 10), (9, 8), (2, 0)]
+        );
+        picker.paste("RUN");
+        picker.key(&key(Tab));
+        picker.key(&key(BackTab));
+        assert_eq!(positions(&picker), [(3, 2), (9, 8)]);
+        picker.key(&key(Down));
+        let i = picker.key(&key(Enter)).unwrap();
+        assert!(matches!(picker.items[i].1, Choice::Jump(0, 9, 8)));
     }
 
     #[test]
