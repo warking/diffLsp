@@ -199,7 +199,7 @@ Snapshots are removed when no longer needed. If diffLsp crashes or is force-quit
 
 Servers are looked up on `PATH`, then in the repository's `node_modules/.bin`, `.venv/bin`, `vendor/bin` and `bin` directories from the file's folder up to the root. For JavaScript and TypeScript projects without a language server installed, diffLsp uses the project's own TypeScript: the native `tsc --lsp` of TypeScript 7, or `tsserver.js` of TypeScript 5–6 (which needs Node.js on `PATH` or in the repository). Deno projects are detected from `deno.json`/`deno.jsonc`.
 
-If you manage tools with mise, launch with `mise exec -- difflsp` so project-pinned servers are on `PATH`.
+If you manage tools with mise, launch with `mise exec -- difflsp` so project-pinned servers are on `PATH`. diffLsp resolves mise shims in the checkout and skips tools unavailable in the active version.
 
 ### Environment
 

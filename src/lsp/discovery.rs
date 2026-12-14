@@ -128,6 +128,30 @@ fn in_dir(dir: &Path, name: &OsStr) -> Option<PathBuf> {
     check(file)
 }
 
+// mise creates shims for tools from *all* installed versions. Resolve them
+// in the checkout: an inactive shim must not shadow a later PATH entry or
+// the project SDK, and a snapshot may not have the checkout's mise config.
+fn find_tool(dirs: &[PathBuf], name: &str, checkout: &Path) -> Option<PathBuf> {
+    dirs.iter().find_map(|dir| {
+        let file = in_dir(dir, name.as_ref())?;
+        if dir.ends_with("shims")
+            && let Ok(target) = file.read_link()
+            && target.ends_with("mise")
+        {
+            let output = Command::new(file.parent()?.join(target))
+                .current_dir(checkout)
+                .args(["which", name])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            return check(std::str::from_utf8(&output.stdout).ok()?.trim_end().into());
+        }
+        Some(file)
+    })
+}
+
 #[derive(Debug)]
 pub(super) enum Backend {
     Lsp,
@@ -215,11 +239,12 @@ impl Language {
                 }
             }
         }
-        self.find_tools(&bins, sdk, env::var_os("PATH").as_deref())
+        self.find_tools(checkout, &bins, sdk, env::var_os("PATH").as_deref())
     }
 
     fn find_tools(
         &self,
+        checkout: &Path,
         bins: &[PathBuf],
         sdk: Option<Sdk>,
         path: Option<&OsStr>,
@@ -238,7 +263,7 @@ impl Language {
                 if installed.iter().any(|(found, _)| *found == name) {
                     continue;
                 }
-                if let Some(path) = dirs.iter().find_map(|dir| in_dir(dir, name.as_ref())) {
+                if let Some(path) = find_tool(dirs, name, checkout) {
                     let mut command = Command::new(path);
                     command.args(words).env("PATH", &child_path);
                     installed.push((name, command));
@@ -258,8 +283,7 @@ impl Language {
         if let Some(server) = &sdk
             && !installed.iter().any(|(name, _)| *name != "deno")
         {
-            let node = search.iter().find_map(|dir| in_dir(dir, "node".as_ref()));
-            if let Some(node) = node {
+            if let Some(node) = find_tool(&search, "node", checkout) {
                 let mut command = Command::new(node);
                 command
                     .arg(server)
@@ -369,8 +393,13 @@ mod tests {
         let lang = language(file).unwrap();
         let select = |path| {
             lang.select(
-                lang.find_tools(std::slice::from_ref(&bin), typescript_sdk(&bin), path)
-                    .unwrap(),
+                lang.find_tools(
+                    &checkout,
+                    std::slice::from_ref(&bin),
+                    typescript_sdk(&bin),
+                    path,
+                )
+                .unwrap(),
                 &snapshot,
                 file,
             )
@@ -380,17 +409,37 @@ mod tests {
         assert_eq!(native.get_args().next().unwrap(), sdk.as_os_str());
         assert!(matches!(kind,Backend::TsServer(p) if p==snapshot.join(file)));
         let name = "typescript-language-server";
+        let shims = checkout.join("shims");
+        std::fs::create_dir(&shims).unwrap();
+        let mise = checkout.join("mise");
+        std::fs::write(
+            &mise,
+            "#!/bin/sh\n[ \"$1\" = which ] && [ -x \"$PWD/$2\" ] && echo \"$PWD/$2\"\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("../mise", shims.join(name)).unwrap();
+        let (_, _, kind) = select(Some(shims.as_os_str()));
+        assert!(matches!(kind, Backend::TsServer(p) if p == snapshot.join(file)));
+
         symlink(std::env::current_exe().unwrap(), bin.join(name)).unwrap();
-        let (local, _, kind) = select(None);
+        let (local, _, kind) = select(Some(shims.as_os_str()));
         assert_eq!(local.get_program(), bin.join(name).as_os_str());
         assert_eq!(local.get_current_dir(), Some(snapshot.as_path()));
         assert!(matches!(kind,Backend::TypeScript(p) if p==sdk));
         let global = checkout.join("global");
         std::fs::create_dir(&global).unwrap();
         symlink(std::env::current_exe().unwrap(), global.join(name)).unwrap();
+        let path = env::join_paths([&shims, &global]).unwrap();
         assert_eq!(
-            select(Some(global.as_os_str())).0.get_program(),
+            select(Some(&path)).0.get_program(),
             global.join(name).as_os_str()
+        );
+        symlink(std::env::current_exe().unwrap(), checkout.join(name)).unwrap();
+        assert_eq!(
+            select(Some(&path)).0.get_program(),
+            checkout.join(name).as_os_str()
         );
     }
     #[test]
@@ -412,7 +461,12 @@ mod tests {
         let file = Path::new("src/App.tsx");
         let lang = language(file).unwrap();
         let candidates = lang
-            .find_tools(std::slice::from_ref(&bin), typescript_sdk(&bin), None)
+            .find_tools(
+                tmp.path(),
+                std::slice::from_ref(&bin),
+                typescript_sdk(&bin),
+                None,
+            )
             .unwrap();
         let (command, _, backend) = lang.select(candidates, tmp.path(), file).unwrap();
         assert_eq!(command.get_program(), exe.as_os_str());
