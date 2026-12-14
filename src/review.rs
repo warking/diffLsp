@@ -1,5 +1,10 @@
 use crate::git::Comparison;
-use std::sync::Arc;
+use similar::{DiffTag, TextDiff};
+use std::{
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Focus {
@@ -121,10 +126,10 @@ pub struct Row {
     pair: Option<usize>,
 }
 
-/// Removed and added patch rows share one lazily computed word diff.
+/// Removed and added patch rows share one lazily computed intra-line diff.
 struct LinePair {
     lines: [usize; 2],
-    words: std::cell::OnceCell<Words>,
+    spans: std::cell::OnceCell<[Vec<Range<usize>>; 2]>,
 }
 
 #[derive(Default)]
@@ -142,39 +147,59 @@ pub struct Review {
     pub mark: Option<usize>,
 }
 
-/// Changed byte ranges of a paired removed (0) and added (1) line.
-type Words = [Vec<std::ops::Range<usize>>; 2];
+/// Convert token offsets to source bytes, relative to the start of each line.
+fn edits(
+    diff: &TextDiff<'_, '_, '_, str>,
+    mut offsets: [usize; 2],
+) -> impl Iterator<Item = [Range<usize>; 2]> {
+    diff.ops().iter().filter_map(move |op| {
+        let start = offsets;
+        offsets[0] += diff.old_slices()[op.old_range()]
+            .iter()
+            .map(|s| s.len())
+            .sum::<usize>();
+        offsets[1] += diff.new_slices()[op.new_range()]
+            .iter()
+            .map(|s| s.len())
+            .sum::<usize>();
+        (op.tag() != DiffTag::Equal).then_some([start[0]..offsets[0], start[1]..offsets[1]])
+    })
+}
 
-// Return source byte ranges, not terminal columns or patch offsets.
-fn changed_words(old: &str, new: &str) -> Words {
-    use similar::{ChangeTag, TextDiff};
-    let mut words: Words = Default::default();
-    let mut offsets = [0; 2];
-    let diff = TextDiff::configure()
-        .timeout(std::time::Duration::from_millis(10))
-        .diff_unicode_words(old, new);
-    for change in diff.iter_all_changes() {
-        let len = change.value().len();
-        let side = match change.tag() {
-            ChangeTag::Equal => {
-                offsets[0] += len;
-                offsets[1] += len;
+fn changed_spans(old: &str, new: &str) -> [Vec<Range<usize>>; 2] {
+    let mut spans = [Vec::new(), Vec::new()];
+    let mut push = |ranges: [Range<usize>; 2]| {
+        for (side, range) in spans.iter_mut().zip(ranges) {
+            if !range.is_empty() {
+                side.push(range);
+            }
+        }
+    };
+    // Anchor on unchanged words, then refine replacements under one shared deadline.
+    let deadline = Instant::now() + Duration::from_millis(10);
+    let mut config = TextDiff::configure();
+    config.deadline(deadline);
+    let words = config.diff_unicode_words(old, new);
+    for [a, b] in edits(&words, [0, 0]) {
+        if !a.is_empty() && !b.is_empty() && Instant::now() < deadline {
+            let diff = config.diff_graphemes(&old[a.clone()], &new[b.clone()]);
+            // Ignore incidental matches like the 'o' in one -> two. Pure insertions
+            // and deletions always preserve the entire shorter text.
+            let shorter = diff.old_slices().len().min(diff.new_slices().len());
+            let shared: usize = diff
+                .ops()
+                .iter()
+                .filter(|op| op.tag() == DiffTag::Equal)
+                .map(|op| op.old_range().len())
+                .sum();
+            if shared * 2 >= shorter {
+                edits(&diff, [a.start, b.start]).for_each(&mut push);
                 continue;
             }
-            ChangeTag::Delete => 0,
-            ChangeTag::Insert => 1,
-        };
-        let start = offsets[side];
-        offsets[side] += len;
-        if let Some(last) = words[side].last_mut()
-            && last.end == start
-        {
-            last.end += len;
-        } else {
-            words[side].push(start..start + len);
         }
+        push([a, b]);
     }
-    words
+    spans
 }
 
 fn header(line: &str) -> Option<[usize; 2]> {
@@ -273,22 +298,22 @@ impl Review {
                 r.rows[add].pair = pair;
                 r.pairs.push(LinePair {
                     lines: [r.rows[del].lines[0].unwrap(), r.rows[add].lines[1].unwrap()],
-                    words: Default::default(),
+                    spans: Default::default(),
                 });
             }
         }
         r.goto_patch(r.hunks.first().copied().unwrap_or(0), 0);
         r
     }
-    pub fn changed_words(&self, side: usize, patch: usize) -> &[std::ops::Range<usize>] {
+    pub fn changed_spans(&self, side: usize, patch: usize) -> &[std::ops::Range<usize>] {
         let Some(index) = self.rows[patch].pair else {
             return &[];
         };
         let pair = &self.pairs[index];
         let [old, new] = pair.lines;
         &pair
-            .words
-            .get_or_init(|| changed_words(self.docs[0].line(old), self.docs[1].line(new)))[side]
+            .spans
+            .get_or_init(|| changed_spans(self.docs[0].line(old), self.docs[1].line(new)))[side]
     }
     fn aligned_line(&self, row: &Row, side: usize) -> Option<usize> {
         row.lines[side].or_else(|| row.pair.map(|i| self.pairs[i].lines[side]))
@@ -415,7 +440,7 @@ mod tests {
     fn word_diff_offsets_handle_punctuation_and_unicode() {
         let old = "café.call(foo, 1);";
         let new = "café.call(bar, 2);";
-        let [removed, added] = changed_words(old, new);
+        let [removed, added] = changed_spans(old, new);
         assert_eq!(
             removed.into_iter().map(|r| &old[r]).collect::<Vec<_>>(),
             ["foo", "1"]
@@ -425,6 +450,28 @@ mod tests {
             ["bar", "2"]
         );
     }
+    #[test]
+    fn insertions_inside_identifiers_only_mark_the_inserted_text() {
+        let old = "café.userName(id)";
+        let new = "café.userDisplayName(id2)";
+        let [removed, added] = changed_spans(old, new);
+        assert!(removed.is_empty());
+        assert_eq!(
+            added.iter().map(|r| &new[r.clone()]).collect::<Vec<_>>(),
+            ["Display", "2"]
+        );
+        assert_eq!(changed_spans(new, old), [added, removed]);
+    }
+
+    #[test]
+    fn substitutions_keep_combining_marks_with_their_base() {
+        let old = "cafe\u{301}42";
+        let new = "cafe\u{300}43";
+        let [removed, added] = changed_spans(old, new);
+        assert_eq!(removed, [3..6, 7..8]);
+        assert_eq!(added, removed);
+    }
+
     #[test]
     fn utf16_after_non_bmp() {
         let mut doc = Document::new(Some("\t𐐀name\r\n".into()));
@@ -443,7 +490,7 @@ mod tests {
         assert_eq!(review.source_row(Focus::Diff, 2), None);
         assert_eq!(review.source_row(Focus::Diff, 3), Some((1, 0)));
         for (s, patch) in [(0, 1), (1, 3)] {
-            let words = review.changed_words(s, patch);
+            let words = review.changed_spans(s, patch);
             assert_eq!(words, std::slice::from_ref(&(5..8)));
         }
     }

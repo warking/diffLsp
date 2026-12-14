@@ -147,8 +147,8 @@ fn files(f: &mut Frame, a: &App, area: Rect) {
 struct Paint<'a> {
     prefix: usize,
     tokens: &'a [crate::highlight::Token],
-    words: &'a [std::ops::Range<usize>],
-    word_bg: Option<Color>,
+    spans: &'a [std::ops::Range<usize>],
+    span_bg: Option<Color>,
     ranges: &'a [Range],
     search: &'a str,
 }
@@ -191,8 +191,8 @@ fn code(
             break;
         }
         last = None;
-        if x >= scroll && x + w <= right {
-            // Later layers win: syntax, changed words, semantic ranges, search, caret.
+        if (x >= scroll && x + w <= right) || (c == '\t' && x + w > scroll) {
+            // Later layers win: syntax, changed spans, semantic ranges, search, caret.
             let mut style = Style::new();
             if let Some(byte) = offset.checked_sub(paint.prefix) {
                 while paint.tokens.first().is_some_and(|token| token.end <= byte) {
@@ -201,11 +201,11 @@ fn code(
                 if let Some(token) = paint.tokens.first() {
                     style = style.fg(token.color);
                 }
-                while paint.words.first().is_some_and(|word| word.end <= byte) {
-                    paint.words = &paint.words[1..];
+                while paint.spans.first().is_some_and(|span| span.end <= byte) {
+                    paint.spans = &paint.spans[1..];
                 }
-                if let Some(bg) = paint.word_bg
-                    && paint.words.first().is_some_and(|word| word.start <= byte)
+                if let Some(bg) = paint.span_bg
+                    && paint.spans.first().is_some_and(|span| span.start <= byte)
                 {
                     style = style.bg(bg);
                 }
@@ -229,6 +229,17 @@ fn code(
                     if !hit {
                         style = style.bg(MATCH).fg(Color::White);
                     }
+                }
+            }
+            // A tab expands to blank cells, possibly clipped at either edge.
+            if c == '\t' {
+                for col in (x + 1).max(scroll)..(x + w).min(right) {
+                    buf[(area.x + (col - scroll) as u16, area.y)].set_style(style);
+                }
+                if x < scroll {
+                    x += w;
+                    unit += c.len_utf16();
+                    continue;
                 }
             }
             if Some(i) == cursor {
@@ -370,7 +381,7 @@ fn highlight_line(style: Style, line: CurrentLine, active: bool) -> Style {
     }
 }
 
-/// Both panes use the same patch metadata for line and word colors.
+/// Both panes use the same patch metadata for line colors.
 fn row_style(
     review: &Review,
     focus: Focus,
@@ -409,7 +420,7 @@ fn row_style(
     }
 }
 
-/// Syntax colors, changed words, semantic ranges and search matches of row `n`.
+/// Syntax colors, changed spans, semantic ranges and search matches of row `n`.
 fn row_paint(a: &App, focus: Focus, n: usize, patch: Option<usize>, marked: bool) -> Paint<'_> {
     let review = &a.review;
     let diff = focus == Focus::Diff;
@@ -429,11 +440,11 @@ fn row_paint(a: &App, focus: Focus, n: usize, patch: Option<usize>, marked: bool
         if let Some(patch) = patch
             && !marked
         {
-            paint.words = review.changed_words(side, patch);
-            paint.word_bg = Some(if side == 0 {
-                Color::Rgb(106, 40, 54)
+            paint.spans = review.changed_spans(side, patch);
+            paint.span_bg = Some(if side == 0 {
+                Color::Rgb(130, 44, 60)
             } else {
-                Color::Rgb(24, 83, 58)
+                Color::Rgb(23, 103, 67)
             });
         }
     }
@@ -1483,6 +1494,28 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn inline_highlighting_ignores_patch_prefix_and_fills_clipped_tabs() {
+        let mut terminal = Terminal::new(TestBackend::new(6, 1)).unwrap();
+        for (scroll, expected) in [(0, [2, 3, 4, 5]), (3, [0, 1, 2, 4])] {
+            let frame = terminal
+                .draw(|f| {
+                    let paint = Paint {
+                        prefix: 1,
+                        spans: &[1..2, 3..4],
+                        span_bg: Some(GREEN),
+                        ..Paint::default()
+                    };
+                    code(f, f.area(), "+a\tbcd", scroll, None, 0, paint);
+                })
+                .unwrap();
+            let highlighted: Vec<_> = (0..6)
+                .filter(|&x| frame.buffer[(x, 0)].bg == GREEN)
+                .collect();
+            assert_eq!(highlighted, expected);
+        }
     }
 
     #[test]
