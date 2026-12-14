@@ -209,6 +209,10 @@ fn code(
                 {
                     style = style.bg(bg);
                 }
+            } else if c == '+' {
+                style = style.fg(GREEN);
+            } else if c == '-' {
+                style = style.fg(RED);
             }
             while ranges.first().is_some_and(|r| r.end <= (row, unit)) {
                 ranges = &ranges[1..];
@@ -396,9 +400,9 @@ fn row_style(
     if focus == Focus::Diff {
         let mut style = if review.rows[n].change {
             if line.starts_with('+') {
-                style.fg(GREEN).bg(Color::Rgb(21, 51, 43))
+                style.bg(Color::Rgb(21, 51, 43))
             } else {
-                style.fg(RED).bg(Color::Rgb(61, 32, 42))
+                style.bg(Color::Rgb(61, 32, 42))
             }
         } else if line.starts_with("@@") {
             style.fg(ACCENT)
@@ -414,9 +418,9 @@ fn row_style(
     } else if !review.rows[n].change {
         style
     } else if focus == Focus::Old {
-        style.fg(RED).bg(Color::Rgb(52, 28, 38))
+        style.bg(Color::Rgb(52, 28, 38))
     } else {
-        style.fg(GREEN).bg(Color::Rgb(20, 44, 38))
+        style.bg(Color::Rgb(20, 44, 38))
     }
 }
 
@@ -431,11 +435,11 @@ fn row_paint(a: &App, focus: Focus, n: usize, patch: Option<usize>, marked: bool
         } else {
             &[]
         },
-        prefix: usize::from(diff),
         search: if source { &a.search } else { "" },
         ..Paint::default()
     };
     if let Some((side, row)) = review.source_row(focus, n) {
+        paint.prefix = usize::from(diff);
         paint.tokens = review.syntax[side].tokens(row);
         if let Some(patch) = patch
             && !marked
@@ -444,7 +448,7 @@ fn row_paint(a: &App, focus: Focus, n: usize, patch: Option<usize>, marked: bool
             paint.span_bg = Some(if side == 0 {
                 Color::Rgb(130, 44, 60)
             } else {
-                Color::Rgb(23, 103, 67)
+                Color::Rgb(19, 91, 63)
             });
         }
     }
@@ -1494,6 +1498,40 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn unparsed_code_keeps_diff_colors_on_markers_only() {
+        let review = Review::new(crate::git::Comparison {
+            old: Some("-old".into()),
+            new: Some("+new".into()),
+            patch: "@@ -1 +1 @@\n--old\n++new\n".into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(5, 1)).unwrap();
+        for (n, marker) in [(1, RED), (2, GREEN)] {
+            let line = review.patch.line(n);
+            let frame = terminal
+                .draw(|f| {
+                    let area = f.area();
+                    f.buffer_mut()
+                        .set_style(area, row_style(&review, Focus::Diff, Some(n), line, false));
+                    code(
+                        f,
+                        area,
+                        line,
+                        0,
+                        None,
+                        n,
+                        Paint {
+                            prefix: 1,
+                            ..Paint::default()
+                        },
+                    );
+                })
+                .unwrap();
+            assert_eq!(frame.buffer[(0, 0)].fg, marker);
+            assert!(frame.buffer.content[1..].iter().all(|cell| cell.fg == TEXT));
+        }
     }
 
     #[test]

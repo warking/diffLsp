@@ -5,15 +5,37 @@ use std::{
 };
 
 use ratatui::style::Color;
-use syntect::{easy::HighlightLines, highlighting::Theme, parsing::SyntaxSet};
-use two_face::theme::EmbeddedThemeName;
+use syntect::{
+    easy::HighlightLines,
+    highlighting::{Color as SyntaxColor, StyleModifier, Theme, ThemeItem},
+    parsing::SyntaxSet,
+};
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
-/// Only this theme is deserialized; the rest of the embedded set is dropped.
+
+// Reserve red and green for the diff. Unscoped text and variables stay neutral.
 static THEME: LazyLock<Theme> = LazyLock::new(|| {
-    two_face::theme::extra()
-        .get(EmbeddedThemeName::Base16OceanDark)
-        .clone()
+    let rgb = |r, g, b| SyntaxColor { r, g, b, a: 255 };
+    let mut theme = Theme::default();
+    theme.settings.foreground = Some(rgb(216, 225, 238));
+    theme.scopes = [
+        ("comment", rgb(180, 196, 217)),
+        ("keyword, storage.modifier, storage.type", rgb(224, 196, 255)),
+        ("entity.name.function, variable.function, support.function, entity.name.tag", rgb(156, 218, 255)),
+        ("entity.name.type, entity.name.class, support.type, support.class, storage.type.primitive", rgb(127, 228, 237)),
+        ("constant, variable.other.constant, support.constant", rgb(255, 217, 135)),
+        ("string", rgb(255, 224, 177)),
+    ]
+    .into_iter()
+    .map(|(selector, color)| ThemeItem {
+        scope: selector.parse().expect("valid syntax selector"),
+        style: StyleModifier {
+            foreground: Some(color),
+            ..StyleModifier::default()
+        },
+    })
+    .collect();
+    theme
 });
 
 pub struct Token {
