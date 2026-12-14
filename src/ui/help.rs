@@ -271,6 +271,12 @@ pub(super) fn draw(f: &mut Frame, rect: Rect, scroll: usize, keys: &Keymap) {
         let top = Rect::new(inner.x, rect.y, inner.width - 1, 1);
         f.render_widget(Line::from(progress).fg(TEXT).right_aligned(), top);
     }
+    scrollbar(
+        f,
+        Rect::new(rect.x, inner.y, rect.width, sheet.visible as u16),
+        scroll,
+        sheet.max_scroll(),
+    );
 
     let stride = inner.width / sheet.columns as u16;
     let mut start = 0;
@@ -345,6 +351,19 @@ fn shortcuts_fit_at_minimum_width_and_column_breakpoint() {
         }
         assert!(pages.contains("? Esc q Close"));
     }
+}
+
+#[test]
+fn scrollbar_marks_the_scroll_position() {
+    let keys = Keymap::default();
+    let (width, height) = (42, 11);
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    let mut thumb = |offset| {
+        let frame = terminal.draw(|f| draw(f, f.area(), offset, &keys)).unwrap();
+        (0..height).find(|&y| frame.buffer[(width - 1, y)].symbol() == "█")
+    };
+    let (top, bottom) = (thumb(0), thumb(usize::MAX));
+    assert!(top.is_some() && bottom > top);
 }
 
 #[test]

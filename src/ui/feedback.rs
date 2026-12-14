@@ -36,7 +36,13 @@ pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
             ])
             .areas(inner);
             f.render_widget(Paragraph::new(location.as_str()).fg(GREEN).bg(BAR), loc);
-            editor.draw(f, body);
+            let (first, max) = editor.draw(f, body);
+            scrollbar(
+                f,
+                Rect::new(rect.x, body.y, rect.width, body.height),
+                first,
+                max,
+            );
             f.render_widget("Enter save · ^N newline · Esc cancel".fg(ACCENT), help);
         }
         Panel::List(i) => {
@@ -69,14 +75,12 @@ pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
             // Top-align the selected card, but never scroll past the end of the feed.
             let max = height.saturating_sub(feed.height as usize);
             let scroll = cards[*i].0.start.min(max);
-            if max > 0 {
-                scrollbar(
-                    f,
-                    Rect::new(rect.x, feed.y, rect.width, feed.height),
-                    scroll,
-                    max,
-                );
-            }
+            scrollbar(
+                f,
+                Rect::new(rect.x, feed.y, rect.width, feed.height),
+                scroll,
+                max,
+            );
             let end = scroll + feed.height as usize;
             let mut lines = Vec::with_capacity(feed.height as usize);
             for (j, (range, body)) in cards.into_iter().enumerate() {

@@ -135,6 +135,12 @@ fn files(f: &mut Frame, a: &App, area: Rect) {
             row,
         );
     }
+    scrollbar(
+        f,
+        Rect::new(area.x, inner.y, area.width, inner.height),
+        start,
+        a.files.len().saturating_sub(inner.height as usize),
+    );
 }
 
 #[derive(Default)]
@@ -301,7 +307,8 @@ impl EditorRows {
         Self { rows, caret }
     }
 
-    fn draw(self, f: &mut Frame, area: Rect) {
+    /// Returns the first drawn row and the largest scroll, for a scrollbar.
+    fn draw(self, f: &mut Frame, area: Rect) -> (usize, usize) {
         let Self { rows, caret } = self;
         let first = caret
             .1
@@ -311,6 +318,7 @@ impl EditorRows {
         }
         f.buffer_mut()[(area.x + caret.0 as u16, area.y + (caret.1 - first) as u16)]
             .set_style(CARET);
+        (first, rows.len().saturating_sub(area.height as usize))
     }
 }
 
@@ -837,14 +845,12 @@ fn peek(f: &mut Frame, rect: Rect, p: &crate::navigation::Peek) {
         );
         f.render_widget(Paragraph::new(label).style(selected(i == p.index)), row);
     }
-    if p.items.len() > count {
-        scrollbar(
-            f,
-            Rect::new(rect.x, list.y, rect.width, list.height),
-            start,
-            p.items.len() - count,
-        );
-    }
+    scrollbar(
+        f,
+        Rect::new(rect.x, list.y, rect.width, list.height),
+        start,
+        p.items.len().saturating_sub(count),
+    );
     let hint = " ↑↓ select   Enter open   Esc close";
     f.render_widget(Paragraph::new(hint).fg(ACCENT).bg(BAR), hints);
     if !doc.present || item.line >= doc.len() {
@@ -873,6 +879,12 @@ fn peek(f: &mut Frame, rect: Rect, p: &crate::navigation::Peek) {
             Paint::default(),
         );
     }
+    scrollbar(
+        f,
+        Rect::new(rect.x, preview.y, rect.width, preview.height),
+        first,
+        doc.len().saturating_sub(preview.height as usize),
+    );
 }
 
 /// Footer hints with the first configured key of each action; unbound actions are omitted.
@@ -989,12 +1001,15 @@ fn commit_details(
     for (line, row) in lines.into_iter().skip(scroll).zip(body.rows()) {
         f.render_widget(Paragraph::new(line), row);
     }
-    if max > 0 {
-        scrollbar(f, area.inner(Margin::new(0, 1)), scroll, max);
-    }
+    scrollbar(f, area.inner(Margin::new(0, 1)), scroll, max);
 }
 
+/// Draws on the right column of `area`, normally a panel border, only when
+/// there is something to scroll (`max > 0`).
 fn scrollbar(f: &mut Frame, area: Rect, scroll: usize, max: usize) {
+    if max == 0 {
+        return;
+    }
     let mut state = ScrollbarState::new(max + 1).position(scroll);
     f.render_stateful_widget(
         Scrollbar::new(ScrollbarOrientation::VerticalRight)
@@ -1060,9 +1075,17 @@ fn picker(f: &mut Frame, p: &crate::app::Picker) {
         row.width = row.width.saturating_sub(3);
         field(f, row, p.query());
     }
+    let visible = inner.height.saturating_sub(1);
     let start = p
         .selected
-        .saturating_sub(inner.height.saturating_sub(2) as usize);
+        .saturating_sub(visible.saturating_sub(1) as usize);
+    let total = p.matching().len();
+    scrollbar(
+        f,
+        Rect::new(rect.x, inner.y + 1, rect.width, visible),
+        start,
+        total.saturating_sub(visible as usize),
+    );
     let matches = p.matching().skip(start);
     if matches.len() == 0
         && let Some(row) = rows.next()
@@ -1119,7 +1142,8 @@ fn modal(f: &mut Frame, a: &App, m: &Modal) {
             let rect = popup(f, 74, 6);
             let editor = EditorRows::new(input, rect.width - 2);
             let inner = panel(f, rect, title, true);
-            editor.draw(f, inner);
+            let (first, max) = editor.draw(f, inner);
+            scrollbar(f, rect.inner(Margin::new(0, 1)), first, max);
         }
         Modal::Trust(_) => {
             let rect = popup(f, 74, 6);
@@ -1511,7 +1535,9 @@ mod tests {
             cursor: 3,
         };
         let frame = terminal
-            .draw(|f| EditorRows::new(&input, f.area().width).draw(f, f.area()))
+            .draw(|f| {
+                EditorRows::new(&input, f.area().width).draw(f, f.area());
+            })
             .unwrap();
         assert_eq!(frame.buffer[(0, 1)].bg, ACCENT);
         assert_eq!(frame.buffer[(2, 0)].bg, Color::Reset);
@@ -1612,6 +1638,31 @@ mod tests {
                 ((w - rect.width) / 2, (h - rect.height) / 2)
             );
         }
+    }
+
+    #[test]
+    fn picker_list_shows_its_scroll_position() -> anyhow::Result<()> {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+        let items = (0..40)
+            .map(|i| {
+                (
+                    format!("item-{i}"),
+                    crate::app::Choice::Branch(format!("{i}")),
+                )
+            })
+            .collect();
+        let mut p = crate::app::Picker::new("Symbols", items);
+        let rect = centered(Rect::new(0, 0, 80, 24), 74, 18);
+        let mut thumb = |p: &crate::app::Picker| -> anyhow::Result<_> {
+            let frame = terminal.draw(|f| picker(f, p))?;
+            Ok((rect.y..rect.bottom())
+                .find(|&y| frame.buffer[(rect.right() - 1, y)].symbol() == "█"))
+        };
+        let top = thumb(&p)?;
+        p.selected = 39;
+        let bottom = thumb(&p)?;
+        assert!(top.is_some() && bottom > top);
+        Ok(())
     }
 
     #[test]
