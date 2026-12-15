@@ -13,31 +13,80 @@ use ratatui::{
 mod feedback;
 pub mod help;
 
-const ACCENT: Color = Color::Rgb(114, 211, 235);
-const DIM: Color = Color::Rgb(126, 143, 165);
-const TEXT: Color = Color::Rgb(216, 225, 238);
-const RED: Color = Color::Rgb(255, 144, 150);
-const GREEN: Color = Color::Rgb(126, 222, 165);
-const BAR: Color = Color::Rgb(31, 41, 56);
-const ACTIVE: Color = Color::Rgb(52, 76, 107);
-const HIT: Color = Color::Rgb(122, 85, 30);
-/// Search matches outside semantic ranges.
-const MATCH: Color = Color::Rgb(34, 103, 99);
-/// Bracket pair guides: unobtrusive by default, highlighted for the block holding the cursor.
-const GUIDE: Color = Color::Rgb(52, 62, 78);
-const GUIDE_ACTIVE: Color = Color::Rgb(229, 192, 123);
-/// Background for the bracket matching the one under the cursor.
-const PARTNER: Color = Color::Rgb(70, 84, 108);
+// Cursor's editor colors: the "Default Dark Modern" theme (and the VS Code
+// defaults it inherits) with this machine's `workbench.colorCustomizations`,
+// marked (custom). Each constant names its source key. Translucent colors are
+// composited over what the editor draws beneath them.
+
+const fn rgb(hex: u32) -> Color {
+    let [_, r, g, b] = hex.to_be_bytes();
+    Color::Rgb(r, g, b)
+}
+
+/// `#RRGGBBAA` composited over `#RRGGBB`, as `#RRGGBB`.
+const fn over(base: u32, rgba: u32) -> u32 {
+    let a = rgba & 0xff;
+    let mut out = 0;
+    let mut shift = 0;
+    while shift < 24 {
+        let (top, under) = ((rgba >> (shift + 8)) & 0xff, (base >> shift) & 0xff);
+        out |= ((top * a + under * (255 - a) + 127) / 255) << shift;
+        shift += 8;
+    }
+    out
+}
+
+/// editor.background
+const EDITOR: u32 = 0x1F1F1F;
+const BACKGROUND: Color = rgb(EDITOR);
+/// editor.foreground
+const TEXT: Color = rgb(0xCCCCCC);
+/// descriptionForeground
+const DIM: Color = rgb(0x9D9D9D);
+/// focusBorder and editorCursor.foreground (custom)
+const ACCENT: Color = rgb(0x95FF00);
+/// editorGroup.border (custom)
+const BORDER: Color = rgb(0x286AE6);
+/// editorGutter.deletedBackground
+const RED: Color = rgb(0xF85149);
+/// editorGutter.addedBackground
+const GREEN: Color = rgb(0x2EA043);
+/// titleBar.activeBackground, panel.background
+const BAR: Color = rgb(0x181818);
+/// list.activeSelectionBackground
+const ACTIVE: Color = rgb(0x04395E);
+/// editorLineNumber.foreground (custom)
+const LINE_NUMBER: Color = rgb(0x4F4F4F);
+/// editorLineNumber.activeForeground (custom)
+const LINE_NUMBER_ACTIVE: Color = rgb(0x00E481);
+/// Semantic ranges: editor.wordHighlightBackground (custom)
+const HIT: Color = rgb(over(EDITOR, 0x60FEC43B));
+/// Overview-ruler marks for semantic ranges: editorOverviewRuler.wordHighlightForeground
+const HIT_MARK: Color = rgb(over(EDITOR, 0xA0A0A0CC));
+/// Marked rows: editor.selectionBackground (custom)
+const SELECTION: Color = rgb(0x9B5F05);
+/// Search matches outside semantic ranges: editor.findMatchHighlightBackground
+const MATCH: Color = rgb(over(EDITOR, 0xEA5C0055));
+/// Bracket pair guides: editorIndentGuide.background1, and
+/// editorBracketHighlight.foreground1 for the block holding the cursor.
+const GUIDE: Color = rgb(0x404040);
+const GUIDE_ACTIVE: Color = rgb(0xFFD700);
+/// Background for the bracket matching the one under the cursor: editorBracketMatch.border (custom)
+const PARTNER: Color = rgb(0x06B449);
+/// scrollbarSlider.background (custom), opaque
+const SCROLL_THUMB: Color = rgb(0x7DEC32);
+/// diffEditor.insertedLineBackground / removedLineBackground (custom)
+const INSERTED_LINE: u32 = over(EDITOR, 0x3871873D);
+const REMOVED_LINE: u32 = over(EDITOR, 0x8D2F3C3A);
+/// diffEditor.insertedTextBackground / removedTextBackground (custom), over the line
+const INSERTED_TEXT: Color = rgb(over(INSERTED_LINE, 0x308207C2));
+const REMOVED_TEXT: Color = rgb(over(REMOVED_LINE, 0xF44545AB));
 const CARET: Style = Style::new().bg(ACCENT).fg(Color::Black);
 
 fn panel(f: &mut Frame, area: Rect, title: &str, active: bool) -> Rect {
     let block = Block::bordered()
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(if active {
-            ACCENT
-        } else {
-            Color::Rgb(66, 82, 103)
-        })
+        .border_style(if active { ACCENT } else { BORDER })
         .title(
             format!(" {title} ")
                 .fg(if active { ACCENT } else { TEXT })
@@ -205,7 +254,7 @@ fn code(
                     paint.tokens = &paint.tokens[1..];
                 }
                 if let Some(token) = paint.tokens.first() {
-                    style = style.fg(token.color);
+                    style = style.fg(token.color).add_modifier(token.modifier);
                 }
                 while paint.spans.first().is_some_and(|span| span.end <= byte) {
                     paint.spans = &paint.spans[1..];
@@ -372,7 +421,7 @@ fn minimap(
         } else {
             f.buffer_mut()[(inner.right(), row)]
                 .set_char('┃')
-                .set_fg(Color::Rgb(255, 191, 89));
+                .set_fg(HIT_MARK);
         }
     }
     let cell = &mut f.buffer_mut()[(inner.right(), cursor)];
@@ -406,9 +455,9 @@ fn row_style(
     if focus == Focus::Diff {
         let mut style = if review.rows[n].change {
             if line.starts_with('+') {
-                style.bg(Color::Rgb(21, 51, 43))
+                style.bg(rgb(INSERTED_LINE))
             } else {
-                style.bg(Color::Rgb(61, 32, 42))
+                style.bg(rgb(REMOVED_LINE))
             }
         } else if line.starts_with("@@") {
             style.fg(ACCENT)
@@ -418,15 +467,15 @@ fn row_style(
             style
         };
         if marked {
-            style = style.bg(HIT);
+            style = style.bg(SELECTION);
         }
         style
     } else if !review.rows[n].change {
         style
     } else if focus == Focus::Old {
-        style.bg(Color::Rgb(52, 28, 38))
+        style.bg(rgb(REMOVED_LINE))
     } else {
-        style.bg(Color::Rgb(20, 44, 38))
+        style.bg(rgb(INSERTED_LINE))
     }
 }
 
@@ -452,9 +501,9 @@ fn row_paint(a: &App, focus: Focus, n: usize, patch: Option<usize>, marked: bool
         {
             paint.spans = review.changed_spans(side, patch);
             paint.span_bg = Some(if side == 0 {
-                Color::Rgb(130, 44, 60)
+                REMOVED_TEXT
             } else {
-                Color::Rgb(19, 91, 63)
+                INSERTED_TEXT
             });
         }
     }
@@ -535,7 +584,14 @@ impl<'a> Viewport<'a> {
     ) {
         if self.gutter > 0 {
             let number = format!("{:>w$} ", n + 1, w = self.gutter as usize - 1);
-            f.render_widget(number.fg(if current { ACCENT } else { DIM }), row);
+            f.render_widget(
+                number.fg(if current {
+                    LINE_NUMBER_ACTIVE
+                } else {
+                    LINE_NUMBER
+                }),
+                row,
+            );
             row.x += self.gutter.min(row.width);
             row.width = row.width.saturating_sub(self.gutter);
         }
@@ -612,7 +668,7 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
             style = highlight_line(style, a.current_line, active);
         }
         if marked.as_ref().is_some_and(|r| r.contains(&n)) {
-            style = style.bg(HIT);
+            style = style.bg(SELECTION);
         }
         f.buffer_mut().set_style(rect, style);
         viewport.draw_row(
@@ -669,7 +725,7 @@ fn decorate(
         && x < rect.width as usize
     {
         f.buffer_mut()[(rect.x + x as u16, rect.y)]
-            .set_style(Style::new().bg(PARTNER).fg(Color::White).bold());
+            .set_style(Style::new().bg(PARTNER).fg(Color::Black).bold());
     }
 }
 
@@ -885,7 +941,11 @@ fn peek(f: &mut Frame, rect: Rect, p: &crate::navigation::Peek) {
         let bg = if target { BAR } else { Color::Reset };
         f.buffer_mut().set_style(row, Style::new().fg(TEXT).bg(bg));
         f.render_widget(
-            format!(" {:>5}  ", n + 1).fg(if target { GREEN } else { DIM }),
+            format!(" {:>5}  ", n + 1).fg(if target {
+                LINE_NUMBER_ACTIVE
+            } else {
+                LINE_NUMBER
+            }),
             row,
         );
         row.x += 8.min(row.width);
@@ -946,13 +1006,13 @@ fn prompt(f: &mut Frame, title: &str, input: &Input) {
     }
 }
 
-/// Sidebar and preview colour of a git status letter.
+/// Sidebar and preview colour of a git status letter: gitDecoration.*ResourceForeground.
 fn status_color(status: char) -> Color {
     match status {
-        'D' => RED,
-        'A' | '?' => GREEN,
-        'R' | 'C' => ACCENT,
-        _ => Color::Yellow,
+        'D' => rgb(0xC74E39),
+        'A' => rgb(0x81B88B),
+        '?' | 'R' | 'C' => rgb(0x73C991),
+        _ => rgb(0xE2C08D),
     }
 }
 
@@ -1037,8 +1097,8 @@ fn scrollbar(f: &mut Frame, area: Rect, scroll: usize, max: usize) {
             .begin_symbol(None)
             .end_symbol(None)
             .track_symbol(Some("│"))
-            .track_style(Style::new().fg(Color::Rgb(66, 82, 103)))
-            .thumb_style(Style::new().fg(ACCENT)),
+            .track_style(Style::new().fg(GUIDE))
+            .thumb_style(Style::new().fg(SCROLL_THUMB)),
         area,
         &mut state,
     );
@@ -1289,7 +1349,21 @@ fn view_spans(keys: &crate::config::Keymap, active: Option<Action>) -> Vec<Span<
     spans
 }
 
+/// Draws the app on the editor background: cells left at the terminal's
+/// default colors (including cleared popups) take the editor's.
 pub fn draw(f: &mut Frame, a: &App) {
+    draw_app(f, a);
+    for cell in &mut f.buffer_mut().content {
+        if cell.bg == Color::Reset {
+            cell.bg = BACKGROUND;
+        }
+        if cell.fg == Color::Reset {
+            cell.fg = TEXT;
+        }
+    }
+}
+
+fn draw_app(f: &mut Frame, a: &App) {
     let area = f.area();
     if area.width < 42 || area.height < 11 {
         let quit = a.keys.labels(Action::Quit).first();

@@ -13,6 +13,7 @@ Git and language servers run as external processes; diffLsp is a single native R
 - **Navigation** — in-file search, go to line, next/previous occurrence of the highlighted symbol, and a minimap on the pane border showing the cursor and every occurrence.
 - **Review comments** — comment on a line or range, edit or delete comments, browse them with their quoted code in one list, and copy them all as Markdown for an AI agent.
 - **Configurable keys** — rebind any action in `~/.config/diffLsp/config.toml`.
+- **Cursor colors** — syntax and editor colors follow Cursor's *Default Dark Modern* theme (`themes/cursor-dark-modern.json`), drawn on its `#1F1F1F` editor background.
 
 ## Install
 

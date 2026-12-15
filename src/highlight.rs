@@ -4,43 +4,75 @@ use std::{
     thread,
 };
 
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier};
+use serde_json::Value;
 use syntect::{
     easy::HighlightLines,
-    highlighting::{Color as SyntaxColor, StyleModifier, Theme, ThemeItem},
+    highlighting::{Color as SyntaxColor, FontStyle, StyleModifier, Theme, ThemeItem},
     parsing::SyntaxSet,
 };
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 
-// Reserve red and green for the diff. Unscoped text and variables stay neutral.
+/// `#RRGGBB` (any alpha suffix is ignored).
+fn hex(text: &str) -> SyntaxColor {
+    let rgb = text
+        .strip_prefix('#')
+        .and_then(|digits| u32::from_str_radix(digits.get(..6)?, 16).ok())
+        .expect("theme colors are #RRGGBB");
+    let [_, r, g, b] = rgb.to_be_bytes();
+    SyntaxColor { r, g, b, a: 255 }
+}
+
+/// Cursor's "Default Dark Modern" token colors: the rules of `dark_vs.json`
+/// then `dark_plus.json` from Cursor's theme-defaults extension, in include
+/// order so later rules win ties as they do in the editor.
 static THEME: LazyLock<Theme> = LazyLock::new(|| {
-    let rgb = |r, g, b| SyntaxColor { r, g, b, a: 255 };
+    let json: Value = serde_json::from_str(include_str!("../themes/cursor-dark-modern.json"))
+        .expect("valid theme JSON");
     let mut theme = Theme::default();
-    theme.settings.foreground = Some(rgb(216, 225, 238));
-    theme.scopes = [
-        ("comment", rgb(180, 196, 217)),
-        ("keyword, storage.modifier, storage.type", rgb(224, 196, 255)),
-        ("entity.name.function, variable.function, support.function, entity.name.tag", rgb(156, 218, 255)),
-        ("entity.name.type, entity.name.class, support.type, support.class, storage.type.primitive", rgb(127, 228, 237)),
-        ("constant, variable.other.constant, support.constant", rgb(255, 217, 135)),
-        ("string", rgb(255, 224, 177)),
-    ]
-    .into_iter()
-    .map(|(selector, color)| ThemeItem {
-        scope: selector.parse().expect("valid syntax selector"),
-        style: StyleModifier {
-            foreground: Some(color),
-            ..StyleModifier::default()
-        },
-    })
-    .collect();
+    theme.settings.foreground = json["foreground"].as_str().map(hex);
+    theme.scopes = json["tokenColors"]
+        .as_array()
+        .expect("theme has tokenColors")
+        .iter()
+        .map(|rule| {
+            let scope = match &rule["scope"] {
+                Value::Array(scopes) => scopes
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                scope => scope.as_str().expect("scope is a string").to_owned(),
+            };
+            let settings = &rule["settings"];
+            let font_style = settings["fontStyle"].as_str().map(|styles| {
+                styles
+                    .split_whitespace()
+                    .fold(FontStyle::empty(), |font, style| match style {
+                        "bold" => font | FontStyle::BOLD,
+                        "italic" => font | FontStyle::ITALIC,
+                        "underline" => font | FontStyle::UNDERLINE,
+                        _ => font,
+                    })
+            });
+            ThemeItem {
+                scope: scope.parse().expect("valid syntax selector"),
+                style: StyleModifier {
+                    foreground: settings["foreground"].as_str().map(hex),
+                    font_style,
+                    ..StyleModifier::default()
+                },
+            }
+        })
+        .collect();
     theme
 });
 
 pub struct Token {
     pub end: usize,
     pub color: Color,
+    pub modifier: Modifier,
 }
 
 type Batch = Vec<Vec<Token>>;
@@ -66,12 +98,25 @@ fn line_tokens(parser: &mut HighlightLines<'_>, line: &str) -> Vec<Token> {
             end += part.len();
             let fg = style.foreground;
             let color = Color::Rgb(fg.r, fg.g, fg.b);
+            let modifier = [
+                (FontStyle::BOLD, Modifier::BOLD),
+                (FontStyle::ITALIC, Modifier::ITALIC),
+                (FontStyle::UNDERLINE, Modifier::UNDERLINED),
+            ]
+            .into_iter()
+            .filter(|(font, _)| style.font_style.contains(*font))
+            .fold(Modifier::empty(), |all, (_, modifier)| all | modifier);
             if let Some(last) = tokens.last_mut()
                 && last.color == color
+                && last.modifier == modifier
             {
                 last.end = end;
             } else {
-                tokens.push(Token { end, color });
+                tokens.push(Token {
+                    end,
+                    color,
+                    modifier,
+                });
             }
         }
     }
@@ -156,5 +201,18 @@ mod tests {
             .flatten()
             .collect();
         assert_ne!(syntax.tokens(1)[0].color, syntax.tokens(3)[0].color);
+    }
+
+    #[test]
+    fn rust_tokens_use_cursor_dark_modern_colors() {
+        let line = &snippet("a.rs", "// note\nfn main() {}\n");
+        let rgb = |hex: u32| {
+            let [_, r, g, b] = hex.to_be_bytes();
+            Color::Rgb(r, g, b)
+        };
+        assert_eq!(line[0][0].color, rgb(0x6A9955), "comment");
+        assert_eq!(line[1][0].color, rgb(0x569CD6), "`fn` storage");
+        let main = line[1].iter().find(|t| t.end > 3).unwrap();
+        assert_eq!(main.color, rgb(0xDCDCAA), "function name");
     }
 }
