@@ -65,6 +65,7 @@ fn write_message(output: &mut impl Write, message: &Value, lines: bool) -> Resul
 }
 
 pub(super) struct Server {
+    pub timeout: Duration,
     child: Child,
     protocol: Protocol,
     incoming: Receiver<Event>,
@@ -77,6 +78,7 @@ impl Server {
         protocol: Protocol,
         events: SyncSender<Event>,
         incoming: Receiver<Event>,
+        timeout: Duration,
     ) -> Result<Self> {
         #[cfg(unix)]
         {
@@ -92,6 +94,7 @@ impl Server {
         let (outgoing, messages) = mpsc::sync_channel(32);
         let tsserver = matches!(protocol, Protocol::TsServer);
         let mut server = Self {
+            timeout,
             child,
             protocol,
             incoming,

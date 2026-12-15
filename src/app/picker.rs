@@ -1,7 +1,7 @@
 //! Shared filtering and keyboard handling for file, revision and symbol pickers.
-use super::{Input, Mod};
-use crate::{git::Commit, lsp::Symbol};
-use crossterm::event::{KeyCode, KeyCode::*, KeyEvent};
+use super::{Action, Input, Keymap};
+use crate::{config::Context, git::Commit, lsp::Symbol};
+use crossterm::event::{KeyCode::Enter, KeyEvent};
 use std::cell::Cell;
 
 pub enum Choice {
@@ -280,13 +280,18 @@ impl Picker {
     }
 
     /// Returns the original item index on confirmation, not its filtered position.
-    pub(super) fn key(&mut self, event: &KeyEvent) -> Option<usize> {
+    pub(super) fn key(&mut self, event: &KeyEvent, keys: &Keymap) -> Option<usize> {
+        if event.code == Enter {
+            return self.matching().nth(self.selected);
+        }
         let before = self.selected;
         let shown = self.details.shown.get();
-        match event.code {
-            Tab | BackTab if shown => self.details.focused = !self.details.focused,
-            Tab | BackTab => {
-                let reverse = event.code == BackTab || event.modifiers.contains(Mod::SHIFT);
+        match keys.action(Context::Picker, event) {
+            Some(Action::PickerNextTab | Action::PickerPrevTab) if shown => {
+                self.details.focused = !self.details.focused
+            }
+            Some(tab @ (Action::PickerNextTab | Action::PickerPrevTab)) => {
+                let reverse = tab == Action::PickerPrevTab;
                 if let Some(filter) = self.branch_filter {
                     self.branch_filter = Some(filter.cycle(reverse));
                 } else if let Some(symbols) = &mut self.symbols {
@@ -296,16 +301,21 @@ impl Picker {
                 }
                 self.refilter();
             }
-            Right if shown && self.query.cursor == self.query.text.len() => {
+            Some(Action::PickerDetails)
+                if shown
+                    && (event.code != crossterm::event::KeyCode::Right
+                        || self.query.cursor == self.query.text.len()) =>
+            {
                 self.details.focused = true;
             }
-            Left if self.details.focused => self.details.focused = false,
-            Up | Down | PageUp | PageDown | Home | End if shown && self.details.focused => {
-                self.details.scroll(event.code);
+            Some(Action::PickerList) if shown && self.details.focused => {
+                self.details.focused = false
             }
-            Up => self.selected = self.selected.saturating_sub(1),
-            Down if self.selected + 1 < self.matching().len() => self.selected += 1,
-            Enter => return self.matching().nth(self.selected),
+            Some(action) if shown && self.details.focused => self.details.scroll(action),
+            Some(Action::PickerUp) => self.selected = self.selected.saturating_sub(1),
+            Some(Action::PickerDown) if self.selected + 1 < self.matching().len() => {
+                self.selected += 1
+            }
             _ => {
                 let len = self.query.text.len();
                 if self.query.key(event) && self.query.text.len() != len {
@@ -331,16 +341,16 @@ pub struct Details {
 }
 
 impl Details {
-    fn scroll(&mut self, key: KeyCode) {
+    fn scroll(&mut self, action: Action) {
         let (max, page) = self.extent.get();
         let page = page.max(1);
-        self.scroll = match key {
-            Up => self.scroll.saturating_sub(1),
-            Down => self.scroll + 1,
-            PageUp => self.scroll.saturating_sub(page),
-            PageDown => self.scroll + page,
-            Home => 0,
-            End => max,
+        self.scroll = match action {
+            Action::PickerUp => self.scroll.saturating_sub(1),
+            Action::PickerDown => self.scroll + 1,
+            Action::PickerPageUp => self.scroll.saturating_sub(page),
+            Action::PickerPageDown => self.scroll + page,
+            Action::PickerFirst => 0,
+            Action::PickerLast => max,
             _ => self.scroll,
         }
         .min(max);
@@ -350,6 +360,36 @@ impl Details {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode::*, KeyModifiers as Mod};
+
+    #[test]
+    fn remapped_picker_commands_preserve_typing_and_caret_movement() {
+        let keys = crate::config::Config::parse(
+            "[keys]\npicker_down = 'ctrl+n'\npicker_next_tab = []\npicker_last = 'F3'",
+        )
+        .unwrap()
+        .keys;
+        let mut picker = Picker::new(
+            "Files",
+            vec![
+                ("ja".into(), Choice::File(0)),
+                ("jb".into(), Choice::File(1)),
+            ],
+        );
+        picker.details.shown.set(true);
+        picker.details.extent.set((10, 4));
+        for code in [Char('j'), Down, Tab, Left, Right] {
+            picker.key(&code.into(), &keys);
+        }
+        assert_eq!(picker.query.text, "j");
+        assert!(!picker.details.focused);
+        assert_eq!(picker.selected, 0);
+        picker.key(&KeyEvent::new(Char('n'), Mod::CONTROL), &keys);
+        assert_eq!(picker.selected, 1);
+        picker.key(&Right.into(), &keys);
+        picker.key(&F(3).into(), &keys);
+        assert_eq!(picker.details.scroll, 10);
+    }
 
     #[test]
     fn filtering_resets_scrolled_details_even_at_the_same_list_position() {
@@ -360,20 +400,21 @@ mod tests {
                 ("Beta".into(), Choice::File(1)),
             ],
         );
-        let key = |code| KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+        let keys = Keymap::default();
+        let key = |code| KeyEvent::new(code, Mod::NONE);
         picker.details.shown.set(true);
         picker.details.extent.set((10, 4));
-        picker.key(&key(Tab));
-        picker.key(&key(End));
+        picker.key(&key(Tab), &keys);
+        picker.key(&key(End), &keys);
         picker.paste("b\n");
         assert!(!picker.details.focused);
         assert_eq!(picker.details.scroll, 0);
-        assert_eq!(picker.key(&key(Enter)), Some(1));
-        picker.key(&key(Char('x')));
-        assert_eq!(picker.key(&key(Enter)), None);
-        picker.key(&key(Backspace));
-        picker.key(&key(Backspace));
-        assert_eq!(picker.key(&key(Enter)), Some(0));
+        assert_eq!(picker.key(&key(Enter), &keys), Some(1));
+        picker.key(&key(Char('x')), &keys);
+        assert_eq!(picker.key(&key(Enter), &keys), None);
+        picker.key(&key(Backspace), &keys);
+        picker.key(&key(Backspace), &keys);
+        assert_eq!(picker.key(&key(Enter), &keys), Some(0));
     }
 
     #[test]
@@ -387,23 +428,24 @@ mod tests {
             ],
             BranchFilter::Both,
         );
+        let keys = Keymap::default();
         let key = |code| KeyEvent::new(code, Mod::NONE);
         assert!(picker.matching().eq(0..4));
-        picker.key(&key(Down));
-        picker.key(&key(Tab));
+        picker.key(&key(Down), &keys);
+        picker.key(&key(Tab), &keys);
         assert!(picker.matching().eq([0, 1]));
-        assert_eq!(picker.key(&key(Enter)), Some(0));
+        assert_eq!(picker.key(&key(Enter), &keys), Some(0));
         picker.paste("MAIN");
-        assert_eq!(picker.key(&key(Enter)), Some(1));
-        picker.key(&key(Tab));
+        assert_eq!(picker.key(&key(Enter), &keys), Some(1));
+        picker.key(&key(Tab), &keys);
         assert!(picker.matching().eq([2]));
-        assert_eq!(picker.key(&key(Enter)), Some(2));
-        picker.key(&key(Tab));
+        assert_eq!(picker.key(&key(Enter), &keys), Some(2));
+        picker.key(&key(Tab), &keys);
         assert!(picker.matching().eq([1, 2]));
-        picker.key(&key(BackTab));
+        picker.key(&key(BackTab), &keys);
         assert!(picker.matching().eq([2]));
         picker.paste("x");
-        assert_eq!(picker.key(&key(Enter)), None);
+        assert_eq!(picker.key(&key(Enter), &keys), None);
     }
 
     #[test]
@@ -426,6 +468,7 @@ mod tests {
             ],
             SymbolOrder::Name,
         );
+        let keys = Keymap::default();
         let key = |code| KeyEvent::new(code, Mod::NONE);
         let positions = |p: &Picker| {
             p.matching()
@@ -439,22 +482,22 @@ mod tests {
             positions(&picker),
             [(3, 10), (2, 0), (1, 0), (3, 2), (9, 8), (7, 0)]
         );
-        picker.key(&key(Tab));
+        picker.key(&key(Tab), &keys);
         assert_eq!(
             positions(&picker),
             [(1, 0), (2, 0), (3, 2), (3, 10), (7, 0), (9, 8)]
         );
-        picker.key(&key(Tab));
+        picker.key(&key(Tab), &keys);
         assert_eq!(
             positions(&picker),
             [(7, 0), (1, 0), (3, 2), (3, 10), (9, 8), (2, 0)]
         );
         picker.paste("RUN");
-        picker.key(&key(Tab));
-        picker.key(&key(BackTab));
+        picker.key(&key(Tab), &keys);
+        picker.key(&key(BackTab), &keys);
         assert_eq!(positions(&picker), [(3, 2), (9, 8)]);
-        picker.key(&key(Down));
-        let i = picker.key(&key(Enter)).unwrap();
+        picker.key(&key(Down), &keys);
+        let i = picker.key(&key(Enter), &keys).unwrap();
         assert!(matches!(picker.items[i].1, Choice::Jump(0, 9, 8)));
     }
 
@@ -466,9 +509,19 @@ mod tests {
             details.scroll(key);
             details.scroll
         };
-        assert_eq!(at(Up), 0);
-        assert_eq!([at(Down), at(Down), at(PageDown)], [1, 2, 6]);
-        assert_eq!([at(PageDown), at(PageDown), at(Down)], [10, 10, 10]);
-        assert_eq!([at(PageUp), at(Home), at(End)], [6, 0, 10]);
+        use Action::*;
+        assert_eq!(at(PickerUp), 0);
+        assert_eq!(
+            [at(PickerDown), at(PickerDown), at(PickerPageDown)],
+            [1, 2, 6]
+        );
+        assert_eq!(
+            [at(PickerPageDown), at(PickerPageDown), at(PickerDown)],
+            [10, 10, 10]
+        );
+        assert_eq!(
+            [at(PickerPageUp), at(PickerFirst), at(PickerLast)],
+            [6, 0, 10]
+        );
     }
 }

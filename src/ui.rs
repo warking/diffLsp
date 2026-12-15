@@ -1,10 +1,11 @@
 use crate::text::{self, width};
 use crate::{
     app::{App, Input, Modal},
-    config::{Action, CurrentLine, LineStyle, SymbolHighlight},
+    config::Action,
     git::Mode,
     lsp::Range,
     review::{Focus, Review},
+    theme::{CurrentLine, LineStyle, SymbolHighlight, active as active_theme, palette},
 };
 use ratatui::{
     prelude::*,
@@ -13,86 +14,25 @@ use ratatui::{
 mod feedback;
 pub mod help;
 
-// Cursor's editor colors: the "Default Dark Modern" theme (and the VS Code
-// defaults it inherits) with this machine's `workbench.colorCustomizations`,
-// marked (custom). Each constant names its source key. Translucent colors are
-// composited over what the editor draws beneath them.
-
-const fn rgb(hex: u32) -> Color {
-    let [_, r, g, b] = hex.to_be_bytes();
-    Color::Rgb(r, g, b)
+fn caret_style() -> Style {
+    Style::new().bg(palette().accent).fg(palette().contrast)
 }
-
-/// `#RRGGBBAA` composited over `#RRGGBB`, as `#RRGGBB`.
-const fn over(base: u32, rgba: u32) -> u32 {
-    let a = rgba & 0xff;
-    let mut out = 0;
-    let mut shift = 0;
-    while shift < 24 {
-        let (top, under) = ((rgba >> (shift + 8)) & 0xff, (base >> shift) & 0xff);
-        out |= ((top * a + under * (255 - a) + 127) / 255) << shift;
-        shift += 8;
-    }
-    out
-}
-
-/// editor.background
-const EDITOR: u32 = 0x1F1F1F;
-const BACKGROUND: Color = rgb(EDITOR);
-/// editor.foreground
-const TEXT: Color = rgb(0xCCCCCC);
-/// descriptionForeground
-const DIM: Color = rgb(0x9D9D9D);
-/// focusBorder and editorCursor.foreground (custom)
-const ACCENT: Color = rgb(0x95FF00);
-/// editorGroup.border (custom)
-const BORDER: Color = rgb(0x286AE6);
-/// editorGutter.deletedBackground
-const RED: Color = rgb(0xF85149);
-/// editorGutter.addedBackground
-const GREEN: Color = rgb(0x2EA043);
-/// titleBar.activeBackground, panel.background
-const BAR: Color = rgb(0x181818);
-/// list.activeSelectionBackground
-const ACTIVE: Color = rgb(0x04395E);
-/// editorLineNumber.foreground (custom)
-const LINE_NUMBER: Color = rgb(0x4F4F4F);
-/// editorLineNumber.activeForeground (custom)
-const LINE_NUMBER_ACTIVE: Color = rgb(0x00E481);
-/// Symbol occurrences: editor.wordHighlightBackground (custom), the one under
-/// the cursor at twice its opacity, boxed in editor.wordHighlightBorder (custom).
-const HIT: Color = rgb(over(EDITOR, 0x60FEC43B));
-const HIT_CURRENT: Color = rgb(over(EDITOR, 0x60FEC480));
-const HIT_BORDER: Color = rgb(0xFFFFFF);
-/// Overview-ruler marks for occurrences: editor.wordHighlightBackground (custom), opaque
-const HIT_MARK: Color = rgb(0x60FEC4);
-/// Marked rows: editor.selectionBackground (custom)
-const SELECTION: Color = rgb(0x9B5F05);
-/// Search matches outside semantic ranges: editor.findMatchHighlightBackground
-const MATCH: Color = rgb(over(EDITOR, 0xEA5C0055));
-/// Bracket pair guides: editorIndentGuide.background1, and
-/// editorBracketHighlight.foreground1 for the block holding the cursor.
-const GUIDE: Color = rgb(0x404040);
-const GUIDE_ACTIVE: Color = rgb(0xFFD700);
-/// Background for the bracket matching the one under the cursor: editorBracketMatch.border (custom)
-const PARTNER: Color = rgb(0x06B449);
-/// scrollbarSlider.background (custom), opaque
-const SCROLL_THUMB: Color = rgb(0x7DEC32);
-/// diffEditor.insertedLineBackground / removedLineBackground (custom)
-const INSERTED_LINE: u32 = over(EDITOR, 0x3871873D);
-const REMOVED_LINE: u32 = over(EDITOR, 0x8D2F3C3A);
-/// diffEditor.insertedTextBackground / removedTextBackground (custom), over the line
-const INSERTED_TEXT: Color = rgb(over(INSERTED_LINE, 0x308207C2));
-const REMOVED_TEXT: Color = rgb(over(REMOVED_LINE, 0xF44545AB));
-const CARET: Style = Style::new().bg(ACCENT).fg(Color::Black);
 
 fn panel(f: &mut Frame, area: Rect, title: &str, active: bool) -> Rect {
     let block = Block::bordered()
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(if active { ACCENT } else { BORDER })
+        .border_style(if active {
+            palette().accent
+        } else {
+            palette().border
+        })
         .title(
             format!(" {title} ")
-                .fg(if active { ACCENT } else { TEXT })
+                .fg(if active {
+                    palette().accent
+                } else {
+                    palette().text
+                })
                 .bold(),
         );
     let inner = block.inner(area);
@@ -160,9 +100,12 @@ fn hscroll(caret: usize, visible: u16, margin: u16) -> usize {
 
 fn selected(on: bool) -> Style {
     if on {
-        Style::new().bg(ACTIVE).fg(Color::White).bold()
+        Style::new()
+            .bg(palette().active)
+            .fg(palette().bright)
+            .bold()
     } else {
-        Style::new().fg(TEXT)
+        Style::new().fg(palette().text)
     }
 }
 fn files(f: &mut Frame, a: &App, area: Rect) {
@@ -181,7 +124,10 @@ fn files(f: &mut Frame, a: &App, area: Rect) {
         if let Some(h) = heading.filter(|&h| r == h) {
             let label = format!(" Untracked · {} ", a.files.len() - h);
             let rule = "─".repeat((row.width as usize).saturating_sub(label.chars().count()));
-            f.render_widget(Line::from(vec![label.fg(DIM), rule.fg(GUIDE)]), row);
+            f.render_widget(
+                Line::from(vec![label.fg(palette().dim), rule.fg(palette().guide)]),
+                row,
+            );
             continue;
         }
         let i = r - usize::from(heading.is_some_and(|h| r > h));
@@ -201,37 +147,17 @@ fn files(f: &mut Frame, a: &App, area: Rect) {
     );
 }
 
-/// How symbol occurrences are drawn: `[symbol_highlight]` over the theme.
-#[derive(Clone, Copy)]
-struct Occurrences {
-    fill: Color,
-    current: Color,
-    border: Color,
-    boxed: bool,
-}
-
-impl Default for Occurrences {
-    fn default() -> Self {
-        Self::new(SymbolHighlight::default())
-    }
-}
-
-impl Occurrences {
-    fn new(config: SymbolHighlight) -> Self {
-        Self {
-            fill: config.background.unwrap_or(HIT),
-            current: config.current_background.unwrap_or(HIT_CURRENT),
-            border: config.border.unwrap_or(HIT_BORDER),
-            boxed: config.boxed,
-        }
-    }
-
+impl SymbolHighlight {
     /// A filled cell with bold text in the border color, which terminals
     /// also draw the overline in, between lines above and below (a terminal
     /// cell has no room for sides). Writes get a double line below.
     fn style(self, current: bool, write: bool) -> Style {
         let mut style = Style::new()
-            .bg(if current { self.current } else { self.fill })
+            .bg(if current {
+                self.current_background
+            } else {
+                self.background
+            })
             .fg(self.border)
             .bold();
         if self.boxed || write {
@@ -266,7 +192,6 @@ struct Paint<'a> {
     ranges: &'a [Range],
     row: usize,
     current: Option<Range>,
-    occurrences: Occurrences,
     search: &'a str,
 }
 
@@ -297,7 +222,7 @@ fn code(
                     cell.set_symbol(&symbol);
                 }
                 if Some(i) == cursor {
-                    cell.set_style(CARET);
+                    cell.set_style(caret_style());
                 }
             }
             unit += c.len_utf16();
@@ -326,9 +251,9 @@ fn code(
                     style = style.bg(bg);
                 }
             } else if c == '+' {
-                style = style.fg(GREEN);
+                style = style.fg(palette().added);
             } else if c == '-' {
-                style = style.fg(RED);
+                style = style.fg(palette().removed);
             }
             let mut hit = None;
             if let Some(unit) = unit.checked_sub(paint.prefix) {
@@ -340,7 +265,7 @@ fn code(
             }
             if let Some(range) = hit {
                 let current = paint.current == Some(range);
-                style = style.patch(paint.occurrences.style(current, range.write));
+                style = style.patch(active_theme().symbol_highlight.style(current, range.write));
             }
             let hit = hit.is_some();
             if !paint.search.is_empty() {
@@ -353,7 +278,7 @@ fn code(
                 if matches.peek().is_some_and(|(at, _)| *at <= offset) {
                     style = style.underlined();
                     if !hit {
-                        style = style.bg(MATCH).fg(Color::White);
+                        style = style.bg(palette().search_match).fg(palette().bright);
                     }
                 }
             }
@@ -369,7 +294,7 @@ fn code(
                 }
             }
             if Some(i) == cursor {
-                style = style.patch(CARET);
+                style = style.patch(caret_style());
             }
             let pos = (area.x + (x - scroll) as u16, area.y);
             let cell = &mut buf[pos];
@@ -384,7 +309,7 @@ fn code(
     }
     // A caret past the last char (or on an empty line) takes the next free cell.
     if cursor.is_some_and(|cursor| cursor >= chars) && x >= scroll && x < right {
-        buf[(area.x + (x - scroll) as u16, area.y)].set_style(CARET);
+        buf[(area.x + (x - scroll) as u16, area.y)].set_style(caret_style());
     }
 }
 
@@ -443,10 +368,10 @@ impl EditorRows {
             .1
             .saturating_sub(area.height.saturating_sub(1) as usize);
         for (line, row) in rows.iter().skip(first).zip(area.rows()) {
-            f.render_widget(line.as_str().fg(TEXT), row);
+            f.render_widget(line.as_str().fg(palette().text), row);
         }
         f.buffer_mut()[(area.x + caret.0 as u16, area.y + (caret.1 - first) as u16)]
-            .set_style(CARET);
+            .set_style(caret_style());
         (first, rows.len().saturating_sub(area.height as usize))
     }
 }
@@ -481,11 +406,15 @@ fn minimap(
         } else {
             f.buffer_mut()[(inner.right(), row)]
                 .set_char('┃')
-                .set_fg(HIT_MARK);
+                .set_fg(active_theme().symbol_highlight.mark);
         }
     }
     let cell = &mut f.buffer_mut()[(inner.right(), cursor)];
-    cell.set_char('◀').set_fg(if active { ACCENT } else { DIM });
+    cell.set_char('◀').set_fg(if active {
+        palette().accent
+    } else {
+        palette().dim
+    });
     if overlap {
         cell.set_bg(fill);
     }
@@ -493,10 +422,20 @@ fn minimap(
 
 fn highlight_line(style: Style, line: CurrentLine, active: bool) -> Style {
     match line.style {
-        LineStyle::Underline => style
-            .underlined()
-            .underline_color(line.color.unwrap_or(if active { ACCENT } else { DIM })),
-        LineStyle::WholeLine => style.bg(line.color.unwrap_or(if active { ACTIVE } else { BAR })),
+        LineStyle::Underline => {
+            style
+                .underlined()
+                .underline_color(line.color.unwrap_or(if active {
+                    palette().accent
+                } else {
+                    palette().dim
+                }))
+        }
+        LineStyle::WholeLine => style.bg(line.color.unwrap_or(if active {
+            palette().active
+        } else {
+            palette().bar
+        })),
     }
 }
 
@@ -508,34 +447,34 @@ fn row_style(
     line: &str,
     marked: bool,
 ) -> Style {
-    let style = Style::new().fg(TEXT);
+    let style = Style::new().fg(palette().text);
     let Some(n) = patch else {
         return style;
     };
     if focus == Focus::Diff {
         let mut style = if review.rows[n].change {
             if line.starts_with('+') {
-                style.bg(rgb(INSERTED_LINE))
+                style.bg(palette().inserted_line)
             } else {
-                style.bg(rgb(REMOVED_LINE))
+                style.bg(palette().removed_line)
             }
         } else if line.starts_with("@@") {
-            style.fg(ACCENT)
+            style.fg(palette().accent)
         } else if review.rows[n].hunk.is_none() {
-            style.fg(DIM)
+            style.fg(palette().dim)
         } else {
             style
         };
         if marked {
-            style = style.bg(SELECTION);
+            style = style.bg(palette().selection);
         }
         style
     } else if !review.rows[n].change {
         style
     } else if focus == Focus::Old {
-        style.bg(rgb(REMOVED_LINE))
+        style.bg(palette().removed_line)
     } else {
-        style.bg(rgb(INSERTED_LINE))
+        style.bg(palette().inserted_line)
     }
 }
 
@@ -554,7 +493,6 @@ fn row_paint(
     let source = a.focus == focus && !diff;
     let mut paint = Paint {
         current,
-        occurrences: Occurrences::new(a.symbol_highlight),
         search: if source { &a.search } else { "" },
         ..Paint::default()
     };
@@ -582,9 +520,9 @@ fn row_paint(
         {
             paint.spans = review.changed_spans(side, patch);
             paint.span_bg = Some(if side == 0 {
-                REMOVED_TEXT
+                palette().removed_text
             } else {
-                INSERTED_TEXT
+                palette().inserted_text
             });
         }
     }
@@ -667,9 +605,9 @@ impl<'a> Viewport<'a> {
             let number = format!("{:>w$} ", n + 1, w = self.gutter as usize - 1);
             f.render_widget(
                 number.fg(if current {
-                    LINE_NUMBER_ACTIVE
+                    palette().line_number_active
                 } else {
-                    LINE_NUMBER
+                    palette().line_number
                 }),
                 row,
             );
@@ -707,13 +645,13 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
             } else {
                 " Empty file"
             }
-            .fg(DIM),
+            .fg(palette().dim),
             inner,
         );
         return;
     }
     let occurrences = &a.semantic.highlights;
-    let fill = Occurrences::new(a.symbol_highlight).fill;
+    let fill = active_theme().symbol_highlight.background;
     if show_cursor {
         let hits = if active && !diff {
             occurrences.ranges(0)
@@ -741,7 +679,9 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
             }
             for n in note.start.max(start)..note.end.saturating_add(1).min(end) {
                 let y = inner.y + (n - start) as u16;
-                f.buffer_mut()[(inner.x - 1, y)].set_char('●').set_fg(GREEN);
+                f.buffer_mut()[(inner.x - 1, y)]
+                    .set_char('●')
+                    .set_fg(palette().added);
             }
         }
     }
@@ -752,10 +692,10 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
         let selected = diff && selection.as_ref().is_some_and(|r| r.contains(&n));
         let mut style = row_style(review, focus, patch, line, selected);
         if current {
-            style = highlight_line(style, a.current_line, active);
+            style = highlight_line(style, active_theme().current_line, active);
         }
         if marked.as_ref().is_some_and(|r| r.contains(&n)) {
-            style = style.bg(SELECTION);
+            style = style.bg(palette().selection);
         }
         f.buffer_mut().set_style(rect, style);
         viewport.draw_row(
@@ -800,19 +740,23 @@ fn decorate(
         if Some(guide.pair) == overlay.active_pair {
             active = Some(guide.column);
         } else {
-            draw(guide.column, GUIDE);
+            draw(guide.column, palette().guide);
         }
     }
     if let Some(column) = active {
-        draw(column, GUIDE_ACTIVE);
+        draw(column, palette().guide_active);
     }
     if let Some((partner_row, partner_col)) = overlay.partner
         && partner_row == row
         && let Some(x) = text::cells(line, partner_col).checked_sub(scroll)
         && x < rect.width as usize
     {
-        f.buffer_mut()[(rect.x + x as u16, rect.y)]
-            .set_style(Style::new().bg(PARTNER).fg(Color::Black).bold());
+        f.buffer_mut()[(rect.x + x as u16, rect.y)].set_style(
+            Style::new()
+                .bg(palette().partner)
+                .fg(palette().contrast)
+                .bold(),
+        );
     }
 }
 
@@ -877,7 +821,7 @@ fn draw_summary(f: &mut Frame, area: Rect, rows: Vec<SummaryRow<'_>>) {
     let mut area = area.rows();
     if let Some(header) = area.next() {
         f.render_widget(
-            Paragraph::new(" Summary".fg(Color::Yellow).bold()).bg(BAR),
+            Paragraph::new(" Summary".fg(palette().warning).bold()).bg(palette().bar),
             header,
         );
     }
@@ -886,7 +830,8 @@ fn draw_summary(f: &mut Frame, area: Rect, rows: Vec<SummaryRow<'_>>) {
             SummaryRow::Code(line, tokens, offset) => {
                 row.x += 1;
                 row.width = row.width.saturating_sub(1);
-                f.buffer_mut().set_style(row, Style::new().fg(TEXT));
+                f.buffer_mut()
+                    .set_style(row, Style::new().fg(palette().text));
                 let paint = Paint {
                     tokens,
                     ..Paint::default()
@@ -894,7 +839,7 @@ fn draw_summary(f: &mut Frame, area: Rect, rows: Vec<SummaryRow<'_>>) {
                 code(f, row, line, offset, None, paint);
             }
             SummaryRow::Docs(text) => {
-                f.render_widget(Paragraph::new(format!(" {text}")).fg(TEXT), row);
+                f.render_widget(Paragraph::new(format!(" {text}")).fg(palette().text), row);
             }
         }
     }
@@ -905,8 +850,6 @@ fn expanded_file(
     rect: Rect,
     p: &crate::navigation::Peek,
     reader: &crate::navigation::Expanded,
-    current_line: CurrentLine,
-    occurrences: Occurrences,
 ) {
     let doc = &p.source;
     let path = p.relative(&p.items[p.index].path);
@@ -915,24 +858,29 @@ fn expanded_file(
     let inner = panel(f, rect, &title, true);
     let [body, hints] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
     reader.page.set(body.height as isize);
-    f.render_widget(" Enter results   Esc close".fg(ACCENT).bg(BAR), hints);
+    f.render_widget(
+        " Enter results   Esc close"
+            .fg(palette().accent)
+            .bg(palette().bar),
+        hints,
+    );
     minimap(
         f,
         body,
         doc,
         reader.highlights.ranges(0),
         true,
-        occurrences.fill,
+        active_theme().symbol_highlight.background,
     );
     let under_cursor = current_hit(reader.highlights.ranges(doc.row), doc);
     let viewport = Viewport::new(doc, body, Some(&reader.brackets), true);
     for (n, row) in viewport.visible.clone().zip(body.rows()) {
         let current = n == doc.row;
-        let style = Style::new().fg(TEXT);
+        let style = Style::new().fg(palette().text);
         f.buffer_mut().set_style(
             row,
             if current {
-                highlight_line(style, current_line, true)
+                highlight_line(style, active_theme().current_line, true)
             } else {
                 style
             },
@@ -942,14 +890,13 @@ fn expanded_file(
             ranges: reader.highlights.ranges(n),
             row: n,
             current: under_cursor,
-            occurrences,
             ..Paint::default()
         };
         viewport.draw_row(f, row, n, current, true, paint);
     }
 }
 
-fn peek(f: &mut Frame, rect: Rect, p: &crate::navigation::Peek) {
+fn peek(f: &mut Frame, rect: Rect, p: &crate::navigation::Peek, keys: &crate::config::Keymap) {
     let revision = crate::review::SIDE_NAMES[p.side];
     let title = format!("{} · {revision}", p.action.title());
     let inner = rect.inner(Margin::new(1, 1));
@@ -1000,15 +947,24 @@ fn peek(f: &mut Frame, rect: Rect, p: &crate::navigation::Peek) {
     } else {
         ""
     };
-    f.render_widget(Paragraph::new(label).bg(BAR).fg(DIM).bold(), heading);
-    f.render_widget(Line::from(progress).right_aligned().fg(ACCENT), heading);
+    f.render_widget(
+        Paragraph::new(label)
+            .bg(palette().bar)
+            .fg(palette().dim)
+            .bold(),
+        heading,
+    );
+    f.render_widget(
+        Line::from(progress).right_aligned().fg(palette().accent),
+        heading,
+    );
     let name = item.path.file_name().unwrap_or_default().to_string_lossy();
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            " Preview  ".fg(GREEN).bold(),
-            format!("{name}:{}", item.line + 1).fg(TEXT),
+            " Preview  ".fg(palette().added).bold(),
+            format!("{name}:{}", item.line + 1).fg(palette().text),
         ]))
-        .bg(BAR),
+        .bg(palette().bar),
         divider,
     );
     let start = top(p.index, p.items.len(), count);
@@ -1027,23 +983,28 @@ fn peek(f: &mut Frame, rect: Rect, p: &crate::navigation::Peek) {
         start,
         p.items.len().saturating_sub(count),
     );
-    let hint = " ↑↓ select   Enter open   Esc close";
-    f.render_widget(Paragraph::new(hint).fg(ACCENT).bg(BAR), hints);
+    let mut hint = keys.list_hint(false);
+    hint.push_str("Enter open   Esc close");
+    f.render_widget(
+        Paragraph::new(hint).fg(palette().accent).bg(palette().bar),
+        hints,
+    );
     if !doc.present || item.line >= doc.len() {
-        f.render_widget(" Source preview unavailable".fg(DIM), preview);
+        f.render_widget(" Source preview unavailable".fg(palette().dim), preview);
         return;
     }
     let first = top(doc.row, doc.len(), preview.height as usize);
     let scroll = hscroll(text::cells(doc.cursor_line(), doc.col), preview.width, 16);
     for (n, mut row) in (first..doc.len()).zip(preview.rows()) {
         let target = n == item.line;
-        let bg = if target { BAR } else { Color::Reset };
-        f.buffer_mut().set_style(row, Style::new().fg(TEXT).bg(bg));
+        let bg = if target { palette().bar } else { Color::Reset };
+        f.buffer_mut()
+            .set_style(row, Style::new().fg(palette().text).bg(bg));
         f.render_widget(
             format!(" {:>5}  ", n + 1).fg(if target {
-                LINE_NUMBER_ACTIVE
+                palette().line_number_active
             } else {
-                LINE_NUMBER
+                palette().line_number
             }),
             row,
         );
@@ -1094,23 +1055,24 @@ fn prompt(f: &mut Frame, title: &str, input: &Input) {
     let inner = panel(f, rect, title, true);
     let mut rows = inner.rows();
     if let Some(mut row) = rows.next() {
-        f.buffer_mut().set_style(row, Style::new().fg(TEXT));
+        f.buffer_mut()
+            .set_style(row, Style::new().fg(palette().text));
         row.x += 2.min(row.width);
         row.width = row.width.saturating_sub(2);
         field(f, row, input);
     }
     if let Some(row) = rows.next() {
-        f.render_widget("  Enter confirm    Esc cancel".fg(DIM), row);
+        f.render_widget("  Enter confirm    Esc cancel".fg(palette().dim), row);
     }
 }
 
 /// Sidebar and preview colour of a git status letter: gitDecoration.*ResourceForeground.
 fn status_color(status: char) -> Color {
     match status {
-        'D' => rgb(0xC74E39),
-        'A' => rgb(0x81B88B),
-        '?' | 'R' | 'C' => rgb(0x73C991),
-        _ => rgb(0xE2C08D),
+        'D' => palette().status_deleted,
+        'A' => palette().status_added,
+        '?' | 'R' | 'C' => palette().status_new,
+        _ => palette().status_modified,
     }
 }
 
@@ -1119,33 +1081,33 @@ fn commit_lines(c: &crate::git::Commit, width: usize) -> Vec<Line<'_>> {
     let wrap_width = width.saturating_sub(2);
     let mut lines = Vec::with_capacity(c.files.len() + 8);
     for row in text::wrap(c.subject(), wrap_width, usize::MAX) {
-        lines.push(Line::from(format!(" {row}")).style(Style::new().fg(Color::White).bold()));
+        lines.push(Line::from(format!(" {row}")).style(Style::new().fg(palette().bright).bold()));
     }
     let body = c.message[c.subject().len()..].trim_start_matches(['\n', '\r']);
     if !body.is_empty() {
         lines.push(Line::default());
         for row in text::wrap(body, wrap_width, usize::MAX) {
-            lines.push(Line::from(format!(" {row}")).fg(TEXT));
+            lines.push(Line::from(format!(" {row}")).fg(palette().text));
         }
     }
     lines.push(Line::default());
     lines.push(Line::from(vec![
         " ".into(),
-        c.author.as_str().fg(GREEN),
-        format!("  {}", c.date).fg(DIM),
+        c.author.as_str().fg(palette().added),
+        format!("  {}", c.date).fg(palette().dim),
     ]));
     lines.push(Line::default());
     lines.push(
         Line::from(format!(" Files · {}", c.files.len()))
-            .style(Style::new().fg(Color::Yellow).bold()),
+            .style(Style::new().fg(palette().warning).bold()),
     );
     if c.files.is_empty() {
-        lines.push(Line::from(" No file changes").fg(DIM));
+        lines.push(Line::from(" No file changes").fg(palette().dim));
     }
     for change in &c.files {
         lines.push(Line::from(vec![
             format!(" {} ", change.status).fg(status_color(change.status)),
-            change.path.as_str().fg(TEXT),
+            change.path.as_str().fg(palette().text),
         ]));
     }
     lines
@@ -1158,16 +1120,57 @@ fn commit_details(
     area: Rect,
     commit: Option<&crate::git::Commit>,
     details: &crate::app::Details,
+    keys: &crate::config::Keymap,
 ) {
     let title = commit.map_or_else(|| "Commit".into(), |c| format!("Commit {}", c.short));
     let inner = panel(f, area, &title, details.focused);
     let [body, hint] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
-    let hint_text = if details.focused {
-        " ↑↓ PgUp PgDn Home End scroll   ←/Tab list   Enter open"
+    let mut hint_text = String::new();
+    if details.focused {
+        for action in [
+            Action::PickerUp,
+            Action::PickerDown,
+            Action::PickerPageUp,
+            Action::PickerPageDown,
+            Action::PickerFirst,
+            Action::PickerLast,
+        ] {
+            if let Some(label) = keys.labels(action).first() {
+                hint_text.push_str(label);
+                hint_text.push(' ');
+            }
+        }
+        if !hint_text.is_empty() {
+            hint_text.push_str("scroll   ");
+        }
+    }
+    let focus = if details.focused {
+        Action::PickerList
     } else {
-        " →/Tab scroll message and files   Enter open"
+        Action::PickerDetails
     };
-    f.render_widget(Paragraph::new(hint_text).fg(ACCENT).bg(BAR), hint);
+    let mut separator = "";
+    for action in [focus, Action::PickerNextTab, Action::PickerPrevTab] {
+        if let Some(label) = keys.labels(action).first() {
+            hint_text.push_str(separator);
+            hint_text.push_str(label);
+            separator = "/";
+        }
+    }
+    if !separator.is_empty() {
+        hint_text.push_str(if details.focused {
+            " list   "
+        } else {
+            " scroll message and files   "
+        });
+    }
+    hint_text.push_str("Enter open");
+    f.render_widget(
+        Paragraph::new(hint_text)
+            .fg(palette().accent)
+            .bg(palette().bar),
+        hint,
+    );
     let Some(c) = commit else {
         details.extent.set((0, 0));
         return;
@@ -1195,8 +1198,8 @@ fn scrollbar(f: &mut Frame, area: Rect, scroll: usize, max: usize) {
             .begin_symbol(None)
             .end_symbol(None)
             .track_symbol(Some("│"))
-            .track_style(Style::new().fg(GUIDE))
-            .thumb_style(Style::new().fg(SCROLL_THUMB)),
+            .track_style(Style::new().fg(palette().guide))
+            .thumb_style(Style::new().fg(palette().scroll_thumb)),
         area,
         &mut state,
     );
@@ -1205,7 +1208,7 @@ fn scrollbar(f: &mut Frame, area: Rect, scroll: usize, max: usize) {
 /// Width of the commit list beside the details: hash, two spaces, "12 months ago".
 const COMMIT_LIST_WIDTH: u16 = 30;
 
-fn picker(f: &mut Frame, p: &crate::app::Picker) {
+fn picker(f: &mut Frame, p: &crate::app::Picker, keys: &crate::config::Keymap) {
     let commits = p.items.first().is_some_and(|(_, c)| c.commit().is_some());
     let rect = if commits {
         popup(f, 140, 28)
@@ -1218,7 +1221,7 @@ fn picker(f: &mut Frame, p: &crate::app::Picker) {
         let [list, details] =
             Layout::horizontal([Constraint::Length(COMMIT_LIST_WIDTH), Constraint::Min(1)])
                 .areas(rect);
-        commit_details(f, details, p.commit(), &p.details);
+        commit_details(f, details, p.commit(), &p.details, keys);
         list
     } else {
         rect
@@ -1232,24 +1235,29 @@ fn picker(f: &mut Frame, p: &crate::app::Picker) {
             spans.push(if i == active {
                 Span::styled(label, selected(true))
             } else {
-                label.fg(DIM)
+                label.fg(palette().dim)
             });
         }
-        spans.push(
-            if inner.width >= 38 {
-                "  Tab / Shift+Tab"
-            } else {
-                "  Tab"
+        let mut separator = "  ";
+        for action in [Action::PickerNextTab, Action::PickerPrevTab] {
+            if let Some(label) = keys.labels(action).first() {
+                let hint = format!("{separator}{label}").fg(palette().accent);
+                if spans.iter().map(Span::width).sum::<usize>() + hint.width()
+                    <= inner.width as usize
+                {
+                    spans.push(hint);
+                    separator = " / ";
+                }
             }
-            .fg(ACCENT),
-        );
-        f.render_widget(Line::from(spans).bg(BAR), tabs);
+        }
+        f.render_widget(Line::from(spans).bg(palette().bar), tabs);
         inner = rest;
     }
     let mut rows = inner.rows();
     if let Some(mut row) = rows.next() {
-        f.render_widget(" / ".fg(ACCENT), row);
-        f.buffer_mut().set_style(row, Style::new().fg(ACCENT));
+        f.render_widget(" / ".fg(palette().accent), row);
+        f.buffer_mut()
+            .set_style(row, Style::new().fg(palette().accent));
         row.x += 3.min(row.width);
         row.width = row.width.saturating_sub(3);
         field(f, row, p.query());
@@ -1269,7 +1277,7 @@ fn picker(f: &mut Frame, p: &crate::app::Picker) {
     if matches.len() == 0
         && let Some(row) = rows.next()
     {
-        f.render_widget(" No matches".fg(DIM), row);
+        f.render_widget(" No matches".fg(palette().dim), row);
     }
     for (i, (item, row)) in matches.zip(rows).enumerate() {
         let (label, choice) = &p.items[item];
@@ -1279,9 +1287,9 @@ fn picker(f: &mut Frame, p: &crate::app::Picker) {
             Line::from(format!("{label}  {}", c.subject()))
         } else if p.branch_filter == Some(crate::app::BranchFilter::Both) {
             let kind = if choice.is_remote_branch() {
-                " remote  ".fg(ACCENT)
+                " remote  ".fg(palette().accent)
             } else {
-                " local   ".fg(GREEN)
+                " local   ".fg(palette().added)
             };
             Line::from(vec![kind, label.as_str().into()])
         } else {
@@ -1305,20 +1313,13 @@ fn modal(f: &mut Frame, a: &App, m: &Modal) {
         Modal::Peek(p) => {
             let bounds = shared_bounds(f.area(), a.popup);
             if let Some(reader) = &p.expanded {
-                expanded_file(
-                    f,
-                    bounds,
-                    p,
-                    reader,
-                    a.current_line,
-                    Occurrences::new(a.symbol_highlight),
-                );
+                expanded_file(f, bounds, p, reader);
             } else {
-                peek(f, bounds, p);
+                peek(f, bounds, p, &a.keys);
             }
         }
         Modal::Comments(p) => feedback::draw(f, a, p),
-        Modal::Pick(p) => picker(f, p),
+        Modal::Pick(p) => picker(f, p, &a.keys),
         Modal::Search(input) => prompt(f, "Find in file", input),
         Modal::Line(input) => prompt(f, "Go to line", input),
         Modal::Commit(input) => {
@@ -1336,7 +1337,7 @@ fn modal(f: &mut Frame, a: &App, m: &Modal) {
                 rect,
                 "Trust both revisions?",
                 "Language servers may run code from this repository and its history. Allow them for this session?  y yes  /  n no",
-                TEXT,
+                palette().text,
             )
         }
         Modal::Waiting(_, request) => {
@@ -1346,7 +1347,7 @@ fn modal(f: &mut Frame, a: &App, m: &Modal) {
                 rect,
                 request.title(),
                 "Waiting for language server…  Esc cancel",
-                TEXT,
+                palette().text,
             )
         }
     }
@@ -1476,7 +1477,7 @@ fn view_spans(keys: &crate::config::Keymap, active: Option<Action>) -> Vec<Span<
         spans.push(if is_active {
             Span::styled(text, selected(true))
         } else {
-            Span::styled(text, Style::new().fg(DIM))
+            Span::styled(text, Style::new().fg(palette().dim))
         });
     }
     spans
@@ -1486,12 +1487,13 @@ fn view_spans(keys: &crate::config::Keymap, active: Option<Action>) -> Vec<Span<
 /// default colors (including cleared popups) take the editor's.
 pub fn draw(f: &mut Frame, a: &App) {
     draw_app(f, a);
+    let colors = palette();
     for cell in &mut f.buffer_mut().content {
         if cell.bg == Color::Reset {
-            cell.bg = BACKGROUND;
+            cell.bg = colors.background;
         }
         if cell.fg == Color::Reset {
-            cell.fg = TEXT;
+            cell.fg = colors.text;
         }
     }
 }
@@ -1511,28 +1513,38 @@ fn draw_app(f: &mut Frame, a: &App) {
         Mode::Base(base) => (crate::git::short(base), "Disk"),
         Mode::Between(x, y) => (crate::git::short(x), crate::git::short(y)),
     };
-    let mut title = vec![" difflsp ".black().bg(ACCENT).bold()];
+    let mut title = vec![
+        " difflsp "
+            .fg(palette().contrast)
+            .bg(palette().accent)
+            .bold(),
+    ];
     let mut rows = header.rows();
     if let Some(branch) = a.review_branch() {
         let comparison = if a.view == Some(Action::Branches) {
-            " → ".fg(DIM)
+            " → ".fg(palette().dim)
         } else {
-            format!(" · commit {new}   ").fg(TEXT)
+            format!(" · commit {new}   ").fg(palette().text)
         };
         let context = Line::from(vec![
-            " Review: ".fg(DIM),
-            branch.fg(ACCENT).bold(),
+            " Review: ".fg(palette().dim),
+            branch.fg(palette().accent).bold(),
             comparison,
-            "HEAD: ".fg(DIM),
-            a.branch.as_str().fg(GREEN),
+            "HEAD: ".fg(palette().dim),
+            a.branch.as_str().fg(palette().added),
         ]);
-        f.render_widget(Paragraph::new(context).bg(BAR), rows.next().unwrap());
+        f.render_widget(
+            Paragraph::new(context).bg(palette().bar),
+            rows.next().unwrap(),
+        );
     } else {
-        title.push(format!("  {}  ", a.branch).fg(GREEN));
+        title.push(format!("  {}  ", a.branch).fg(palette().added));
     }
     title.extend(view_spans(&a.keys, a.view));
     f.render_widget(
-        Paragraph::new(Line::from(title)).bg(BAR).fg(TEXT),
+        Paragraph::new(Line::from(title))
+            .bg(palette().bar)
+            .fg(palette().text),
         rows.next().unwrap(),
     );
     let [list, path, sources, patch] = review_areas(a, body);
@@ -1550,11 +1562,11 @@ fn draw_app(f: &mut Frame, a: &App) {
             text += &keys.join(" ");
             text.push('.');
         }
-        f.render_widget(Paragraph::new(text).centered().fg(DIM), sources);
+        f.render_widget(Paragraph::new(text).centered().fg(palette().dim), sources);
     } else {
         if let Some(name) = a.loaded_path() {
             f.buffer_mut()
-                .set_style(path, Style::new().bg(BAR).fg(TEXT));
+                .set_style(path, Style::new().bg(palette().bar).fg(palette().text));
             let mut remaining = name;
             for (row, part) in path.rows().zip(path_rows(name, path.width)) {
                 if row.bottom() == path.bottom() && remaining.len() > part.len() {
@@ -1592,7 +1604,12 @@ fn draw_footer(f: &mut Frame, a: &App, mut area: Rect) {
         && path != file.path
         && a.notice.is_empty()
     {
-        f.render_widget(format!("Loading {}", file.path).fg(TEXT).bg(BAR), area);
+        f.render_widget(
+            format!("Loading {}", file.path)
+                .fg(palette().text)
+                .bg(palette().bar),
+            area,
+        );
         return;
     }
     let review = &a.review;
@@ -1607,14 +1624,19 @@ fn draw_footer(f: &mut Frame, a: &App, mut area: Rect) {
         // Give a long notice the full row instead of cutting off its end.
         if Span::raw(a.notice.as_str()).width() + position.len() <= area.width as usize {
             let counter = Rect::new(area.right() - width, area.y, width, 1);
-            f.render_widget(position.fg(TEXT).bg(BAR), counter);
+            f.render_widget(position.fg(palette().text).bg(palette().bar), counter);
             area.width -= width;
         }
     }
     if a.notice.is_empty() {
-        f.render_widget(hints(a).fg(ACCENT), area);
+        f.render_widget(hints(a).fg(palette().accent), area);
     } else {
-        f.render_widget(Paragraph::new(a.notice.as_str()).yellow().bg(BAR), area);
+        f.render_widget(
+            Paragraph::new(a.notice.as_str())
+                .fg(palette().warning)
+                .bg(palette().bar),
+            area,
+        );
     }
 }
 
@@ -1678,13 +1700,15 @@ mod tests {
 
     #[test]
     fn current_line_preserves_diff_colors_unless_whole_line_is_requested() {
-        let base = Style::new().fg(RED).bg(Color::Rgb(52, 28, 38));
+        let base = Style::new()
+            .fg(palette().removed)
+            .bg(Color::Rgb(52, 28, 38));
         for active in [false, true] {
             let style = highlight_line(base, CurrentLine::default(), active);
             assert!(style.add_modifier.contains(Modifier::UNDERLINED));
             assert_eq!((style.fg, style.bg), (base.fg, base.bg));
         }
-        let parse = |text| crate::config::Config::parse(text).unwrap().current_line;
+        let parse = |text| crate::theme::Theme::parse(text).unwrap().current_line;
         let line = parse("[current_line]\ncolor = '#abcdef'");
         let style = highlight_line(base, line, true);
         assert_eq!(style.underline_color, Some(Color::Rgb(171, 205, 239)));
@@ -1720,7 +1744,7 @@ mod tests {
             patch: "@@ -1 +1 @@\n--old\n++new\n".into(),
         });
         let mut terminal = Terminal::new(TestBackend::new(5, 1)).unwrap();
-        for (n, marker) in [(1, RED), (2, GREEN)] {
+        for (n, marker) in [(1, palette().removed), (2, palette().added)] {
             let line = review.patch.line(n);
             let frame = terminal
                 .draw(|f| {
@@ -1741,7 +1765,11 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(frame.buffer[(0, 0)].fg, marker);
-            assert!(frame.buffer.content[1..].iter().all(|cell| cell.fg == TEXT));
+            assert!(
+                frame.buffer.content[1..]
+                    .iter()
+                    .all(|cell| cell.fg == palette().text)
+            );
         }
     }
 
@@ -1760,12 +1788,12 @@ mod tests {
             .draw(|f| {
                 let area = f.area();
                 // The cursor line's own underline, as `highlight_line` sets it.
-                let line = Style::new().underlined().underline_color(ACCENT);
+                let line = Style::new().underlined().underline_color(palette().accent);
                 f.buffer_mut().set_style(area, line);
                 let paint = Paint {
                     prefix: 1,
                     spans: &[8..10, 10..13],
-                    span_bg: Some(INSERTED_TEXT),
+                    span_bg: Some(palette().inserted_text),
                     ranges: &ranges,
                     row: 7,
                     current: Some(ranges[1]),
@@ -1779,14 +1807,18 @@ mod tests {
         // The prefix and the text between occurrences keep the line's underline only.
         for x in [0, 6, 7, 8, 14] {
             assert!(!cell(x).modifier.contains(OVERLINE), "{x}");
-            assert_eq!(cell(x).underline_color, ACCENT, "{x}");
+            assert_eq!(cell(x).underline_color, palette().accent, "{x}");
         }
         // The write: ordinary fill, white box, double line below.
         for x in 1..6 {
             let c = cell(x);
             assert_eq!(
                 (c.bg, c.fg, c.underline_color),
-                (HIT, HIT_BORDER, HIT_BORDER)
+                (
+                    active_theme().symbol_highlight.background,
+                    active_theme().symbol_highlight.border,
+                    active_theme().symbol_highlight.border
+                )
             );
             assert!(c.modifier.contains(boxed | DOUBLE_UNDERLINE), "{x}");
         }
@@ -1795,7 +1827,11 @@ mod tests {
             let c = cell(x);
             assert_eq!(
                 (c.bg, c.fg, c.underline_color),
-                (HIT_CURRENT, HIT_BORDER, HIT_BORDER)
+                (
+                    active_theme().symbol_highlight.current_background,
+                    active_theme().symbol_highlight.border,
+                    active_theme().symbol_highlight.border
+                )
             );
             assert!(c.modifier.contains(boxed) && !c.modifier.contains(DOUBLE_UNDERLINE));
         }
@@ -1803,18 +1839,21 @@ mod tests {
 
     #[test]
     fn unboxed_occurrences_keep_fills_and_underline_only_writes() {
-        let occurrences = Occurrences::new(SymbolHighlight {
-            background: Some(Color::Blue),
+        let occurrences = SymbolHighlight {
+            background: Color::Blue,
             boxed: false,
-            ..SymbolHighlight::default()
-        });
+            ..active_theme().symbol_highlight
+        };
         let read = occurrences.style(false, false);
         assert_eq!(read.bg, Some(Color::Blue));
         assert!(!read.add_modifier.intersects(
             crate::term::OVERLINE | crate::term::DOUBLE_UNDERLINE | Modifier::UNDERLINED
         ));
         let write = occurrences.style(true, true);
-        assert_eq!(write.bg, Some(HIT_CURRENT));
+        assert_eq!(
+            write.bg,
+            Some(active_theme().symbol_highlight.current_background)
+        );
         assert!(
             write
                 .add_modifier
@@ -1845,18 +1884,36 @@ mod tests {
 
     #[test]
     fn occurrence_boxes_and_the_current_fill_stand_out_on_every_background() {
-        let lines = [BACKGROUND, rgb(INSERTED_LINE), rgb(REMOVED_LINE)];
+        let lines = [
+            palette().background,
+            palette().inserted_line,
+            palette().removed_line,
+        ];
         let all = [
             lines.as_slice(),
-            &[INSERTED_TEXT, REMOVED_TEXT, HIT, HIT_CURRENT],
+            &[
+                palette().inserted_text,
+                palette().removed_text,
+                active_theme().symbol_highlight.background,
+                active_theme().symbol_highlight.current_background,
+            ],
         ]
         .concat();
         for bg in all {
-            assert!(contrast(HIT_BORDER, bg) >= 3.0, "border on {bg:?}");
+            assert!(
+                contrast(active_theme().symbol_highlight.border, bg) >= 3.0,
+                "border on {bg:?}"
+            );
         }
         for bg in lines {
-            assert!(contrast(HIT_CURRENT, bg) >= 3.0, "current fill on {bg:?}");
-            assert!(contrast(HIT_MARK, bg) >= 3.0, "ruler mark on {bg:?}");
+            assert!(
+                contrast(active_theme().symbol_highlight.current_background, bg) >= 3.0,
+                "current fill on {bg:?}"
+            );
+            assert!(
+                contrast(active_theme().symbol_highlight.mark, bg) >= 3.0,
+                "ruler mark on {bg:?}"
+            );
         }
     }
 
@@ -1869,14 +1926,14 @@ mod tests {
                     let paint = Paint {
                         prefix: 1,
                         spans: &[1..2, 3..4],
-                        span_bg: Some(GREEN),
+                        span_bg: Some(palette().added),
                         ..Paint::default()
                     };
                     code(f, f.area(), "+a\tbcd", scroll, None, paint);
                 })
                 .unwrap();
             let highlighted: Vec<_> = (0..6)
-                .filter(|&x| frame.buffer[(x, 0)].bg == GREEN)
+                .filter(|&x| frame.buffer[(x, 0)].bg == palette().added)
                 .collect();
             assert_eq!(highlighted, expected);
         }
@@ -1884,9 +1941,9 @@ mod tests {
 
     #[test]
     fn caret_shows_on_empty_lines_and_past_the_end() {
-        assert_eq!(render("", Some(0))[0].1, Some(ACCENT));
+        assert_eq!(render("", Some(0))[0].1, Some(palette().accent));
         let cells = render("ab", Some(2));
-        assert_eq!(cells[2].1, Some(ACCENT));
+        assert_eq!(cells[2].1, Some(palette().accent));
         assert_eq!(cells[1].1, None);
         // Scrolled-off or out-of-row carets draw nothing.
         assert!(
@@ -1902,7 +1959,7 @@ mod tests {
         assert_eq!(cells[0].0, "e\u{301}");
         assert_eq!(cells[1].0, "x");
         // A caret on the combining mark lands on the char it modifies.
-        assert_eq!(render("e\u{301}x", Some(1))[0].1, Some(ACCENT));
+        assert_eq!(render("e\u{301}x", Some(1))[0].1, Some(palette().accent));
     }
 
     #[test]
@@ -1936,7 +1993,7 @@ mod tests {
                 EditorRows::new(&input, f.area().width).draw(f, f.area());
             })
             .unwrap();
-        assert_eq!(frame.buffer[(0, 1)].bg, ACCENT);
+        assert_eq!(frame.buffer[(0, 1)].bg, palette().accent);
         assert_eq!(frame.buffer[(2, 0)].bg, Color::Reset);
     }
 
@@ -2088,8 +2145,9 @@ mod tests {
             .collect();
         let mut p = crate::app::Picker::new("Symbols", items);
         let rect = centered(Rect::new(0, 0, 80, 24), 74, 18);
+        let keys = crate::config::Keymap::default();
         let mut thumb = |p: &crate::app::Picker| -> anyhow::Result<_> {
-            let frame = terminal.draw(|f| picker(f, p))?;
+            let frame = terminal.draw(|f| picker(f, p, &keys))?;
             Ok((rect.y..rect.bottom())
                 .find(|&y| frame.buffer[(rect.right() - 1, y)].symbol() == "█"))
         };
@@ -2118,8 +2176,9 @@ mod tests {
                 })
                 .collect();
             let mut p = Peek::new(Request::Lookup(lookup), 1, items, dir.path().to_owned());
+            let keys = crate::config::Keymap::default();
             let mut capture = |p: &Peek| -> anyhow::Result<_> {
-                let frame = terminal.draw(|f| peek(f, rect, p))?;
+                let frame = terminal.draw(|f| peek(f, rect, p, &keys))?;
                 let text: String = frame.buffer.content.iter().map(Cell::symbol).collect();
                 let thumb = (rect.y..rect.bottom())
                     .find(|&y| frame.buffer[(rect.right() - 1, y)].symbol() == "█");

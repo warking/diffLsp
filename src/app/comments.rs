@@ -112,13 +112,19 @@ impl Comments {
 
 impl App {
     pub fn comment_hints(&self) -> String {
-        let label = |action| self.keys.label(action);
-        format!(
-            "↑↓ select  Enter jump  {} edit  {} delete  {} copy all  Esc close",
-            label(Action::CommentEdit),
-            label(Action::CommentDelete),
-            label(Action::CommentCopy),
-        )
+        let mut hints = self.keys.list_hint(true);
+        hints.push_str("Enter jump  ");
+        for (action, text) in [
+            (Action::CommentEdit, "edit"),
+            (Action::CommentDelete, "delete"),
+            (Action::CommentCopy, "copy all"),
+        ] {
+            if let Some(key) = self.keys.labels(action).first() {
+                write!(hints, "{key} {text}  ").unwrap();
+            }
+        }
+        hints.push_str("Esc close");
+        hints
     }
     pub fn quit_prompt(&self) -> String {
         format!(
@@ -253,7 +259,6 @@ impl App {
         let key = event.code;
         let count = self.comments.items.len();
         let normal = self.keys.action(config::Context::Normal, event);
-        let list = self.keys.action(config::Context::Comments, event);
         let next = match panel {
             Panel::Quit => match normal {
                 Some(Action::Quit) => return Ok(true),
@@ -268,7 +273,11 @@ impl App {
                 Panel::List(i.min(self.comments.items.len().saturating_sub(1)))
             }
             // List actions win over the normal-mode keys used for browsing and closing.
-            Panel::List(i) => match (key, list, normal) {
+            Panel::List(i) => match (
+                key,
+                self.keys.action(config::Context::Comments, event),
+                normal,
+            ) {
                 (_, Some(_), _) if count == 0 => Panel::List(0),
                 (_, Some(Action::CommentDelete), _) => Panel::Delete(i),
                 (_, Some(Action::CommentEdit), _) => {
@@ -286,10 +295,8 @@ impl App {
                     return Ok(false);
                 }
                 (Esc, ..) | (_, _, Some(Action::Comments | Action::Quit)) => return Ok(false),
-                (Up, ..) | (_, _, Some(Action::Up)) => Panel::List(i.saturating_sub(1)),
-                (Down, ..) | (_, _, Some(Action::Down)) => {
-                    Panel::List((i + 1).min(count.saturating_sub(1)))
-                }
+                (_, _, Some(Action::Up)) => Panel::List(i.saturating_sub(1)),
+                (_, _, Some(Action::Down)) => Panel::List((i + 1).min(count.saturating_sub(1))),
                 (Enter, ..) if count > 0 => {
                     self.modal = Some(Modal::Comments(Panel::List(i)));
                     self.jump_comment(i)?;
@@ -318,7 +325,11 @@ impl App {
                         return Ok(false);
                     }
                     Enter => self.notice = "Enter a comment before saving".into(),
-                    Char('n') if event.modifiers.contains(Mod::CONTROL) => input.paste("\n"),
+                    _ if self.keys.action(config::Context::CommentEditor, event)
+                        == Some(Action::CommentNewline) =>
+                    {
+                        input.paste("\n")
+                    }
                     _ => {
                         input.key(event);
                     }

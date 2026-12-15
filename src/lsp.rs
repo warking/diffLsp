@@ -13,14 +13,14 @@ use std::{
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::workspace::Workspace;
+use crate::{config::lsp::Lsp, workspace::Workspace};
 use transport::{Event, Protocol, Server};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,11 +191,9 @@ impl Client {
         path: &str,
         text: Arc<str>,
         reaper: &Arc<Reaper>,
+        config: &Lsp,
     ) -> Result<Self> {
-        ensure!(
-            std::env::var("DIFFLSP_NO_LSP").as_deref() != Ok("1"),
-            "disabled by DIFFLSP_NO_LSP"
-        );
+        ensure!(config.enabled, "Language servers disabled");
         let path = Path::new(path).to_path_buf();
         ensure!(
             path.components()
@@ -203,6 +201,8 @@ impl Client {
             "Expected a path inside the workspace"
         );
         let lang = discovery::language(&path)?;
+        let custom = config.server.clone();
+        let timeout = config.timeout;
         let mailbox = Arc::new(Mutex::new(Mailbox::default()));
         let shared = Arc::clone(&mailbox);
         let (wake, events) = mpsc::sync_channel(16);
@@ -210,7 +210,7 @@ impl Client {
         let worker = thread::Builder::new().name("lsp".into()).spawn(move || {
             let run = || -> Result<()> {
                 let stopped = || shared.lock().unwrap().stop;
-                let candidates = lang.discover(workspace.checkout(), &path)?;
+                let candidates = lang.discover(workspace.checkout(), &path, custom)?;
                 if stopped() {
                     return Ok(());
                 }
@@ -234,7 +234,7 @@ impl Client {
                         folder: folder.clone(),
                     },
                 };
-                let server = Server::spawn(command, protocol, tx, events)?;
+                let server = Server::spawn(command, protocol, tx, events, timeout)?;
                 run_server(
                     &server, &shared, &folder, &document, lang.id, text, &backend,
                 )
@@ -400,14 +400,6 @@ impl Dialect<'_> {
     }
 }
 
-fn timeout() -> Duration {
-    let ms = std::env::var("DIFFLSP_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(30_000_u64);
-    Duration::from_millis(ms.clamp(1, 300_000))
-}
-
 /// Opens the document; None when the client closed during initialization.
 fn open<'a>(
     server: &Server,
@@ -427,7 +419,7 @@ fn open<'a>(
         init["params"]["initializationOptions"] = json!({"tsserver":{"path":path}});
     }
     server.send(init)?;
-    let deadline = Instant::now() + timeout();
+    let deadline = Instant::now() + server.timeout;
     let references = loop {
         if mailbox.lock().unwrap().stop {
             return Ok(None);
@@ -458,7 +450,7 @@ fn run_server(
         return Ok(());
     };
     drop(text);
-    let timeout = timeout();
+    let timeout = server.timeout;
 
     let mut pending: [Option<Pending>; SLOTS] = Default::default();
     let mut next_id = 2;

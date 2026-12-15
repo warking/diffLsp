@@ -1,16 +1,23 @@
-//! User configuration: key bindings, current-line and symbol highlighting and popup size.
+//! Startup preferences. Appearance belongs to the selected theme.
+
+pub mod lsp;
+use crate::{
+    app::{BranchFilter, SymbolOrder},
+    theme::Theme,
+};
 
 use anyhow::{Context as _, anyhow, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::style::Color;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Default)]
 pub struct Config {
     pub keys: Keymap,
-    pub current_line: CurrentLine,
-    pub symbol_highlight: SymbolHighlight,
+    pub theme: Option<Theme>,
+    pub view: View,
+    pub lsp: lsp::Lsp,
     pub popup: PopupSize,
 }
 
@@ -55,16 +62,13 @@ impl PopupSize {
         Ok(())
     }
 
-    pub fn resize(&mut self, key: KeyCode) -> anyhow::Result<()> {
-        let axis = match key {
-            KeyCode::Left | KeyCode::Right => &mut self.width,
-            KeyCode::Up | KeyCode::Down => &mut self.height,
+    pub fn resize(&mut self, action: Action) -> anyhow::Result<()> {
+        let (axis, delta) = match action {
+            Action::PopupWider => (&mut self.width, 5),
+            Action::PopupNarrower => (&mut self.width, -5),
+            Action::PopupTaller => (&mut self.height, 5),
+            Action::PopupShorter => (&mut self.height, -5),
             _ => unreachable!(),
-        };
-        let delta = if matches!(key, KeyCode::Right | KeyCode::Up) {
-            5
-        } else {
-            -5
         };
         let next = axis
             .saturating_add_signed(delta)
@@ -115,84 +119,79 @@ impl PopupSize {
     }
 }
 
-#[derive(Default, Clone, Copy)]
-pub enum LineStyle {
-    #[default]
-    Underline,
-    WholeLine,
-}
-
-#[derive(Default, Clone, Copy)]
-pub struct CurrentLine {
-    pub style: LineStyle,
-    pub color: Option<Color>,
-}
-
-/// `#RRGGBB` or a color name, for the setting `name`.
-fn color(value: &toml::Value, name: &str) -> anyhow::Result<Color> {
-    value
-        .as_str()
-        .filter(|s| s.is_ascii())
-        .and_then(|s| s.parse().ok())
-        .with_context(|| format!("`{name}` must be a color like \"#72D3EB\" or \"cyan\""))
-}
-
-impl CurrentLine {
-    fn configure(&mut self, table: &toml::Table) -> anyhow::Result<()> {
-        for (key, value) in table {
-            match key.as_str() {
-                "style" => {
-                    self.style = match value.as_str() {
-                        Some("underline") => LineStyle::Underline,
-                        Some("whole_line") => LineStyle::WholeLine,
-                        _ => bail!("`current_line.style` must be `underline` or `whole_line`"),
-                    };
-                }
-                "color" => self.color = Some(color(value, "current_line.color")?),
-                _ => bail!("unknown setting `current_line.{key}`"),
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Occurrences of the symbol under the cursor. Unset colors use the theme's.
 #[derive(Clone, Copy)]
-pub struct SymbolHighlight {
-    pub background: Option<Color>,
-    /// Background of the occurrence under the cursor.
-    pub current_background: Option<Color>,
-    /// The box edges and the text inside them.
-    pub border: Option<Color>,
-    /// Lines above and below each occurrence.
-    pub boxed: bool,
+pub struct View {
+    pub show_files: bool,
+    pub show_diff: bool,
+    pub files_width: Option<u16>,
+    pub diff_height: Option<u16>,
+    pub split: u16,
+    pub branch_filter: BranchFilter,
+    pub symbol_order: SymbolOrder,
+    pub watch_interval: Duration,
+    pub preview_delay: Duration,
 }
 
-impl Default for SymbolHighlight {
+impl Default for View {
     fn default() -> Self {
         Self {
-            background: None,
-            current_background: None,
-            border: None,
-            boxed: true,
+            show_files: true,
+            show_diff: true,
+            files_width: None,
+            diff_height: None,
+            split: 50,
+            branch_filter: BranchFilter::Both,
+            symbol_order: SymbolOrder::File,
+            watch_interval: Duration::from_millis(750),
+            preview_delay: Duration::from_millis(30),
         }
     }
 }
 
-impl SymbolHighlight {
+impl View {
     fn configure(&mut self, table: &toml::Table) -> anyhow::Result<()> {
         for (key, value) in table {
-            let name = format!("symbol_highlight.{key}");
+            let boolean = || {
+                value
+                    .as_bool()
+                    .with_context(|| format!("view.{key} must be true or false"))
+            };
+            let number = |min: u16, max: u16| {
+                value
+                    .as_integer()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|n| (min..=max).contains(n))
+                    .with_context(|| format!("view.{key} must be an integer from {min} to {max}"))
+            };
             match key.as_str() {
-                "background" => self.background = Some(color(value, &name)?),
-                "current_background" => self.current_background = Some(color(value, &name)?),
-                "border" => self.border = Some(color(value, &name)?),
-                "box" => {
-                    self.boxed = value
-                        .as_bool()
-                        .with_context(|| format!("`{name}` must be true or false"))?;
+                "show_files" => self.show_files = boolean()?,
+                "show_diff" => self.show_diff = boolean()?,
+                "files_width" => self.files_width = Some(number(crate::ui::FILES_MIN, u16::MAX)?),
+                "diff_height" => self.diff_height = Some(number(crate::ui::DIFF_MIN, u16::MAX)?),
+                "split" => self.split = number(15, 85)?,
+                "branch_filter" => {
+                    self.branch_filter = match value.as_str() {
+                        Some("both") => BranchFilter::Both,
+                        Some("local") => BranchFilter::Local,
+                        Some("remote") => BranchFilter::Remote,
+                        _ => bail!("view.branch_filter must be both, local or remote"),
+                    }
                 }
-                _ => bail!("unknown setting `{name}`"),
+                "symbol_order" => {
+                    self.symbol_order = match value.as_str() {
+                        Some("file") => SymbolOrder::File,
+                        Some("name") => SymbolOrder::Name,
+                        Some("type") => SymbolOrder::Type,
+                        _ => bail!("view.symbol_order must be file, name or type"),
+                    }
+                }
+                "watch_interval_ms" => {
+                    self.watch_interval = Duration::from_millis(number(0, 60_000)?.into())
+                }
+                "preview_delay_ms" => {
+                    self.preview_delay = Duration::from_millis(number(0, 5000)?.into())
+                }
+                _ => bail!("unknown setting `view.{key}`"),
             }
         }
         Ok(())
@@ -215,7 +214,11 @@ impl Config {
         let Some(path) = Self::path() else {
             return Ok(Config::default());
         };
-        let text = match std::fs::read_to_string(&path) {
+        Self::load_from(&path)
+    }
+
+    fn load_from(path: &Path) -> anyhow::Result<Config> {
+        let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Config::default());
@@ -223,20 +226,34 @@ impl Config {
             Err(e) => return Err(anyhow!("{}: {e}", path.display())),
         };
         // One flat message so `{}` and `{:#}` both show the path and the cause.
-        Self::parse(&text).map_err(|e| anyhow!("{}: {e:#}", path.display()))
+        Self::parse_in(&text, path.parent().unwrap())
+            .map_err(|e| anyhow!("{}: {e:#}", path.display()))
     }
 
+    #[cfg(test)]
     pub fn parse(text: &str) -> anyhow::Result<Config> {
+        Self::parse_in(text, Path::new("."))
+    }
+
+    fn parse_in(text: &str, dir: &Path) -> anyhow::Result<Config> {
         let table: toml::Table = text.parse().context("invalid TOML")?;
         let mut config = Config::default();
         for (section, value) in &table {
+            if section == "theme" {
+                let name = value.as_str().context("`theme` must be a string")?;
+                config.theme = Some(Theme::load(dir, name)?);
+                continue;
+            }
             let toml::Value::Table(settings) = value else {
                 bail!("`{section}` must be a table");
             };
             match section.as_str() {
                 "keys" => config.keys.configure(settings)?,
-                "current_line" => config.current_line.configure(settings)?,
-                "symbol_highlight" => config.symbol_highlight.configure(settings)?,
+                "current_line" | "symbol_highlight" | "colors" | "syntax" => bail!(
+                    "move [{section}] to themes/<name>.toml and set theme = \"<name>\" in config.toml"
+                ),
+                "view" => config.view.configure(settings)?,
+                "lsp" => config.lsp.configure(settings)?,
                 "popup" => config.popup.configure(settings)?,
                 _ => bail!("unknown section `{section}`"),
             }
@@ -249,6 +266,19 @@ impl Config {
 pub enum Context {
     Normal,
     Comments,
+    CommentEditor,
+    Popup,
+    Picker,
+}
+
+impl Context {
+    fn overlaps(self, other: Self) -> bool {
+        self == other
+            || matches!(
+                (self, other),
+                (Self::Comments, Self::Popup) | (Self::Popup, Self::Comments)
+            )
+    }
 }
 
 macro_rules! actions {
@@ -327,6 +357,21 @@ actions! {
     CommentEdit "comment_edit" Comments ["e"];
     CommentDelete "comment_delete" Comments ["x", "delete"];
     CommentCopy "comment_copy" Comments ["y"];
+    CommentNewline "comment_newline" CommentEditor ["ctrl+n"];
+    PopupWider "popup_wider" Popup ["alt+right", "shift+right", "alt+f"];
+    PopupNarrower "popup_narrower" Popup ["alt+left", "shift+left", "alt+b"];
+    PopupTaller "popup_taller" Popup ["alt+up"];
+    PopupShorter "popup_shorter" Popup ["alt+down"];
+    PickerUp "picker_up" Picker ["up"];
+    PickerDown "picker_down" Picker ["down"];
+    PickerNextTab "picker_next_tab" Picker ["tab"];
+    PickerPrevTab "picker_prev_tab" Picker ["shift+tab"];
+    PickerDetails "picker_details" Picker ["right"];
+    PickerList "picker_list" Picker ["left"];
+    PickerPageUp "picker_page_up" Picker ["pageup"];
+    PickerPageDown "picker_page_down" Picker ["pagedown"];
+    PickerFirst "picker_first" Picker ["home"];
+    PickerLast "picker_last" Picker ["end"];
 }
 
 /// A normalized key: `Char` never carries SHIFT (it is folded into the
@@ -434,7 +479,7 @@ impl Key {
         }
         let key = Self::new(code, mods);
         let reserved = match key.code {
-            KeyCode::Esc | KeyCode::Enter => key.mods.is_empty(),
+            KeyCode::Esc | KeyCode::Enter => true,
             KeyCode::Char('c') => key.mods == KeyModifiers::CONTROL,
             _ => false,
         };
@@ -442,6 +487,28 @@ impl Key {
             bail!("key `{spec}` is reserved");
         }
         Ok(key)
+    }
+
+    fn conflicts_with_input(self, action: Action) -> bool {
+        if !matches!(action.context(), Context::Picker | Context::CommentEditor)
+            || !self.mods.is_empty()
+        {
+            return false;
+        }
+        match self.code {
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete => true,
+            // These picker shortcuts yield to caret movement while editing the query.
+            KeyCode::Left => action != Action::PickerList,
+            KeyCode::Right => action != Action::PickerDetails,
+            KeyCode::Home | KeyCode::End => !matches!(
+                action,
+                Action::PickerFirst
+                    | Action::PickerLast
+                    | Action::PickerPageUp
+                    | Action::PickerPageDown
+            ),
+            _ => false,
+        }
     }
 
     fn label(self) -> String {
@@ -522,10 +589,41 @@ impl Default for Keymap {
 
 impl Keymap {
     pub fn action(&self, context: Context, event: &KeyEvent) -> Option<Action> {
-        let key = Key::from_event(event);
+        self.lookup(context, Key::from_event(event))
+    }
+
+    fn lookup(&self, context: Context, key: Key) -> Option<Action> {
         Action::ALL.iter().copied().find(|&action| {
             action.context() == context && self.bindings[action as usize].contains(&key)
         })
+    }
+
+    /// List navigation falls back to normal keys after popup and list commands.
+    pub fn list_labels(&self, action: Action, comments: bool) -> impl Iterator<Item = &str> {
+        self.bindings[action as usize]
+            .iter()
+            .zip(self.labels(action))
+            .filter_map(move |(&key, label)| {
+                (self.lookup(Context::Popup, key).is_none()
+                    && (!comments || self.lookup(Context::Comments, key).is_none()))
+                .then_some(label.as_str())
+            })
+    }
+
+    pub fn list_hint(&self, comments: bool) -> String {
+        let mut hint = String::new();
+        for action in [Action::Up, Action::Down] {
+            if let Some(label) = self.list_labels(action, comments).next() {
+                if !hint.is_empty() {
+                    hint.push('/');
+                }
+                hint.push_str(label);
+            }
+        }
+        if !hint.is_empty() {
+            hint.push_str(" select  ");
+        }
+        hint
     }
 
     /// Labels of all bindings, e.g. `["s", "Ctrl+R", "Cmd+R"]`; empty if unbound.
@@ -568,12 +666,15 @@ impl Keymap {
             let mut keys = Vec::with_capacity(specs.len());
             for spec in specs {
                 let key = Key::parse(spec).with_context(|| format!("`{name}`"))?;
+                if key.conflicts_with_input(action) {
+                    bail!("`{name}`: key `{spec}` is reserved for text editing");
+                }
                 if !keys.contains(&key) {
                     keys.push(key);
                 }
             }
             for (other, other_keys) in &configured {
-                if other.context() != action.context() {
+                if !other.context().overlaps(action.context()) {
                     continue;
                 }
                 if let Some(key) = keys.iter().find(|key| other_keys.contains(key)) {
@@ -595,7 +696,7 @@ impl Keymap {
             self.bindings[action as usize].retain(|key| {
                 !configured
                     .iter()
-                    .any(|(a, keys)| a.context() == action.context() && keys.contains(key))
+                    .any(|(a, keys)| a.context().overlaps(action.context()) && keys.contains(key))
             });
         }
         for (action, keys) in configured {
@@ -663,44 +764,53 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_current_line_settings() {
-        for (key, value) in [
-            ("style", "'bold'"),
-            ("color", "'#12ZZ00'"),
-            ("color", "42"),
-            ("colour", "'blue'"),
-        ] {
-            let message = error(&format!("[current_line]\n{key} = {value}"));
-            assert!(
-                message.contains(&format!("current_line.{key}")),
-                "{message}"
-            );
+    fn theme_paths_and_errors_are_relative_to_config() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let theme = dir.path().join("themes/review.toml");
+        assert!(Config::load_from(&path)?.theme.is_none());
+        std::fs::write(&path, "theme = 'review'\n[keys]\nquit = 'z'")?;
+        let error = || Config::load_from(&path).err().unwrap().to_string();
+        assert!(error().contains(&theme.display().to_string()));
+        std::fs::create_dir(theme.parent().unwrap())?;
+        std::fs::write(&theme, "[colors]\naccent='not a color'")?;
+        let message = error();
+        for part in ["config.toml", "review.toml", "colors.accent"] {
+            assert!(message.contains(part), "{message}");
         }
+        std::fs::write(&theme, "[colors]\naccent='cyan'")?;
+        PopupSize::default().save(&path)?;
+        let config = Config::load_from(&path)?;
+        assert_eq!(
+            config.theme.unwrap().colors.accent,
+            ratatui::style::Color::Cyan
+        );
+        assert_eq!(config.keys.label(Action::Quit), "z");
+        Ok(())
     }
 
     #[test]
-    fn symbol_highlight_settings_parse_and_reject_mistakes() {
-        let config = Config::parse(
-            "[symbol_highlight]\nbackground = '#102030'\ncurrent_background = 'cyan'\nborder = '#FFFFFF'\nbox = false\n",
-        )
-        .unwrap()
-        .symbol_highlight;
-        assert_eq!(config.background, Some(Color::Rgb(0x10, 0x20, 0x30)));
-        assert_eq!(config.current_background, Some(Color::Cyan));
-        assert_eq!(config.border, Some(Color::Rgb(255, 255, 255)));
-        assert!(!config.boxed);
-        assert!(Config::parse("").unwrap().symbol_highlight.boxed);
-        for (key, value) in [
-            ("background", "'#12ZZ00'"),
-            ("border", "1"),
-            ("box", "'yes'"),
-            ("fill", "'blue'"),
+    fn rejects_invalid_preferences() {
+        for value in ["1", "''", "'../escape'", "'/absolute'", "'a/b'"] {
+            assert!(error(&format!("theme = {value}")).contains("theme"));
+        }
+        for section in ["colors", "symbol_highlight", "current_line", "syntax"] {
+            assert!(error(&format!("[{section}]")).contains("themes/"));
+        }
+        for setting in [
+            "show_diff = 1",
+            "show_files = 'yes'",
+            "split = 86",
+            "split = 14",
+            "files_width = 15",
+            "diff_height = 3",
+            "branch_filter = 'all'",
+            "symbol_order = 1",
+            "preview_delay_ms = -1",
+            "watch_interval_ms = 60001",
+            "bogus = 1",
         ] {
-            let message = error(&format!("[symbol_highlight]\n{key} = {value}"));
-            assert!(
-                message.contains(&format!("symbol_highlight.{key}")),
-                "{message}"
-            );
+            assert!(error(&format!("[view]\n{setting}")).contains("view."));
         }
     }
 
@@ -756,6 +866,41 @@ mod tests {
         let keys = Config::parse("[keys]\nfirst_line = \"e\"\n").unwrap().keys;
         assert_eq!(keys.labels(Action::CommentEdit), ["e"]);
         assert_eq!(keys.labels(Action::FirstLine), ["e"]);
+    }
+
+    #[test]
+    fn popup_aliases_and_list_overrides_do_not_leak_into_normal_movement() {
+        let keys = Config::parse("[keys]\npopup_wider = 'j'\ncomment_edit = 'down'\n")
+            .unwrap()
+            .keys;
+        for (code, mods) in [
+            (KeyCode::Right, ALT),
+            (KeyCode::Right, SHIFT),
+            (KeyCode::Char('f'), ALT),
+        ] {
+            assert_eq!(keys.action(Context::Popup, &event(code, mods)), None);
+        }
+        assert_eq!(
+            keys.action(Context::Popup, &event(KeyCode::Char('j'), NONE)),
+            Some(Action::PopupWider)
+        );
+        assert_eq!(normal(&keys, KeyCode::Char('j'), NONE), Some(Action::Down));
+        assert!(keys.list_labels(Action::Down, false).eq(["↓"]));
+        assert!(keys.list_labels(Action::Down, true).next().is_none());
+        assert!(error("[keys]\npopup_wider = 'x'\ncomment_edit = 'x'").contains("both bound"));
+    }
+
+    #[test]
+    fn input_shortcuts_preserve_typing_and_confirmation() {
+        for binding in [
+            "comment_newline = 'a'",
+            "picker_down = 'space'",
+            "picker_up = 'left'",
+            "comment_newline = 'shift+enter'",
+            "picker_next_tab = 'ctrl+c'",
+        ] {
+            assert!(error(&format!("[keys]\n{binding}")).contains("reserved"));
+        }
     }
 
     #[test]

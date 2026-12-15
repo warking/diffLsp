@@ -9,13 +9,19 @@ pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
     };
     let items = &a.comments.items;
     match p {
-        Panel::Quit => message(f, rect, "Uncopied comments", &a.quit_prompt(), TEXT),
+        Panel::Quit => message(
+            f,
+            rect,
+            "Uncopied comments",
+            &a.quit_prompt(),
+            palette().text,
+        ),
         Panel::Delete(i) => message(
             f,
             rect,
             "Delete this comment?",
             &format!("{}\n\ny delete · Esc cancel", items[*i].location),
-            RED,
+            palette().removed,
         ),
         Panel::Edit {
             index,
@@ -35,7 +41,12 @@ pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
                 Constraint::Length(1),
             ])
             .areas(inner);
-            f.render_widget(Paragraph::new(location.as_str()).fg(GREEN).bg(BAR), loc);
+            f.render_widget(
+                Paragraph::new(location.as_str())
+                    .fg(palette().added)
+                    .bg(palette().bar),
+                loc,
+            );
             let (first, max) = editor.draw(f, body);
             scrollbar(
                 f,
@@ -43,7 +54,15 @@ pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
                 first,
                 max,
             );
-            f.render_widget("Enter save · ^N newline · Esc cancel".fg(ACCENT), help);
+            let hint = hint_bar(
+                &a.keys,
+                &[
+                    (None, "Enter save"),
+                    (Some(Action::CommentNewline), "newline"),
+                    (None, "Esc cancel"),
+                ],
+            );
+            f.render_widget(hint.fg(palette().accent), help);
         }
         Panel::List(i) => {
             let title = format!("Review comments · {} · session only", items.len());
@@ -54,7 +73,7 @@ pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
                     a.keys.label(Action::Comment),
                 );
                 let rect = fit_popup(f, rect, 3);
-                return message(f, rect, &title, &text, TEXT);
+                return message(f, rect, &title, &text, palette().text);
             }
             let width = rect.width - 2;
             let mut height = 0;
@@ -67,7 +86,12 @@ pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
                 cards.push((start..height, body));
             }
             height -= 1; // No separator after the last comment.
-            let hint_rows = if width < 62 { 2 } else { 1 };
+            let hint = a.comment_hints();
+            let hint_rows = if Span::raw(hint.as_str()).width() > width as usize {
+                2
+            } else {
+                1
+            };
             let rect = fit_popup(f, rect, height + hint_rows as usize);
             let inner = panel(f, rect, &title, true);
             let [feed, hints] =
@@ -98,8 +122,8 @@ pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
                 }
             }
             f.render_widget(
-                Paragraph::new(a.comment_hints())
-                    .fg(ACCENT)
+                Paragraph::new(hint)
+                    .fg(palette().accent)
                     .wrap(Wrap { trim: true }),
                 hints,
             );
@@ -116,18 +140,24 @@ fn card<'a>(
     active: bool,
     body: Vec<String>,
 ) {
-    let bar = || -> Span<'static> { if active { "▌".fg(ACCENT) } else { " ".into() } };
+    let bar = || -> Span<'static> {
+        if active {
+            "▌".fg(palette().accent)
+        } else {
+            " ".into()
+        }
+    };
     out.push(
         Line::from(vec![
             bar(),
-            format!("{:>2}  ", index + 1).fg(DIM),
+            format!("{:>2}  ", index + 1).fg(palette().dim),
             note.location.as_str().bold(),
-            format!("  {}", note.comparison()).fg(DIM),
+            format!("  {}", note.comparison()).fg(palette().dim),
         ])
         .style(if active {
-            Style::new().bg(ACTIVE).fg(Color::White)
+            Style::new().bg(palette().active).fg(palette().bright)
         } else {
-            Style::new().bg(BAR).fg(GREEN)
+            Style::new().bg(palette().bar).fg(palette().added)
         }),
     );
     let diff = note.side == Focus::Diff;
@@ -135,13 +165,13 @@ fn card<'a>(
     for (text, number) in code.take(MAX_CODE_LINES) {
         let number = number.map_or_else(|| "     ".into(), |n| format!("{:>5}", n + 1));
         let color = match text.as_bytes().first() {
-            Some(b'+') if diff => GREEN,
-            Some(b'-') if diff => RED,
-            _ => TEXT,
+            Some(b'+') if diff => palette().added,
+            Some(b'-') if diff => palette().removed,
+            _ => palette().text,
         };
         out.push(Line::from(vec![
             bar(),
-            format!("{number} │ ").fg(DIM),
+            format!("{number} │ ").fg(palette().dim),
             if text.contains('\t') {
                 text.replace('\t', text::TAB).fg(color)
             } else {
@@ -156,7 +186,7 @@ fn card<'a>(
                 "        … {} more lines",
                 note.numbers.len() - MAX_CODE_LINES
             )
-            .fg(DIM),
+            .fg(palette().dim),
         ]));
     }
     // Comment body: word-wrapped beneath a marker, so it reads apart from the quoted code.
@@ -164,11 +194,11 @@ fn card<'a>(
         out.push(Line::from(vec![
             bar(),
             if k == 0 {
-                " ✎  ".fg(Color::Yellow)
+                " ✎  ".fg(palette().warning)
             } else {
                 "    ".into()
             },
-            row.fg(Color::White),
+            row.fg(palette().bright),
         ]));
     }
     out.push(Line::default());

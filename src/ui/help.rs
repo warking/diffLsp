@@ -6,8 +6,10 @@ use crate::config::{Action, Keymap};
 enum Cap {
     Fixed(&'static str),
     Bound(Action),
+    CommentList(Action),
+    Results(Action),
 }
-use Cap::{Bound, Fixed};
+use Cap::{Bound, CommentList, Fixed, Results};
 
 type Entry = (&'static [Cap], &'static str);
 
@@ -116,7 +118,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
         &[
             (&[Bound(Action::Select)], "Select lines, then move"),
             (&[Bound(Action::Comment)], "Comment on line or range"),
-            (&[Fixed("Ctrl+N")], "Insert newline"),
+            (&[Bound(Action::CommentNewline)], "Insert newline"),
             (&[Fixed("Enter")], "Save comment"),
             (&[Bound(Action::Comments)], "All session comments"),
         ],
@@ -124,7 +126,10 @@ const GROUPS: &[(&str, &[Entry])] = &[
     (
         "In the comments list",
         &[
-            (&[Fixed("↑ ↓")], "Browse comments"),
+            (
+                &[CommentList(Action::Up), CommentList(Action::Down)],
+                "Browse comments",
+            ),
             (&[Fixed("Enter")], "Jump to source"),
             (&[Bound(Action::CommentEdit)], "Edit comment"),
             (&[Bound(Action::CommentDelete)], "Delete comment"),
@@ -142,14 +147,59 @@ const GROUPS: &[(&str, &[Entry])] = &[
     (
         "Pickers & results",
         &[
-            (&[Fixed("↑ ↓")], "Select a result"),
+            (
+                &[Bound(Action::PickerUp), Bound(Action::PickerDown)],
+                "Select picker item",
+            ),
+            (&[Bound(Action::PickerNextTab)], "Next filter / order"),
+            (&[Bound(Action::PickerPrevTab)], "Prior filter / order"),
+            (
+                &[Bound(Action::PickerDetails), Bound(Action::PickerList)],
+                "Commit details / list",
+            ),
+            (
+                &[Bound(Action::PickerNextTab), Bound(Action::PickerPrevTab)],
+                "Toggle commit details",
+            ),
+            (
+                &[Bound(Action::PickerPageUp), Bound(Action::PickerPageDown)],
+                "Page commit details",
+            ),
+            (
+                &[Bound(Action::PickerFirst), Bound(Action::PickerLast)],
+                "Details start / end",
+            ),
             (&[Fixed("Enter")], "Open file / return"),
-            (&[Fixed("Tab / Shift+Tab")], "Cycle branch filter"),
-            (&[Fixed("Tab / Shift+Tab")], "Cycle symbol order"),
-            (&[Fixed("Alt+← →"), Fixed("Shift+← →")], "List width"),
-            (&[Fixed("Alt+↓ ↑")], "List height"),
-            (&[Fixed("Tab → ←")], "Commit list / details"),
             (&[Fixed("Esc")], "Close picker or results"),
+        ],
+    ),
+    (
+        "Results & comments",
+        &[
+            (
+                &[Results(Action::Up), Results(Action::Down)],
+                "Select a result",
+            ),
+            (&[Bound(Action::PopupWider)], "Wider popup"),
+            (&[Bound(Action::PopupNarrower)], "Narrower popup"),
+            (&[Bound(Action::PopupTaller)], "Taller popup"),
+            (&[Bound(Action::PopupShorter)], "Shorter popup"),
+        ],
+    ),
+    (
+        "In shortcuts",
+        &[
+            (&[Bound(Action::Up), Bound(Action::Down)], "Scroll"),
+            (
+                &[Bound(Action::PageUp), Bound(Action::PageDown)],
+                "Page up / down",
+            ),
+            (&[Bound(Action::FirstLine), Bound(Action::LineStart)], "Top"),
+            (&[Bound(Action::LastLine), Bound(Action::LineEnd)], "Bottom"),
+            (
+                &[Fixed("Esc"), Bound(Action::Help), Bound(Action::Quit)],
+                "Close shortcuts",
+            ),
         ],
     ),
 ];
@@ -173,6 +223,8 @@ fn groups(keys: &Keymap) -> Vec<Group<'_>> {
                     for cap in caps {
                         match cap {
                             Fixed(caps) => labels.extend(caps.split_ascii_whitespace()),
+                            CommentList(action) => labels.extend(keys.list_labels(*action, true)),
+                            Results(action) => labels.extend(keys.list_labels(*action, false)),
                             Bound(action) => {
                                 labels.extend(keys.labels(*action).iter().map(String::as_str));
                             }
@@ -235,7 +287,7 @@ fn shortcut(f: &mut Frame, row: Rect, keys: &[&str], action: &str) {
     let action_width = Span::raw(action).width() as u16;
     let mut x = row.x;
     for (i, &key) in keys.iter().enumerate() {
-        let label = key.fg(ACCENT).bold();
+        let label = key.fg(palette().accent).bold();
         let width = label.width() as u16;
         // Extra aliases yield to the action text; nothing spills past the row.
         let action_x = (x + width + 3).max(row.x + offset);
@@ -243,13 +295,17 @@ fn shortcut(f: &mut Frame, row: Rect, keys: &[&str], action: &str) {
             break;
         }
         let cap = Rect::new(x, row.y, width + 2, 1);
-        f.buffer_mut().set_style(cap, Style::new().bg(BAR));
+        f.buffer_mut()
+            .set_style(cap, Style::new().bg(palette().bar));
         f.render_widget(label, Rect::new(x + 1, row.y, width, 1));
         x += width + 3;
     }
     x = x.max(row.x + offset);
     if x < row.right() {
-        f.render_widget(action.fg(TEXT), Rect::new(x, row.y, row.right() - x, 1));
+        f.render_widget(
+            action.fg(palette().text),
+            Rect::new(x, row.y, row.right() - x, 1),
+        );
     }
 }
 
@@ -270,7 +326,7 @@ pub(super) fn draw(f: &mut Frame, rect: Rect, scroll: usize, keys: &Keymap) {
     if sheet.max_scroll() > 0 {
         let progress = format!(" {}–{end} / {} ", scroll + 1, sheet.rows);
         let top = Rect::new(inner.x, rect.y, inner.width - 1, 1);
-        f.render_widget(Line::from(progress).fg(TEXT).right_aligned(), top);
+        f.render_widget(Line::from(progress).fg(palette().text).right_aligned(), top);
     }
     scrollbar(
         f,
@@ -290,7 +346,7 @@ pub(super) fn draw(f: &mut Frame, rect: Rect, scroll: usize, keys: &Keymap) {
             for index in start.max(scroll)..end.min(start + group.rows.len() * sheet.lines + 1) {
                 let row = Rect::new(x, inner.y + (index - scroll) as u16, stride - 2, 1);
                 if index == start {
-                    f.render_widget(group.title.fg(GREEN).bold(), row);
+                    f.render_widget(group.title.fg(palette().added).bold(), row);
                 } else {
                     let i = index - start - 1;
                     let (keys, action) = &group.rows[i / sheet.lines];
@@ -299,7 +355,7 @@ pub(super) fn draw(f: &mut Frame, rect: Rect, scroll: usize, keys: &Keymap) {
                     } else if i % 2 == 0 {
                         shortcut(f, row, keys, "");
                     } else {
-                        f.render_widget(action.fg(TEXT), row);
+                        f.render_widget(action.fg(palette().text), row);
                     }
                 }
             }
@@ -307,19 +363,47 @@ pub(super) fn draw(f: &mut Frame, rect: Rect, scroll: usize, keys: &Keymap) {
         start += height;
     }
 
-    let scroll_keys = match inner.width {
-        52.. => "↑↓  j/k  PageUp  PageDown",
-        40.. => "↑↓ j/k PgUp PgDn",
-        _ => "↑↓",
-    };
-    let hints = Line::from(vec![
-        scroll_keys.fg(ACCENT).bold(),
-        " Scroll   ".fg(TEXT),
-        "? Esc q".fg(ACCENT).bold(),
-        " Close".fg(TEXT),
+    let first = |action| keys.labels(action).first().map(String::as_str);
+    let mut close = String::new();
+    if let Some(help) = first(Action::Help) {
+        close.push_str(help);
+        close.push(' ');
+    }
+    close.push_str("Esc");
+    if let Some(quit) = first(Action::Quit) {
+        close.push(' ');
+        close.push_str(quit);
+    }
+    let mut spans = Vec::with_capacity(4);
+    let mut remaining =
+        (inner.width as usize).saturating_sub(Span::raw(close.as_str()).width() + 16);
+    let mut scroll_keys = String::new();
+    for action in [Action::Up, Action::Down, Action::PageUp, Action::PageDown] {
+        if let Some(key) = first(action) {
+            let width = Span::raw(key).width() + usize::from(!scroll_keys.is_empty());
+            if width > remaining {
+                break;
+            }
+            remaining -= width;
+            if !scroll_keys.is_empty() {
+                scroll_keys.push(' ');
+            }
+            scroll_keys.push_str(key);
+        }
+    }
+    if !scroll_keys.is_empty() {
+        spans.extend([
+            scroll_keys.fg(palette().accent).bold(),
+            " Scroll   ".fg(palette().text),
+        ]);
+    }
+    spans.extend([
+        close.fg(palette().accent).bold(),
+        " Close".fg(palette().text),
     ]);
+    let hints = Line::from(spans);
     let footer = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
-    f.render_widget(Paragraph::new(hints).centered().bg(BAR), footer);
+    f.render_widget(Paragraph::new(hints).centered().bg(palette().bar), footer);
 }
 
 #[cfg(test)]
@@ -372,11 +456,19 @@ fn shortcuts_follow_the_keymap() {
     let config = "[keys]\n\
         peek_definition = \"ctrl+k\"\n\
         references = []\n\
+        comment_newline = 'ctrl+t'\n\
+        popup_wider = 'F8'\n\
+        picker_up = 'ctrl+p'\n\
+        help = 'H'\n\
+        quit = []\n\
         symbols = [\"alt+shift+f1\", \"alt+shift+f2\", \"alt+shift+f3\", \"alt+shift+f4\", \"alt+shift+f5\"]\n";
     let keys = crate::config::Config::parse(config).unwrap().keys;
     for width in [42, 80, 120] {
         let pages = pages(width, &keys);
         assert!(pages.contains("Ctrl+K"), "{width}");
+        assert!(pages.contains("H Esc Close"));
+        assert!(pages.contains("Ctrl+T") && !pages.contains("Ctrl+N"));
+        assert!(pages.contains("Ctrl+P") && pages.contains("F8"));
         assert!(!pages.contains("F11"), "{width}");
         assert!(!pages.contains("List all references"), "{width}");
         assert!(pages.contains("Alt+Shift+F1"), "{width}");

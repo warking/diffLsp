@@ -15,7 +15,6 @@ use std::{
 
 const CACHE_MAX_ENTRIES: usize = 16;
 const CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
-const FILE_LOAD_DELAY: Duration = Duration::from_millis(30);
 
 // Only immutable comparisons are cached. File indices are stable until refresh.
 #[derive(Default)]
@@ -115,8 +114,7 @@ pub struct App {
     pub search: String,
     pub comments: Comments,
     pub keys: Keymap,
-    pub current_line: config::CurrentLine,
-    pub symbol_highlight: config::SymbolHighlight,
+    preferences: config::View,
     pub popup: config::PopupSize,
 }
 
@@ -132,8 +130,8 @@ impl App {
             repo,
             branch: String::new(),
             review_branch: None,
-            branch_filter: BranchFilter::Both,
-            symbol_order: SymbolOrder::File,
+            branch_filter: config.view.branch_filter,
+            symbol_order: config.view.symbol_order,
             mode,
             view: None,
             files: vec![],
@@ -144,19 +142,18 @@ impl App {
             watch: None,
             focus: Focus::Files,
             review: Review::default(),
-            show_diff,
-            show_files: true,
-            split: 50,
-            files_width: None,
-            diff_height: None,
+            show_diff: show_diff && config.view.show_diff,
+            show_files: config.view.show_files,
+            split: config.view.split,
+            files_width: config.view.files_width,
+            diff_height: config.view.diff_height,
             notice: String::new(),
             modal: None,
-            semantic: Semantic::new(trust),
+            semantic: Semantic::new(trust, config.lsp),
             search: String::new(),
             comments: Comments::default(),
             keys: config.keys,
-            current_line: config.current_line,
-            symbol_highlight: config.symbol_highlight,
+            preferences: config.view,
             popup: config.popup,
         };
         let mut files = a.repo.files(&a.mode)?;
@@ -168,6 +165,9 @@ impl App {
             }
         }
         a.set_comparison(a.mode.clone(), None, files)?;
+        if !a.show_files && a.review.docs.iter().any(|d| d.present) {
+            a.focus = a.review.preferred();
+        }
         Ok(a)
     }
     pub fn review_branch(&self) -> Option<&str> {
@@ -182,8 +182,9 @@ impl App {
     }
     fn set_comparison(&mut self, mode: Mode, view: Option<Action>, files: Vec<File>) -> Result<()> {
         let branch = self.repo.head_name()?;
-        let watch = matches!(mode, Mode::Working | Mode::Base(_))
-            .then(|| watch::Watch::new(&self.repo, mode.clone()))
+        let interval = self.preferences.watch_interval;
+        let watch = (!interval.is_zero() && matches!(mode, Mode::Working | Mode::Base(_)))
+            .then(|| watch::Watch::new(&self.repo, mode.clone(), interval))
             .transpose()?;
         self.watch = watch;
         self.cache.clear();
@@ -229,7 +230,8 @@ impl App {
             return;
         }
         self.index = i;
-        self.load_due = (self.loaded != Some(i)).then(|| Instant::now() + FILE_LOAD_DELAY);
+        self.load_due =
+            (self.loaded != Some(i)).then(|| Instant::now() + self.preferences.preview_delay);
     }
     /// Ensures the currently selected file is loaded before inspecting `review`.
     fn flush_load(&mut self) {
@@ -390,22 +392,14 @@ impl App {
         match modal {
             Modal::Comments(panel) => return self.comment_key(panel, event),
             Modal::Help(scroll) => {
-                if matches!(key, Char('?' | 'q')) {
-                    return Ok(false);
-                }
                 self.modal = Some(Modal::Help(scroll));
+                let Some(action) = self.keys.action(config::Context::Normal, event) else {
+                    return Ok(false);
+                };
                 let (w, h) = crossterm::terminal::size()?;
                 let area = ratatui::layout::Rect::new(0, 0, w, h);
                 let page = area.height.saturating_sub(3).max(1) as isize;
-                let step = match key {
-                    Char('j') | Down => 1,
-                    Char('k') | Up => -1,
-                    PageDown => page,
-                    PageUp => -page,
-                    Home => isize::MIN,
-                    End => isize::MAX,
-                    _ => 0,
-                };
+                let step = Self::list_step(action, page);
                 let max = crate::ui::help::max_scroll(area, &self.keys);
                 self.modal = Some(Modal::Help(
                     scroll.min(max).saturating_add_signed(step).min(max),
@@ -468,7 +462,7 @@ impl App {
                 self.modal = Some(Modal::Commit(msg));
             }
             Modal::Pick(mut picker) => {
-                if let Some(index) = picker.key(event) {
+                if let Some(index) = picker.key(event, &self.keys) {
                     self.choose(picker.items.swap_remove(index).1)?;
                 } else {
                     if let Some(filter) = picker.branch_filter {
@@ -546,6 +540,14 @@ impl App {
             .unwrap();
         self.review.mark = None;
     }
+    fn list_step(action: Action, page: isize) -> isize {
+        match action {
+            Action::LineStart => isize::MIN,
+            Action::LineEnd => isize::MAX,
+            _ => navigation::vertical_step(action, page, (page / 2).max(1)),
+        }
+    }
+
     fn peek_key(&mut self, peek: &mut Peek, event: &KeyEvent) -> Result<()> {
         if event.code == Enter {
             if peek.expanded.take().is_some() {
@@ -576,11 +578,7 @@ impl App {
                 }
             }
         } else {
-            let step = match event.code {
-                Home => isize::MIN,
-                End => isize::MAX,
-                _ => action.map_or(0, |a| navigation::vertical_step(a, 8, 0)),
-            };
+            let step = action.map_or(0, |a| Self::list_step(a, 8));
             if step != 0 {
                 peek.select(peek.index.saturating_add_signed(step));
             }
@@ -700,21 +698,13 @@ impl App {
         if matches!(
             self.modal,
             Some(Modal::Peek(_) | Modal::Comments(Panel::List(_)))
-        ) {
-            let direction = match (event.modifiers, key) {
-                (Mod::ALT, Left | Right | Up | Down) | (Mod::SHIFT, Left | Right) => Some(key),
-                // macOS terminals may send Option+Left/Right as Esc+b/f.
-                (Mod::ALT, Char('b')) => Some(Left),
-                (Mod::ALT, Char('f')) => Some(Right),
-                _ => None,
-            };
-            if let Some(direction) = direction {
-                self.popup.resize(direction)?;
-                self.notice = format!("Popup: {}% × {}%", self.popup.width, self.popup.height);
-                return Ok(false);
-            }
+        ) && let Some(action) = self.keys.action(config::Context::Popup, &event)
+        {
+            self.popup.resize(action)?;
+            self.notice = format!("Popup: {}% × {}%", self.popup.width, self.popup.height);
+            return Ok(false);
         }
-        let interrupt = key == Char('c') && event.modifiers.contains(Mod::CONTROL);
+        let interrupt = key == Char('c') && event.modifiers == Mod::CONTROL;
         // Ctrl+C quits from anywhere; a second press on the uncopied warning confirms.
         if interrupt && matches!(self.modal, Some(Modal::Comments(Panel::Quit))) {
             return Ok(true);
@@ -910,30 +900,38 @@ impl App {
         };
         match self.focus {
             Focus::Files => {
-                self.files_width = (step != 0).then(|| {
+                self.files_width = if step == 0 {
+                    self.preferences.files_width
+                } else {
                     let columns = i32::from(ui::files_width(self, body.width)) + 4 * step;
-                    columns
-                        .min(i32::from(body.width / 2))
-                        .max(i32::from(ui::FILES_MIN)) as u16
-                });
+                    Some(
+                        columns
+                            .min(i32::from(body.width / 2))
+                            .max(i32::from(ui::FILES_MIN)) as u16,
+                    )
+                };
                 let columns = ui::files_width(self, body.width);
                 self.notice = format!("File list {columns} columns");
             }
             Focus::Old | Focus::New => {
                 let left = (step > 0) == (self.focus == Focus::Old);
                 self.split = match step {
-                    0 => 50,
+                    0 => self.preferences.split,
                     _ if left => (self.split + 5).min(85),
                     _ => self.split.saturating_sub(5).max(15),
                 };
                 self.notice = format!("Previous {}% · Current {}%", self.split, 100 - self.split);
             }
             Focus::Diff => {
-                self.diff_height = (step != 0).then(|| {
+                self.diff_height = if step == 0 {
+                    self.preferences.diff_height
+                } else {
                     let rows = i32::from(ui::diff_height(self, body.height)) + 2 * step;
-                    rows.min(i32::from(ui::diff_max(body.height)))
-                        .max(i32::from(ui::DIFF_MIN)) as u16
-                });
+                    Some(
+                        rows.min(i32::from(ui::diff_max(body.height)))
+                            .max(i32::from(ui::DIFF_MIN)) as u16,
+                    )
+                };
                 let rows = ui::diff_height(self, body.height);
                 self.notice = format!("Diff {rows} rows");
             }
@@ -944,6 +942,33 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_view_survives_pane_resets_and_refresh() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        std::fs::write(dir.path().join("test.rs"), "fn main() {}\n")?;
+        let config = config::Config::parse(
+            "[view]\nshow_files=false\nshow_diff=false\nsplit=65\nfiles_width=22\ndiff_height=9\nwatch_interval_ms=0\nbranch_filter='remote'\nsymbol_order='type'",
+        )?;
+        let mut app = App::new(repo, Mode::Working, true, None, config)?;
+        assert!(!app.show_files && !app.show_diff && app.focus == Focus::New);
+        assert!(app.branch_filter == BranchFilter::Remote && app.symbol_order == SymbolOrder::Type);
+        app.run(Action::Refresh)?;
+        assert!(app.watch.is_none());
+        app.run(Action::ToggleDiff)?;
+        for pane in [Focus::New, Focus::Diff, Focus::Files] {
+            app.focus = pane;
+            app.resize_pane(Action::GrowPane, 120, 40);
+            app.resize_pane(Action::ResetPanes, 120, 40);
+        }
+        assert_eq!(
+            (app.split, app.files_width, app.diff_height),
+            (65, Some(22), Some(9))
+        );
+        Ok(())
+    }
 
     #[test]
     fn expanded_lookup_navigates_without_replacing_the_result_or_review() -> Result<()> {
@@ -1148,6 +1173,11 @@ mod tests {
         assert_eq!(press(&mut app, Char('g'))?, 0);
         assert_eq!(press(&mut app, End)?, 29);
         assert_eq!(press(&mut app, Home)?, 0);
+        app.keys = config::Config::parse("[keys]\nline_end = 'z'\nup = 'i'\n")?.keys;
+        assert_eq!(press(&mut app, End)?, 0);
+        assert_eq!(press(&mut app, Char('z'))?, 29);
+        assert_eq!(press(&mut app, Up)?, 29);
+        assert_eq!(press(&mut app, Char('i'))?, 28);
         Ok(())
     }
 

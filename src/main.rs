@@ -9,6 +9,7 @@ mod review;
 mod semantic;
 mod term;
 mod text;
+mod theme;
 mod ui;
 mod workspace;
 
@@ -53,7 +54,7 @@ fn main() -> Result<()> {
             "-C" => root = args.next().context("-C requires a directory")?.into(),
             "--staged" | "--cached" => staged = true,
             "--no-diff" => show_diff = false,
-            "--trust" => trust = Some(true),
+            "--trust" => trust = trust.or(Some(true)),
             "--no-lsp" => trust = Some(false),
             _ if arg.starts_with('-') => bail!("Unknown option: {arg}\n{USAGE}"),
             _ => revisions.push(arg),
@@ -67,7 +68,10 @@ fn main() -> Result<()> {
         _ => bail!(USAGE),
     };
     // Load before entering the alternate screen so a config error prints normally.
-    let config = config::Config::load()?;
+    let mut config = config::Config::load()?;
+    if let Some(theme) = config.theme.take() {
+        theme.install();
+    }
     workspace::cleanup_abandoned(&env::temp_dir());
     let mut app = app::App::new(repo, mode, show_diff, trust, config)?;
     // try_init's panic hook restores the screen; this guard's Drop also runs

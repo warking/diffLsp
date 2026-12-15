@@ -5,6 +5,7 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -216,9 +217,14 @@ pub(super) struct Candidates {
 }
 
 impl Language {
-    pub fn discover(&self, checkout: &Path, relative: &Path) -> Result<Candidates> {
-        if let Some(name) = env::var_os("DIFFLSP_SERVER") {
-            let path = executable(&name).context("DIFFLSP_SERVER is not executable")?;
+    pub fn discover(
+        &self,
+        checkout: &Path,
+        relative: &Path,
+        custom: Option<(Arc<OsStr>, &'static str)>,
+    ) -> Result<Candidates> {
+        if let Some((name, source)) = custom {
+            let path = executable(&name).with_context(|| format!("{source} is not executable"))?;
             return Ok(Candidates {
                 installed: vec![],
                 custom: Some(Command::new(path)),

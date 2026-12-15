@@ -5,69 +5,9 @@ use std::{
 };
 
 use ratatui::style::{Color, Modifier};
-use serde_json::Value;
-use syntect::{
-    easy::HighlightLines,
-    highlighting::{Color as SyntaxColor, FontStyle, StyleModifier, Theme, ThemeItem},
-    parsing::SyntaxSet,
-};
+use syntect::{easy::HighlightLines, highlighting::FontStyle, parsing::SyntaxSet};
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
-
-/// `#RRGGBB` (any alpha suffix is ignored).
-fn hex(text: &str) -> SyntaxColor {
-    let rgb = text
-        .strip_prefix('#')
-        .and_then(|digits| u32::from_str_radix(digits.get(..6)?, 16).ok())
-        .expect("theme colors are #RRGGBB");
-    let [_, r, g, b] = rgb.to_be_bytes();
-    SyntaxColor { r, g, b, a: 255 }
-}
-
-/// Cursor's "Default Dark Modern" token colors: the rules of `dark_vs.json`
-/// then `dark_plus.json` from Cursor's theme-defaults extension, in include
-/// order so later rules win ties as they do in the editor.
-static THEME: LazyLock<Theme> = LazyLock::new(|| {
-    let json: Value = serde_json::from_str(include_str!("../themes/cursor-dark-modern.json"))
-        .expect("valid theme JSON");
-    let mut theme = Theme::default();
-    theme.settings.foreground = json["foreground"].as_str().map(hex);
-    theme.scopes = json["tokenColors"]
-        .as_array()
-        .expect("theme has tokenColors")
-        .iter()
-        .map(|rule| {
-            let scope = match &rule["scope"] {
-                Value::Array(scopes) => scopes
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                scope => scope.as_str().expect("scope is a string").to_owned(),
-            };
-            let settings = &rule["settings"];
-            let font_style = settings["fontStyle"].as_str().map(|styles| {
-                styles
-                    .split_whitespace()
-                    .fold(FontStyle::empty(), |font, style| match style {
-                        "bold" => font | FontStyle::BOLD,
-                        "italic" => font | FontStyle::ITALIC,
-                        "underline" => font | FontStyle::UNDERLINE,
-                        _ => font,
-                    })
-            });
-            ThemeItem {
-                scope: scope.parse().expect("valid syntax selector"),
-                style: StyleModifier {
-                    foreground: settings["foreground"].as_str().map(hex),
-                    font_style,
-                    ..StyleModifier::default()
-                },
-            }
-        })
-        .collect();
-    theme
-});
 
 pub struct Token {
     pub end: usize,
@@ -87,7 +27,7 @@ fn find_syntax(path: &Path, text: &str) -> Option<&'static syntect::parsing::Syn
 }
 
 fn parser(syntax: &syntect::parsing::SyntaxReference) -> HighlightLines<'static> {
-    HighlightLines::new(syntax, &THEME)
+    HighlightLines::new(syntax, &crate::theme::active().syntax)
 }
 
 fn line_tokens(parser: &mut HighlightLines<'_>, line: &str) -> Vec<Token> {
@@ -97,7 +37,11 @@ fn line_tokens(parser: &mut HighlightLines<'_>, line: &str) -> Vec<Token> {
         for (style, part) in parts {
             end += part.len();
             let fg = style.foreground;
-            let color = Color::Rgb(fg.r, fg.g, fg.b);
+            let color = if fg.a == 0 {
+                crate::theme::palette().text
+            } else {
+                Color::Rgb(fg.r, fg.g, fg.b)
+            };
             let modifier = [
                 (FontStyle::BOLD, Modifier::BOLD),
                 (FontStyle::ITALIC, Modifier::ITALIC),
@@ -201,6 +145,27 @@ mod tests {
             .flatten()
             .collect();
         assert_ne!(syntax.tokens(1)[0].color, syntax.tokens(3)[0].color);
+    }
+
+    #[test]
+    fn custom_syntax_can_override_or_replace_the_bundled_rules() {
+        let syntax = find_syntax(Path::new("main.rs"), "").unwrap();
+        for inherit in [true, false] {
+            let theme = crate::theme::Theme::parse(&format!("[syntax]\ninherit = {inherit}\nrules = [{{ scope = 'comment', foreground = '#123456', style = 'bold italic' }}]")).unwrap();
+            let mut parser = HighlightLines::new(syntax, &theme.syntax);
+            let tokens = line_tokens(&mut parser, "// comment\n");
+            assert_eq!(tokens[0].color, Color::Rgb(18, 52, 86));
+            assert_eq!(tokens[0].modifier, Modifier::BOLD | Modifier::ITALIC);
+            let tokens = line_tokens(&mut parser, "fn main() {}\n");
+            assert_eq!(
+                tokens[0].color,
+                if inherit {
+                    Color::Rgb(86, 156, 214)
+                } else {
+                    crate::theme::palette().text
+                }
+            );
+        }
     }
 
     #[test]

@@ -9,8 +9,6 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-const INTERVAL: Duration = Duration::from_millis(750);
-
 type Stamp = (SystemTime, u64, fs::Permissions);
 
 fn stamp(path: &Path) -> Option<Stamp> {
@@ -29,19 +27,21 @@ pub(super) struct Watch {
     index_path: PathBuf,
     index: Option<Stamp>,
     disk: Option<Stamp>,
+    interval: Duration,
     next: Instant,
     pending: Option<JoinHandle<Result<Scan>>>,
 }
 
 impl Watch {
-    pub(super) fn new(repo: &Repo, mode: Mode) -> Result<Self> {
+    pub(super) fn new(repo: &Repo, mode: Mode, interval: Duration) -> Result<Self> {
         let path = repo.run(&["rev-parse", "--git-path", "index"])?;
         Ok(Self {
             mode,
             index_path: repo.root.join(path.trim_end_matches('\n')),
             index: None,
             disk: None,
-            next: Instant::now() + INTERVAL,
+            interval,
+            next: Instant::now() + interval,
             pending: None,
         })
     }
@@ -60,7 +60,7 @@ impl Watch {
             if !job.is_finished() {
                 return None;
             }
-            self.next = Instant::now() + INTERVAL;
+            self.next = Instant::now() + self.interval;
             return self.pending.take()?.join().ok();
         }
         if Instant::now() >= self.next {

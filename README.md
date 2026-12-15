@@ -13,7 +13,7 @@ Git and language servers run as external processes; diffLsp is a single native R
 - **Navigation** — in-file search, go to line, next/previous occurrence of the highlighted symbol, and a minimap on the pane border showing the cursor and every occurrence.
 - **Review comments** — comment on a line or range, edit or delete comments, browse them with their quoted code in one list, and copy them all as Markdown for an AI agent.
 - **Configurable keys** — rebind any action in `~/.config/diffLsp/config.toml`.
-- **Cursor colors** — syntax and editor colors follow Cursor's *Default Dark Modern* theme (`themes/cursor-dark-modern.json`), drawn on its `#1F1F1F` editor background.
+- **External themes** — customize editor, diff, popup and syntax colors in one theme file. The built-in theme is [Cursor Default Dark Modern](themes/cursor-dark-modern.toml).
 
 ## Install
 
@@ -77,7 +77,7 @@ These are the defaults; see [Configuration](#configuration) to change them. `Esc
 | `D` | Toggle the unified diff |
 | `Cmd+B` | Show / hide the file list |
 | `Ctrl+Cmd+=` / `Ctrl+Cmd+-` | Grow / shrink the focused pane: the file list or a source pane wider, the unified diff taller |
-| `Ctrl+Cmd+0` | Reset the focused pane's size (source panes back to equal) |
+| `Ctrl+Cmd+0` | Reset the focused pane to its configured size (equal sources by default) |
 | `Esc` | Clear selection, or return to the file list |
 
 Worktree (`1`, or `B` with a commit) watches for changes automatically, including new files, deletions and edits to the selected file. The list and diff update about once a second, keeping the current file selected when possible. Updates pause while a dialog is open. Other views don't watch; use `r` to refresh manually.
@@ -143,37 +143,95 @@ The copied Markdown lists each comment with its file, line range, revision and q
 
 diffLsp reads `$XDG_CONFIG_HOME/diffLsp/config.toml`, or `~/.config/diffLsp/config.toml` when `XDG_CONFIG_HOME` is unset. The file is optional; a mistake in it (unknown action, bad key, conflicting bindings) stops diffLsp at startup with the file path and the problem.
 
+Start with [config.toml](config.toml) or just the settings you need. Restart to load changes. For example:
+
+```text
+~/.config/diffLsp/
+  config.toml
+  themes/
+    review.toml
+```
+
+```toml
+# config.toml
+theme = "review"                    # before any [section]
+
+[view]
+show_files = true
+show_diff = true                     # --no-diff always hides it at startup
+split = 50                           # previous pane %, 15–85
+# files_width = 28                   # columns, minimum 16
+# diff_height = 10                   # rows, minimum 4
+branch_filter = "both"               # both, local, remote
+symbol_order = "file"                # file, name, type
+watch_interval_ms = 750              # 0–60000; 0 disables polling
+preview_delay_ms = 30                # 0–5000; file list selection delay
+
+[lsp]
+enabled = true                       # false disables even with --trust
+timeout_ms = 30000                   # 1–300000
+# server = "rust-analyzer"           # one executable for all files, no arguments
+
+[popup]
+width = 70
+height = 70
+
+[keys]
+peek_definition = "ctrl+k"           # a string or list replaces the defaults
+references = ["F12", "shift+F12"]
+half_page_down = []                  # unbind
+symbols = ["s", "ctrl+p"]
+```
+
+Omit `files_width` and `diff_height` to size panes automatically. Sizes are capped to fit the terminal. `show_files = false` starts in the source when available; focusing the file list still reveals it. Branch and symbol settings choose the initial picker tabs. Language-server [environment variables](#environment) override the file; `--no-lsp` always disables servers. A config file cannot grant trust.
+
+### Popups
+
 Definition (`F11`), References (`F12`) and the comments list (`C`) share the size saved under `[popup]`. Use `Alt+←` / `Alt+→` for width and `Alt+↓` / `Alt+↑` for maximum height. For terminals that intercept horizontal shortcuts, `Shift+←` / `Shift+→` and `Alt+B` / `Alt+F` also work.
 
 Dimensions are saved automatically as percentages of the terminal (40–80, in steps of 5). Short previews shrink to fit. Other popups keep their own sizes, so filtering a list leaves its search field in place.
+
+### Themes
+
+`theme = "review"` selects `themes/review.toml` relative to `config.toml`, not the repository. Use letters, digits, hyphens and underscores, without an extension. Omit `theme` for the built-in colors. The name `cursor-dark-modern` loads a user file if present, otherwise the built-in version. Other missing files are errors.
+
+**Migrating:** move `[current_line]` and `[symbol_highlight]` from `config.toml` to your theme file. All appearance settings belong there. Omitted settings inherit the [bundled theme](themes/cursor-dark-modern.toml), which lists every palette key and syntax rule.
+
+```toml
+# themes/review.toml
+[colors]
+background = "#181A20"
+accent = "cyan"
+inserted_line = "#143824"
+removed_line = "#462330"
+
+[current_line]
+style = "underline"
+color = "#72D3EB"
+
+[symbol_highlight]
+background = "#2E5345"
+current_background = "#408F72"
+border = "#FFFFFF"
+mark = "#60FEC4"
+box = true
+
+[syntax]
+rules = [
+  { scope = "comment", foreground = "#90AE80", style = "italic" },
+  { scope = "keyword, storage", foreground = "#CF8CF0" },
+]
+```
+
+UI colors accept `#RRGGBB` or terminal names like `cyan`. Syntax rules use TextMate selectors, `#RRGGBB` foregrounds and/or a space-separated `style` (`bold`, `italic`, `underline`, or `""` to clear). Rules extend the defaults; set `inherit = false` under `[syntax]` to start with no rules. Unstyled text follows `colors.text`.
 
 The source and unified diff panes underline the current line by default, keeping addition, deletion and selection backgrounds visible. Set `style = "whole_line"` to use a background instead. The optional `color` sets the underline or background in all panes. Omit it for distinct focused and unfocused colors. Terminals without underline color support may use the text color.
 
 Occurrences of the symbol under the cursor are filled and boxed by a line above and below (a terminal cell has no room for sides), like Cursor's word highlight border. The occurrence at the cursor gets a stronger fill, and writes (as the language server reports them) a double line below. They also show in the unified diff and on unchanged lines of the other source pane. `border` colors the box and the text inside it, since terminals draw the top line in the text color; kitty doesn't draw top lines at all. `box = false` keeps only the fills, and the line below writes.
 
-```toml
-[popup]
-width = 70
-height = 70
+### Key bindings
 
-[current_line]
-style = "underline"                 # or "whole_line"
-color = "#72D3EB"                   # optional: #RRGGBB or a name like "cyan"
-
-[symbol_highlight]                  # all optional
-background = "#2E5345"
-current_background = "#408F72"
-border = "#FFFFFF"
-box = true
-
-[keys]
-peek_definition = "ctrl+k"          # a string or a list; replaces the default keys
-references = ["F12", "shift+F12"]
-half_page_down = []                 # unbind
-symbols = ["s", "ctrl+p"]
-```
-
-A key is a character (`"G"` and `"g"` differ) or a named key — `tab`, `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right`, `f1`–`f24` — optionally prefixed with `ctrl+`, `alt+`, `shift+` and `cmd+` (also `super+`). `esc`, `enter` and `ctrl+c` cannot be rebound. A key you assign is taken from any action that only had it as a default; two actions you configure yourself may not share a key.
+A key is a character (`"G"` and `"g"` differ) or a named key (`tab`, `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right`, `f1`–`f24`), optionally prefixed with `ctrl+`, `alt+`, `shift+` and `cmd+` (also `super+`). `esc`, `enter`, `ctrl+c` and confirmation prompts stay fixed. Within a context, a custom binding takes precedence over a default, and two explicitly configured actions cannot share a key. Popup resize shortcuts take priority while a resizable popup is open. Use modified keys or function keys in text-entry dialogs to avoid interfering with typing.
 
 | Group | Actions |
 |---|---|
@@ -184,6 +242,9 @@ A key is a character (`"G"` and `"g"` differ) or a named key — `tab`, `space`,
 | Code intelligence | `symbols` `next_occurrence` `prev_occurrence` `peek_definition` `references` |
 | Staging and comments | `stage` `select` `comment` `comments` |
 | Comments list | `comment_edit` `comment_delete` `comment_copy` |
+| Comment editor | `comment_newline` |
+| Popup size | `popup_wider` `popup_narrower` `popup_taller` `popup_shorter` |
+| Pickers | `picker_up` `picker_down` `picker_next_tab` `picker_prev_tab` `picker_details` `picker_list` `picker_page_up` `picker_page_down` `picker_first` `picker_last` |
 
 ## Language servers
 

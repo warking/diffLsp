@@ -1,5 +1,6 @@
 use crate::{
     app::{Modal, Picker, SymbolOrder},
+    config::lsp::Lsp,
     git::{File, Mode, Repo},
     lsp::{Client, Location, Lookup, Range, Reaper, Reply, Summary, Symbol},
     navigation::{Hover, Peek, ReaderClient, Request},
@@ -15,6 +16,7 @@ use std::{
 #[derive(Default)]
 pub struct Semantic {
     pub trust: Option<bool>,
+    lsp: Lsp,
     workspaces: Option<[Workspace; 2]>,
     /// Per side: not started, running, or why it failed to start. A failure is
     /// kept until the file closes, so it is neither retried nor re-reported.
@@ -67,9 +69,11 @@ fn waiting_for(modal: Option<&Modal>, id: u64) -> Option<Request> {
 }
 
 impl Semantic {
-    pub fn new(trust: Option<bool>) -> Self {
+    pub fn new(trust: Option<bool>, mut lsp: Lsp) -> Self {
+        lsp.apply_env(|key| std::env::var_os(key));
         Self {
-            trust,
+            trust: if lsp.enabled { trust } else { Some(false) },
+            lsp,
             ..Self::default()
         }
     }
@@ -88,7 +92,7 @@ impl Semantic {
         let reaper = &self.reaper;
         self.clients[s]
             .get_or_insert_with(|| {
-                Client::start(workspace.clone(), path, doc.text.clone(), reaper)
+                Client::start(workspace.clone(), path, doc.text.clone(), reaper, &self.lsp)
                     .map_err(|e| format!("{e:#}"))
             })
             .as_ref()
@@ -159,6 +163,7 @@ impl Semantic {
                 &name,
                 doc.text.clone(),
                 &self.reaper,
+                &self.lsp,
             ) {
                 Ok(client) => ReaderClient::Dedicated(client),
                 Err(e) => {
@@ -456,6 +461,21 @@ fn on_symbols(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configuration_never_grants_trust_or_prompts_when_disabled() {
+        for trust in [None, Some(true)] {
+            let mut lsp = Lsp::default();
+            lsp.configure(&"enabled = false".parse().unwrap()).unwrap();
+            assert_eq!(Semantic::new(trust, lsp).trust, Some(false));
+        }
+        assert_eq!(
+            Semantic::new(Some(false), Lsp::default()).trust,
+            Some(false)
+        );
+        assert_ne!(Semantic::new(None, Lsp::default()).trust, Some(true));
+    }
+
     #[test]
     fn occurrence_stops_at_the_ends_from_inside_identifier_and_retains_utf16_hits() {
         let mut review = Review::default();
@@ -531,7 +551,10 @@ mod tests {
         repo.run(&["init", "-q"])?;
         std::fs::write(tmp.path().join("main.rs"), "fn main() {}\n")?;
         let file = repo.files(&Mode::Working)?.remove(0);
-        let mut state = Semantic::new(Some(true));
+        let mut state = Semantic {
+            trust: Some(true),
+            ..Semantic::default()
+        };
         state.reset(&repo, &Mode::Working);
         state.clients[1] = Some(Ok(Client::idle()));
         let mut review = Review::default();
@@ -658,7 +681,10 @@ mod tests {
     #[test]
     fn failed_start_is_reported_once_until_the_file_closes() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut state = Semantic::new(Some(true));
+        let mut state = Semantic {
+            trust: Some(true),
+            ..Semantic::default()
+        };
         state.reset(&Repo::from_root(tmp.path().into()), &Mode::Working);
         let doc = Document::new(Some("text".into()));
         let mut notice = String::new();
