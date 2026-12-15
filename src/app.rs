@@ -174,14 +174,14 @@ impl App {
     }
     fn set_comparison(&mut self, mode: Mode, view: Option<Action>, files: Vec<File>) -> Result<()> {
         let branch = self.repo.head_name()?;
-        let watch = matches!(mode, Mode::Working)
-            .then(|| watch::Watch::new(&self.repo))
+        let watch = matches!(mode, Mode::Working | Mode::Base(_))
+            .then(|| watch::Watch::new(&self.repo, mode.clone()))
             .transpose()?;
         self.watch = watch;
         self.cache.clear();
         self.index = self.selection_in(&files);
         self.view = match &mode {
-            Mode::Working => Some(Action::Worktree),
+            Mode::Working | Mode::Base(_) => Some(Action::Worktree),
             Mode::Staged => Some(Action::Staged),
             Mode::Between(..) => view,
         };
@@ -300,6 +300,10 @@ impl App {
                 };
                 self.refresh(Mode::Between(base, commit.id), Some(Action::Commits))?;
             }
+            Choice::Base(commit) => {
+                self.refresh(Mode::Base(commit.id), None)?;
+                self.focus = Focus::Files;
+            }
             Choice::Stash(id) => self.refresh(
                 self.repo.between(&format!("{id}^1"), &id)?,
                 Some(Action::Stashes),
@@ -331,7 +335,27 @@ impl App {
                     .review_branch
                     .as_ref()
                     .map_or("HEAD", |branch| branch.tip.as_str());
-                return Ok(Picker::commits("Review commit", self.repo.commits(tip)?));
+                return Ok(Picker::commits(
+                    "Review commit",
+                    self.repo.commits(tip)?,
+                    Choice::Commit,
+                ));
+            }
+            Action::WorktreeBase => {
+                // HEAD comes first, so the worktree's parent commit is the default.
+                let mut picker = Picker::commits(
+                    "Compare worktree to commit",
+                    self.repo.commits("HEAD")?,
+                    Choice::Base,
+                );
+                if let Mode::Base(base) = &self.mode {
+                    picker.selected = picker
+                        .items
+                        .iter()
+                        .position(|(_, c)| c.commit().is_some_and(|c| &c.id == base))
+                        .unwrap_or(0);
+                }
+                return Ok(picker);
             }
             _ => (
                 "Review stash",
@@ -464,7 +488,7 @@ impl App {
     }
     fn stage(&mut self) -> Result<()> {
         ensure!(
-            !matches!(self.mode, Mode::Between(..)),
+            matches!(self.mode, Mode::Working | Mode::Staged),
             "Revision comparisons are read-only"
         );
         let file = self.files.get(self.index).context("No file selected")?;
@@ -804,11 +828,13 @@ impl App {
                 )?;
                 self.focus = Focus::Files;
             }
-            Action::FindFile | Action::Branches | Action::Commits | Action::Stashes => {
-                self.modal = Some(Modal::Pick(self.picker(action)?))
-            }
+            Action::FindFile
+            | Action::Branches
+            | Action::Commits
+            | Action::Stashes
+            | Action::WorktreeBase => self.modal = Some(Modal::Pick(self.picker(action)?)),
             Action::Refresh => self.refresh(self.mode.clone(), self.view)?,
-            Action::Commit if !matches!(self.mode, Mode::Between(..)) => {
+            Action::Commit if matches!(self.mode, Mode::Working | Mode::Staged) => {
                 self.modal = Some(Modal::Commit(Input::default()))
             }
             Action::Stage if self.comments.mark.is_some() => {
@@ -948,6 +974,93 @@ mod tests {
             assert!(app.modal.is_none());
             assert_eq!((app.review.docs[1].row, app.review.docs[1].col), original);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_base_defaults_to_head_and_compares_a_chosen_commit_to_disk() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text);
+        let commit = |repo: &Repo| {
+            repo.run(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--no-gpg-sign",
+                "-qam",
+                "test",
+            ])
+        };
+        repo.run(&["init", "-q"])?;
+        write("a", "one\n")?;
+        write("gone", "old\n")?;
+        repo.run(&["add", "a", "gone"])?;
+        commit(&repo)?;
+        let base = repo.resolve("HEAD", "commit")?;
+        write("a", "two\n")?;
+        write("b", "committed\n")?;
+        repo.run(&["add", "b"])?;
+        repo.run(&["rm", "-q", "gone"])?;
+        commit(&repo)?;
+        let head = repo.resolve("HEAD", "commit")?;
+        write("a", "three\n")?;
+        write("staged", "new\n")?;
+        repo.run(&["add", "staged"])?;
+        write("untracked", "fresh\n")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+
+        let picked = |app: &App| match &app.modal {
+            Some(Modal::Pick(p)) => p.commit().map(|c| c.id.clone()),
+            _ => None,
+        };
+        app.key(Char('B').into())?;
+        assert_eq!(
+            picked(&app),
+            Some(head.clone()),
+            "parent commit is the default"
+        );
+        app.key(Down.into())?;
+        app.key(Enter.into())?;
+        assert_eq!(app.mode, Mode::Base(base.clone()));
+        assert_eq!(app.view, Some(Action::Worktree));
+        assert!(app.watch.is_some());
+        let files: Vec<_> = app
+            .files
+            .iter()
+            .map(|f| (f.status, f.path.as_str()))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ('M', "a"),
+                ('A', "b"),
+                ('D', "gone"),
+                ('A', "staged"),
+                ('?', "untracked")
+            ]
+        );
+        assert_eq!(app.review.docs[0].text.as_ref(), "one\n");
+        assert_eq!(app.review.docs[1].text.as_ref(), "three\n");
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24))?;
+        let frame = terminal.draw(|f| crate::ui::draw(f, &app))?;
+        let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        let previous = format!("Previous · {}", crate::git::short(&base));
+        assert!(text.contains(&previous) && text.contains("Current · Disk"));
+        for path in ["gone", "untracked"] {
+            let i = app.files.iter().position(|f| f.path == path).unwrap();
+            app.open_file(i);
+            assert!(app.notice.is_empty(), "{}", app.notice);
+            assert!(!app.review.rows.is_empty(), "{path} has a patch");
+        }
+        assert!(app.stage().is_err(), "a commit base is read-only");
+
+        app.key(Char('B').into())?;
+        assert_eq!(picked(&app), Some(base), "reopening keeps the chosen base");
         Ok(())
     }
 

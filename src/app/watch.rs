@@ -24,6 +24,8 @@ struct Scan {
 }
 
 pub(super) struct Watch {
+    /// The comparison to rescan: `Working` or `Base`.
+    mode: Mode,
     index_path: PathBuf,
     index: Option<Stamp>,
     disk: Option<Stamp>,
@@ -32,9 +34,10 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    pub(super) fn new(repo: &Repo) -> Result<Self> {
+    pub(super) fn new(repo: &Repo, mode: Mode) -> Result<Self> {
         let path = repo.run(&["rev-parse", "--git-path", "index"])?;
         Ok(Self {
+            mode,
             index_path: repo.root.join(path.trim_end_matches('\n')),
             index: None,
             disk: None,
@@ -62,9 +65,10 @@ impl Watch {
         }
         if Instant::now() >= self.next {
             let repo = repo.clone();
+            let mode = self.mode.clone();
             self.pending = Some(thread::spawn(move || {
                 Ok(Scan {
-                    files: repo.files(&Mode::Working)?,
+                    files: repo.files(&mode)?,
                     branch: repo.head_name()?,
                 })
             }));

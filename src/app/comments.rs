@@ -51,6 +51,7 @@ impl Comment {
         match &self.mode {
             Mode::Working => "Index → Worktree".into(),
             Mode::Staged => "HEAD → Index".into(),
+            Mode::Base(base) => format!("{} → Worktree", short(base)),
             Mode::Between(a, b) => format!("{} → {}", short(a), short(b)),
         }
     }

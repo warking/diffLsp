@@ -48,6 +48,8 @@ difflsp -C path/to/repo    # another repository
 | `--no-lsp` | Disable language servers |
 | `-V`, `--version` | Print the Git tag of the build, or its commit hash if untagged |
 
+Press `B` to compare the worktree to an older commit instead of the index, for example the commit a merge request branched from, so the diff shows the whole request plus your uncommitted edits. The list starts at `HEAD`, the worktree's parent commit. This comparison is read-only and watches the worktree like `1`; press `1` to return to index → disk.
+
 Inside the app, `3`, `4` and `5` pick a branch, commit or stash to review. The branch picker shows both local and remote-tracking branches by default. `Tab` and `Shift+Tab` cycle between Local, Remote and Both without clearing your search. Remote branches come from your last fetch.
 
 Selecting a branch compares its tip to `HEAD` without changing your checkout. The header shows the review branch and the checked-out branch separately. Press `4` to browse history from the selected tip. Each commit shows only its changes against its first parent, so its file list can differ from the branch comparison. Return to Worktree (`1`) or Staged (`2`) to browse `HEAD` again.
@@ -65,6 +67,7 @@ These are the defaults; see [Configuration](#configuration) to change them. `Esc
 | Key | Action |
 |---|---|
 | `1` / `2` | Worktree / staged changes |
+| `B` | Compare the worktree to a commit (default: `HEAD`) |
 | `3` / `4` / `5` | Compare a branch to `HEAD` / review a commit / review a stash |
 | `/` | Find a changed file |
 | `r` | Refresh |
@@ -76,7 +79,7 @@ These are the defaults; see [Configuration](#configuration) to change them. `Esc
 | `Ctrl+Cmd+0` | Make both source panes equal |
 | `Esc` | Clear selection, or return to the file list |
 
-Worktree (`1`) watches for changes automatically, including new files, deletions and edits to the selected file. The list and diff update about once a second, keeping the current file selected when possible. Updates pause while a dialog is open. Other views don't watch; use `r` to refresh manually.
+Worktree (`1`, or `B` with a commit) watches for changes automatically, including new files, deletions and edits to the selected file. The list and diff update about once a second, keeping the current file selected when possible. Updates pause while a dialog is open. Other views don't watch; use `r` to refresh manually.
 
 ### Movement and search
 
@@ -165,7 +168,7 @@ A key is a character (`"G"` and `"g"` differ) or a named key — `tab`, `space`,
 
 | Group | Actions |
 |---|---|
-| Views | `worktree` `staged` `branches` `commits` `stashes` `find_file` `refresh` `commit` `help` `quit` |
+| Views | `worktree` `worktree_base` `staged` `branches` `commits` `stashes` `find_file` `refresh` `commit` `help` `quit` |
 | Panes | `next_pane` `prev_pane` `toggle_diff` `toggle_files` `grow_pane` `shrink_pane` `reset_panes` |
 | Movement | `down` `up` `left` `right` `half_page_down` `half_page_up` `page_down` `page_up` `next_word` `prev_word` `first_line` `last_line` `line_start` `line_end` `match_bracket` `next_hunk` `prev_hunk` |
 | Search | `search` `search_next` `search_prev` `goto_line` |

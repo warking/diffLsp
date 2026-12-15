@@ -7,6 +7,8 @@ use std::cell::Cell;
 pub enum Choice {
     File(usize),
     Commit(Box<Commit>),
+    /// A commit to compare the worktree against.
+    Base(Box<Commit>),
     Branch(String),
     Stash(String),
     Jump(usize, usize, usize),
@@ -19,6 +21,13 @@ pub(super) fn branch_name(reference: &str) -> &str {
 impl Choice {
     pub fn is_remote_branch(&self) -> bool {
         matches!(self, Self::Branch(name) if name.starts_with("refs/remotes/"))
+    }
+
+    pub fn commit(&self) -> Option<&Commit> {
+        match self {
+            Self::Commit(c) | Self::Base(c) => Some(c),
+            _ => None,
+        }
     }
 }
 
@@ -119,7 +128,7 @@ impl Picker {
                 .iter()
                 .map(|(label, choice)| {
                     let mut lower = label.to_lowercase();
-                    if let Choice::Commit(c) = choice {
+                    if let Some(c) = choice.commit() {
                         for text in [c.message.as_str(), c.author.as_str()]
                             .into_iter()
                             .chain(c.files.iter().map(|f| f.path.as_str()))
@@ -199,15 +208,14 @@ impl Picker {
         }
     }
 
-    pub fn commits(title: &'static str, commits: Vec<Commit>) -> Self {
+    pub fn commits(
+        title: &'static str,
+        commits: Vec<Commit>,
+        choice: fn(Box<Commit>) -> Choice,
+    ) -> Self {
         let items = commits
             .into_iter()
-            .map(|c| {
-                (
-                    format!("{}  {}", c.short, c.age),
-                    Choice::Commit(Box::new(c)),
-                )
-            })
+            .map(|c| (format!("{}  {}", c.short, c.age), choice(Box::new(c))))
             .collect();
         Self::new(title, items)
     }
@@ -263,10 +271,7 @@ impl Picker {
     }
 
     pub fn commit(&self) -> Option<&Commit> {
-        match &self.items[self.matching().nth(self.selected)?].1 {
-            Choice::Commit(c) => Some(c),
-            _ => None,
-        }
+        self.items[self.matching().nth(self.selected)?].1.commit()
     }
 
     pub(super) fn paste(&mut self, text: &str) {

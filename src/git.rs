@@ -155,6 +155,8 @@ impl Drop for Batch {
 pub enum Mode {
     Working,
     Staged,
+    /// A commit id → disk, untracked files included; read-only.
+    Base(String),
     Between(String, String),
 }
 
@@ -573,22 +575,23 @@ impl Repo {
 
     /// Changed files; `Between` takes commit or tree ids (diff accepts both).
     pub fn files(&self, mode: &Mode) -> Result<Vec<File>> {
-        let (from, to) = match mode {
-            Mode::Working => return self.status(false),
-            Mode::Staged => return self.status(true),
-            Mode::Between(a, b) => (a, b),
-        };
-        let raw = self.run(&[
+        let mut args = vec![
             "diff",
             "--name-status",
             "-z",
             "--no-ext-diff",
             "--no-textconv",
             "--find-renames",
-            from,
-            to,
-            "--",
-        ])?;
+        ];
+        match mode {
+            Mode::Working => return self.status(false),
+            Mode::Staged => return self.status(true),
+            // One revision compares its tree to the working tree.
+            Mode::Base(base) => args.push(base),
+            Mode::Between(a, b) => args.extend([a.as_str(), b]),
+        }
+        args.push("--");
+        let raw = self.run(&args)?;
         let mut fields = raw.split_terminator('\0');
         let mut files = Vec::new();
         while let Some(kind) = fields.next() {
@@ -606,6 +609,16 @@ impl Repo {
                 staged: false,
             });
         }
+        if matches!(mode, Mode::Base(_)) {
+            // Like `status --untracked-files=all`, after the tracked changes.
+            let untracked = self.run(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+            files.extend(untracked.split_terminator('\0').map(|path| File {
+                path: path.into(),
+                old_path: path.into(),
+                status: '?',
+                staged: false,
+            }));
+        }
         Ok(files)
     }
 
@@ -616,7 +629,7 @@ impl Repo {
         );
         let mut diff = self.git();
         diff.args(["--literal-pathspecs", "-c", "core.quotePath=false", "diff"]);
-        let untracked = matches!(mode, Mode::Working) && file.status == '?';
+        let untracked = matches!(mode, Mode::Working | Mode::Base(_)) && file.status == '?';
         diff.arg(if untracked {
             "--no-index"
         } else {
@@ -650,6 +663,19 @@ impl Repo {
                         .transpose()?,
                     (!deleted)
                         .then(|| self.blob(":0", &file.path))
+                        .transpose()?,
+                )
+            }
+            Mode::Base(base) => {
+                if !untracked {
+                    diff.arg(base);
+                }
+                (
+                    (!added)
+                        .then(|| self.blob(base, &file.old_path))
+                        .transpose()?,
+                    (!deleted)
+                        .then(|| worktree_text(&self.root, &file.path))
                         .transpose()?,
                 )
             }

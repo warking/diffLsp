@@ -236,6 +236,7 @@ actions! {
     Branches "branches" Normal ["3"];
     Commits "commits" Normal ["4"];
     Stashes "stashes" Normal ["5"];
+    WorktreeBase "worktree_base" Normal ["B"];
     FindFile "find_file" Normal ["/"];
     Refresh "refresh" Normal ["r", "R"];
     Commit "commit" Normal ["c"];

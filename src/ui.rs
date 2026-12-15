@@ -120,26 +120,32 @@ fn files(f: &mut Frame, a: &App, area: Rect) {
         &format!("Files · {}", a.files.len()),
         a.focus == Focus::Files,
     );
-    let start = top(a.index, a.files.len(), inner.height as usize);
-    for (i, row) in inner.rows().enumerate() {
-        let Some(file) = a.files.get(start + i) else {
-            break;
-        };
+    // Git lists untracked files after all tracked changes; a heading row separates them.
+    let heading = a.files.iter().position(|f| f.status == '?');
+    let rows = a.files.len() + usize::from(heading.is_some());
+    let row_of = |i: usize| i + usize::from(heading.is_some_and(|h| i >= h));
+    let start = top(row_of(a.index), rows, inner.height as usize);
+    for (r, row) in (start..rows).zip(inner.rows()) {
+        if let Some(h) = heading.filter(|&h| r == h) {
+            let label = format!(" Untracked · {} ", a.files.len() - h);
+            let rule = "─".repeat((row.width as usize).saturating_sub(label.chars().count()));
+            f.render_widget(Line::from(vec![label.fg(DIM), rule.fg(GUIDE)]), row);
+            continue;
+        }
+        let i = r - usize::from(heading.is_some_and(|h| r > h));
+        let file = &a.files[i];
         let color = status_color(file.status);
         let line = Line::from(vec![
             format!(" {} ", file.status).fg(color),
             file.path.as_str().into(),
         ]);
-        f.render_widget(
-            Paragraph::new(line).style(selected(start + i == a.index)),
-            row,
-        );
+        f.render_widget(Paragraph::new(line).style(selected(i == a.index)), row);
     }
     scrollbar(
         f,
         Rect::new(area.x, inner.y, area.width, inner.height),
         start,
-        a.files.len().saturating_sub(inner.height as usize),
+        rows.saturating_sub(inner.height as usize),
     );
 }
 
@@ -1042,7 +1048,7 @@ fn scrollbar(f: &mut Frame, area: Rect, scroll: usize, max: usize) {
 const COMMIT_LIST_WIDTH: u16 = 30;
 
 fn picker(f: &mut Frame, p: &crate::app::Picker) {
-    let commits = matches!(p.items.first(), Some((_, crate::app::Choice::Commit(_))));
+    let commits = p.items.first().is_some_and(|(_, c)| c.commit().is_some());
     let rect = if commits {
         popup(f, 140, 28)
     } else {
@@ -1111,19 +1117,17 @@ fn picker(f: &mut Frame, p: &crate::app::Picker) {
         let (label, choice) = &p.items[item];
         let style = selected(start + i == p.selected);
         // Without room for the details panel, keep the subject in the row.
-        let line = match choice {
-            crate::app::Choice::Commit(c) if !side => {
-                Line::from(format!("{label}  {}", c.subject()))
-            }
-            _ if p.branch_filter == Some(crate::app::BranchFilter::Both) => {
-                let kind = if choice.is_remote_branch() {
-                    " remote  ".fg(ACCENT)
-                } else {
-                    " local   ".fg(GREEN)
-                };
-                Line::from(vec![kind, label.as_str().into()])
-            }
-            _ => Line::from(label.as_str()),
+        let line = if let Some(c) = choice.commit().filter(|_| !side) {
+            Line::from(format!("{label}  {}", c.subject()))
+        } else if p.branch_filter == Some(crate::app::BranchFilter::Both) {
+            let kind = if choice.is_remote_branch() {
+                " remote  ".fg(ACCENT)
+            } else {
+                " local   ".fg(GREEN)
+            };
+            Line::from(vec![kind, label.as_str().into()])
+        } else {
+            Line::from(label.as_str())
         };
         f.render_widget(Paragraph::new(line).style(style), row);
     }
@@ -1297,6 +1301,7 @@ pub fn draw(f: &mut Frame, a: &App) {
     let (old, new) = match &a.mode {
         Mode::Working => ("Index", "Disk"),
         Mode::Staged => ("HEAD", "Index"),
+        Mode::Base(base) => (crate::git::short(base), "Disk"),
         Mode::Between(x, y) => (crate::git::short(x), crate::git::short(y)),
     };
     let mut title = vec![" difflsp ".black().bg(ACCENT).bold()];
@@ -1647,6 +1652,44 @@ mod tests {
         let (same, footer) = render(&app)?;
         assert!(last == same);
         assert!(footer.contains("Last hunk") && footer.contains("Hunk 2 of 2"));
+        Ok(())
+    }
+
+    #[test]
+    fn untracked_files_follow_a_heading_below_tracked_changes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = crate::git::Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        for name in ["a", "z"] {
+            std::fs::write(dir.path().join(name), "one\n")?;
+        }
+        repo.run(&["add", "z"])?;
+        std::fs::write(dir.path().join("z"), "two\n")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        let mut terminal = Terminal::new(TestBackend::new(120, 24))?;
+        let mut list = |app: &App| -> anyhow::Result<Vec<String>> {
+            let frame = terminal.draw(|f| draw(f, app))?;
+            let [_, body, _] = page_areas(app, frame.area);
+            let [list, ..] = review_areas(app, body);
+            Ok((list.y + 1..list.bottom() - 1)
+                .map(|y| {
+                    (list.x + 1..list.right() - 1)
+                        .map(|x| frame.buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .filter(|row| !row.is_empty())
+                .collect())
+        };
+        let rows = list(&app)?;
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[0].trim(), "M z");
+        assert!(rows[1].starts_with(" Untracked · 1 ─"), "{rows:?}");
+        assert_eq!(rows[2].trim(), "? a");
+        // Moving down skips the heading: the next file is the untracked one.
+        app.key(crossterm::event::KeyCode::Char('j').into())?;
+        assert_eq!(app.files[app.index].path, "a");
         Ok(())
     }
 

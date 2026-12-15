@@ -125,6 +125,7 @@ impl Workspace {
         use Source::*;
         let sources = match mode {
             Mode::Working => [Index, Disk],
+            Mode::Base(base) => [Tree(base.clone()), Disk],
             Mode::Staged => [Tree("HEAD".into()), Index],
             Mode::Between(a, b) => [Tree(a.clone()), Tree(b.clone())],
         };

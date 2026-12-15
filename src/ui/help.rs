@@ -17,6 +17,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
         "Views & files",
         &[
             (&[Bound(Action::Worktree)], "Worktree changes"),
+            (&[Bound(Action::WorktreeBase)], "Worktree against a commit"),
             (&[Bound(Action::Staged)], "Staged changes"),
             (&[Bound(Action::Branches)], "Compare branch to HEAD"),
             (&[Bound(Action::Commits)], "Review a commit"),
