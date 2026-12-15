@@ -6,7 +6,7 @@ Git and language servers run as external processes; diffLsp is a single native R
 
 ## Features
 
-- **Side-by-side review** — the repository-relative path wraps above both source panes. The previous, current and unified diff panes show the cursor position on their right borders. Resize the source panes or hide the file list as needed. Intra-line highlighting uses stronger red and green backgrounds for changed text, even inside identifiers. Syntax highlighting and bracket pair guides help you follow changes.
+- **Side-by-side review** — the repository-relative path wraps above both source panes. The previous, current and unified diff panes show the cursor position on their right borders. Resize the file list, either source pane or the unified diff, or hide the file list as needed. Intra-line highlighting uses stronger red and green backgrounds for changed text, even inside identifiers. Syntax highlighting and bracket pair guides help you follow changes.
 - **Any comparison** — worktree vs. index, index vs. `HEAD`, two arbitrary revisions, a branch, a commit, or a stash.
 - **Staging** — stage or unstage whole files, hunks, or a marked range of diff lines, then commit.
 - **Code intelligence on both sides** — symbol highlighting, symbol picker, peek definition with a hover summary (signature and docs), and all references. Each revision gets its own language server workspace, so historical code resolves against historical code.
@@ -76,8 +76,8 @@ These are the defaults; see [Configuration](#configuration) to change them. `Esc
 | `Tab` / `Shift+Tab` | Next / previous pane |
 | `D` | Toggle the unified diff |
 | `Cmd+B` | Show / hide the file list |
-| `Ctrl+Cmd+=` / `Ctrl+Cmd+-` | Widen / narrow the focused source pane |
-| `Ctrl+Cmd+0` | Make both source panes equal |
+| `Ctrl+Cmd+=` / `Ctrl+Cmd+-` | Grow / shrink the focused pane: the file list or a source pane wider, the unified diff taller |
+| `Ctrl+Cmd+0` | Reset the focused pane's size (source panes back to equal) |
 | `Esc` | Clear selection, or return to the file list |
 
 Worktree (`1`, or `B` with a commit) watches for changes automatically, including new files, deletions and edits to the selected file. The list and diff update about once a second, keeping the current file selected when possible. Updates pause while a dialog is open. Other views don't watch; use `r` to refresh manually.

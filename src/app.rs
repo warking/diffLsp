@@ -105,6 +105,10 @@ pub struct App {
     pub show_files: bool,
     /// Width of the previous-revision pane, in percent of the source area.
     pub split: u16,
+    /// Resized file list width in columns; `None` sizes it to the terminal.
+    pub files_width: Option<u16>,
+    /// Resized unified diff height in rows; `None` sizes it to the terminal.
+    pub diff_height: Option<u16>,
     pub notice: String,
     pub modal: Option<Modal>,
     pub semantic: Semantic,
@@ -142,6 +146,8 @@ impl App {
             show_diff,
             show_files: true,
             split: 50,
+            files_width: None,
+            diff_height: None,
             notice: String::new(),
             modal: None,
             semantic: Semantic::new(trust),
@@ -870,18 +876,8 @@ impl App {
                 }
             }
             Action::GrowPane | Action::ShrinkPane | Action::ResetPanes => {
-                // Resize the focused side; from the file list, the previous (left) side.
-                let left = match self.focus {
-                    Focus::New => false,
-                    Focus::Diff => self.review.side(self.focus) == 0,
-                    Focus::Old | Focus::Files => true,
-                };
-                self.split = match action {
-                    Action::ResetPanes => 50,
-                    _ if (action == Action::GrowPane) == left => (self.split + 5).min(85),
-                    _ => self.split.saturating_sub(5).max(15),
-                };
-                self.notice = format!("Previous {}% · Current {}%", self.split, 100 - self.split);
+                let (width, height) = crossterm::terminal::size().unwrap_or_default();
+                self.resize_pane(action, width, height);
             }
             Action::NextHunk | Action::PrevHunk => {
                 let forward = action == Action::NextHunk;
@@ -897,6 +893,49 @@ impl App {
             _ => self.navigate(action),
         }
         Ok(())
+    }
+
+    /// Grows, shrinks or resets only the focused pane, in a `width` × `height`
+    /// terminal: the file list wider, a source pane wider (taking from the
+    /// other), or the unified diff taller.
+    pub(crate) fn resize_pane(&mut self, action: Action, width: u16, height: u16) {
+        use crate::ui;
+        let body = ui::body(self, width, height);
+        let step: i32 = match action {
+            Action::GrowPane => 1,
+            Action::ShrinkPane => -1,
+            _ => 0,
+        };
+        match self.focus {
+            Focus::Files => {
+                self.files_width = (step != 0).then(|| {
+                    let columns = i32::from(ui::files_width(self, body.width)) + 4 * step;
+                    columns
+                        .min(i32::from(body.width / 2))
+                        .max(i32::from(ui::FILES_MIN)) as u16
+                });
+                let columns = ui::files_width(self, body.width);
+                self.notice = format!("File list {columns} columns");
+            }
+            Focus::Old | Focus::New => {
+                let left = (step > 0) == (self.focus == Focus::Old);
+                self.split = match step {
+                    0 => 50,
+                    _ if left => (self.split + 5).min(85),
+                    _ => self.split.saturating_sub(5).max(15),
+                };
+                self.notice = format!("Previous {}% · Current {}%", self.split, 100 - self.split);
+            }
+            Focus::Diff => {
+                self.diff_height = (step != 0).then(|| {
+                    let rows = i32::from(ui::diff_height(self, body.height)) + 2 * step;
+                    rows.min(i32::from(ui::diff_max(body.height)))
+                        .max(i32::from(ui::DIFF_MIN)) as u16
+                });
+                let rows = ui::diff_height(self, body.height);
+                self.notice = format!("Diff {rows} rows");
+            }
+        }
     }
 }
 

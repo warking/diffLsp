@@ -1247,8 +1247,32 @@ fn modal(f: &mut Frame, a: &App, m: &Modal) {
     }
 }
 
-fn diff_height(body: u16, show: bool) -> u16 {
-    if show { (body / 3).max(4).min(body) } else { 0 }
+/// Narrowest file list and shortest unified diff.
+pub const FILES_MIN: u16 = 16;
+pub const DIFF_MIN: u16 = 4;
+
+/// File list width beside a `body`-wide review: the resized width, else a
+/// quarter of the body (16–36). The sources keep at least half.
+pub fn files_width(a: &App, body: u16) -> u16 {
+    a.files_width
+        .unwrap_or((body / 4).clamp(FILES_MIN, 36))
+        .min(body / 2)
+}
+
+/// Tallest resized diff under a `body`-tall review, leaving the path row and
+/// the bordered sources at least three lines of code.
+pub fn diff_max(body: u16) -> u16 {
+    body.saturating_sub(6).max(DIFF_MIN)
+}
+
+/// Unified diff height under a `body`-tall review: the resized height, else a third.
+pub fn diff_height(a: &App, body: u16) -> u16 {
+    if !a.show_diff {
+        return 0;
+    }
+    a.diff_height
+        .map_or((body / 3).max(DIFF_MIN), |rows| rows.min(diff_max(body)))
+        .min(body)
 }
 
 /// Wrap without losing spaces in filenames or splitting a wide character.
@@ -1273,6 +1297,11 @@ fn path_rows(mut path: &str, columns: u16) -> impl Iterator<Item = &str> {
     })
 }
 
+/// The review area below the header and above the footer of a `width` × `height` terminal.
+pub fn body(a: &App, width: u16, height: u16) -> Rect {
+    page_areas(a, Rect::new(0, 0, width, height))[1]
+}
+
 fn page_areas(a: &App, area: Rect) -> [Rect; 3] {
     Layout::vertical([
         Constraint::Length(1 + u16::from(a.review_branch().is_some())),
@@ -1285,7 +1314,7 @@ fn page_areas(a: &App, area: Rect) -> [Rect; 3] {
 /// Shared by drawing and half-page motion, including wrapped path rows.
 fn review_areas(a: &App, body: Rect) -> [Rect; 4] {
     let sidebar = if (a.show_files && body.width >= 108) || a.focus == Focus::Files {
-        (body.width / 4).clamp(16, 36)
+        files_width(a, body.width)
     } else {
         0
     };
@@ -1294,7 +1323,7 @@ fn review_areas(a: &App, body: Rect) -> [Rect; 4] {
     if a.files.is_empty() {
         return [list, Rect::default(), main, Rect::default()];
     }
-    let patch = diff_height(main.height, a.show_diff);
+    let patch = diff_height(a, main.height);
     // Leave room for the source borders and at least one line of code.
     let header = path_rows(a.loaded_path().unwrap_or_default(), main.width)
         .take(main.height.saturating_sub(patch + 3) as usize)
@@ -1309,8 +1338,7 @@ fn review_areas(a: &App, body: Rect) -> [Rect; 4] {
 }
 
 pub fn pane_rows(a: &App, width: u16, height: u16) -> isize {
-    let [_, body, _] = page_areas(a, Rect::new(0, 0, width, height));
-    let [_, _, sources, patch] = review_areas(a, body);
+    let [_, _, sources, patch] = review_areas(a, body(a, width, height));
     let pane = if a.focus == Focus::Diff {
         patch
     } else {
@@ -1912,6 +1940,65 @@ mod tests {
         assert_eq!(doc.row as isize, rows / 2);
         crate::navigation::move_cursor(&mut doc, Action::HalfPageUp, rows);
         assert_eq!(doc.row, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn resizing_changes_only_the_focused_pane() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = crate::git::Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        std::fs::write(dir.path().join("test.txt"), "x\n")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        let (width, height) = (120, 40);
+        let body = body(&app, width, height);
+        let sizes = |a: &App| {
+            let [list, _, sources, patch] = review_areas(a, body);
+            (list.width, a.split, sources.height, patch.height)
+        };
+        let start = sizes(&app);
+        let (files, split, sources, diff) = start;
+
+        app.focus = Focus::Files;
+        app.resize_pane(Action::GrowPane, width, height);
+        assert_eq!(sizes(&app), (files + 4, split, sources, diff));
+        app.resize_pane(Action::ShrinkPane, width, height);
+        app.resize_pane(Action::ShrinkPane, width, height);
+        assert_eq!(sizes(&app), (files - 4, split, sources, diff));
+        for _ in 0..30 {
+            app.resize_pane(Action::ShrinkPane, width, height);
+        }
+        assert_eq!(sizes(&app).0, FILES_MIN);
+        app.resize_pane(Action::ResetPanes, width, height);
+        assert_eq!(sizes(&app), start);
+
+        app.focus = Focus::Old;
+        app.resize_pane(Action::GrowPane, width, height);
+        assert_eq!(sizes(&app), (files, split + 5, sources, diff));
+        app.focus = Focus::New;
+        app.resize_pane(Action::GrowPane, width, height);
+        app.resize_pane(Action::GrowPane, width, height);
+        assert_eq!(sizes(&app), (files, split - 5, sources, diff));
+        app.resize_pane(Action::ResetPanes, width, height);
+        assert_eq!(sizes(&app), start);
+
+        app.focus = Focus::Diff;
+        app.resize_pane(Action::GrowPane, width, height);
+        assert_eq!(sizes(&app), (files, split, sources - 2, diff + 2));
+        for _ in 0..30 {
+            app.resize_pane(Action::GrowPane, width, height);
+        }
+        assert_eq!(sizes(&app).3, diff_max(body.height));
+        assert!(sizes(&app).2 >= 5, "sources keep borders and three lines");
+        for _ in 0..30 {
+            app.resize_pane(Action::ShrinkPane, width, height);
+        }
+        assert_eq!(
+            sizes(&app),
+            (files, split, sources + diff - DIFF_MIN, DIFF_MIN)
+        );
+        app.resize_pane(Action::ResetPanes, width, height);
+        assert_eq!(sizes(&app), start);
         Ok(())
     }
 

@@ -51,9 +51,9 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (&[Bound(Action::ToggleFiles)], "Show / hide file list"),
             (
                 &[Bound(Action::GrowPane), Bound(Action::ShrinkPane)],
-                "Widen / narrow pane",
+                "Resize focused pane",
             ),
-            (&[Bound(Action::ResetPanes)], "Equal source panes"),
+            (&[Bound(Action::ResetPanes)], "Reset focused pane"),
             (&[Fixed("Esc")], "Clear mark or focus files"),
         ],
     ),
