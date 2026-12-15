@@ -116,6 +116,7 @@ pub struct App {
     pub comments: Comments,
     pub keys: Keymap,
     pub current_line: config::CurrentLine,
+    pub symbol_highlight: config::SymbolHighlight,
     pub popup: config::PopupSize,
 }
 
@@ -155,6 +156,7 @@ impl App {
             comments: Comments::default(),
             keys: config.keys,
             current_line: config.current_line,
+            symbol_highlight: config.symbol_highlight,
             popup: config.popup,
         };
         let mut files = a.repo.files(&a.mode)?;

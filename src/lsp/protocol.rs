@@ -181,7 +181,9 @@ fn ranges(raw: &Value, uri: &str, references: bool) -> Vec<Range> {
             let range = &item["range"];
             let start = position(&range["start"])?;
             let end = position(&range["end"])?;
-            (start < end).then_some(Range { start, end })
+            // DocumentHighlightKind.Write; references carry no kind.
+            let write = item["kind"] == 3;
+            (start < end).then_some(Range { start, end, write })
         })
         .collect()
 }
@@ -458,9 +460,26 @@ mod tests {
             ranges(&items, "file:///old/x", true),
             [Range {
                 start: (0, 2),
-                end: (0, 9)
+                end: (0, 9),
+                write: false,
             }]
         );
+    }
+
+    #[test]
+    fn document_highlights_mark_write_access() {
+        let range = |character| json!({"start":{"line":0,"character":character}, "end":{"line":0,"character":character + 1}});
+        let items = json!([
+            {"range":range(0), "kind":1},
+            {"range":range(2), "kind":2},
+            {"range":range(4), "kind":3},
+            {"range":range(6)}
+        ]);
+        let writes: Vec<_> = ranges(&items, "file:///x", false)
+            .iter()
+            .map(|r| r.write)
+            .collect();
+        assert_eq!(writes, [false, false, true, false]);
     }
 
     #[test]

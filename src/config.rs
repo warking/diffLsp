@@ -1,4 +1,4 @@
-//! User configuration: key bindings, current-line highlighting and popup size.
+//! User configuration: key bindings, current-line and symbol highlighting and popup size.
 
 use anyhow::{Context as _, anyhow, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -10,6 +10,7 @@ use std::path::PathBuf;
 pub struct Config {
     pub keys: Keymap,
     pub current_line: CurrentLine,
+    pub symbol_highlight: SymbolHighlight,
     pub popup: PopupSize,
 }
 
@@ -127,6 +128,15 @@ pub struct CurrentLine {
     pub color: Option<Color>,
 }
 
+/// `#RRGGBB` or a color name, for the setting `name`.
+fn color(value: &toml::Value, name: &str) -> anyhow::Result<Color> {
+    value
+        .as_str()
+        .filter(|s| s.is_ascii())
+        .and_then(|s| s.parse().ok())
+        .with_context(|| format!("`{name}` must be a color like \"#72D3EB\" or \"cyan\""))
+}
+
 impl CurrentLine {
     fn configure(&mut self, table: &toml::Table) -> anyhow::Result<()> {
         for (key, value) in table {
@@ -138,17 +148,51 @@ impl CurrentLine {
                         _ => bail!("`current_line.style` must be `underline` or `whole_line`"),
                     };
                 }
-                "color" => {
-                    let color = value
-                        .as_str()
-                        .filter(|s| s.is_ascii())
-                        .and_then(|s| s.parse().ok())
-                        .context(
-                            "`current_line.color` must be a color like \"#72D3EB\" or \"cyan\"",
-                        )?;
-                    self.color = Some(color);
-                }
+                "color" => self.color = Some(color(value, "current_line.color")?),
                 _ => bail!("unknown setting `current_line.{key}`"),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Occurrences of the symbol under the cursor. Unset colors use the theme's.
+#[derive(Clone, Copy)]
+pub struct SymbolHighlight {
+    pub background: Option<Color>,
+    /// Background of the occurrence under the cursor.
+    pub current_background: Option<Color>,
+    /// The box edges and the text inside them.
+    pub border: Option<Color>,
+    /// Lines above and below each occurrence.
+    pub boxed: bool,
+}
+
+impl Default for SymbolHighlight {
+    fn default() -> Self {
+        Self {
+            background: None,
+            current_background: None,
+            border: None,
+            boxed: true,
+        }
+    }
+}
+
+impl SymbolHighlight {
+    fn configure(&mut self, table: &toml::Table) -> anyhow::Result<()> {
+        for (key, value) in table {
+            let name = format!("symbol_highlight.{key}");
+            match key.as_str() {
+                "background" => self.background = Some(color(value, &name)?),
+                "current_background" => self.current_background = Some(color(value, &name)?),
+                "border" => self.border = Some(color(value, &name)?),
+                "box" => {
+                    self.boxed = value
+                        .as_bool()
+                        .with_context(|| format!("`{name}` must be true or false"))?;
+                }
+                _ => bail!("unknown setting `{name}`"),
             }
         }
         Ok(())
@@ -192,6 +236,7 @@ impl Config {
             match section.as_str() {
                 "keys" => config.keys.configure(settings)?,
                 "current_line" => config.current_line.configure(settings)?,
+                "symbol_highlight" => config.symbol_highlight.configure(settings)?,
                 "popup" => config.popup.configure(settings)?,
                 _ => bail!("unknown section `{section}`"),
             }
@@ -628,6 +673,32 @@ mod tests {
             let message = error(&format!("[current_line]\n{key} = {value}"));
             assert!(
                 message.contains(&format!("current_line.{key}")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn symbol_highlight_settings_parse_and_reject_mistakes() {
+        let config = Config::parse(
+            "[symbol_highlight]\nbackground = '#102030'\ncurrent_background = 'cyan'\nborder = '#FFFFFF'\nbox = false\n",
+        )
+        .unwrap()
+        .symbol_highlight;
+        assert_eq!(config.background, Some(Color::Rgb(0x10, 0x20, 0x30)));
+        assert_eq!(config.current_background, Some(Color::Cyan));
+        assert_eq!(config.border, Some(Color::Rgb(255, 255, 255)));
+        assert!(!config.boxed);
+        assert!(Config::parse("").unwrap().symbol_highlight.boxed);
+        for (key, value) in [
+            ("background", "'#12ZZ00'"),
+            ("border", "1"),
+            ("box", "'yes'"),
+            ("fill", "'blue'"),
+        ] {
+            let message = error(&format!("[symbol_highlight]\n{key} = {value}"));
+            assert!(
+                message.contains(&format!("symbol_highlight.{key}")),
                 "{message}"
             );
         }

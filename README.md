@@ -149,6 +149,8 @@ Dimensions are saved automatically as percentages of the terminal (40–80, in s
 
 The source and unified diff panes underline the current line by default, keeping addition, deletion and selection backgrounds visible. Set `style = "whole_line"` to use a background instead. The optional `color` sets the underline or background in all panes. Omit it for distinct focused and unfocused colors. Terminals without underline color support may use the text color.
 
+Occurrences of the symbol under the cursor are filled and boxed by a line above and below (a terminal cell has no room for sides), like Cursor's word highlight border. The occurrence at the cursor gets a stronger fill, and writes (as the language server reports them) a double line below. They also show in the unified diff and on unchanged lines of the other source pane. `border` colors the box and the text inside it, since terminals draw the top line in the text color; kitty doesn't draw top lines at all. `box = false` keeps only the fills, and the line below writes.
+
 ```toml
 [popup]
 width = 70
@@ -157,6 +159,12 @@ height = 70
 [current_line]
 style = "underline"                 # or "whole_line"
 color = "#72D3EB"                   # optional: #RRGGBB or a name like "cyan"
+
+[symbol_highlight]                  # all optional
+background = "#2E5345"
+current_background = "#408F72"
+border = "#FFFFFF"
+box = true
 
 [keys]
 peek_definition = "ctrl+k"          # a string or a list; replaces the default keys

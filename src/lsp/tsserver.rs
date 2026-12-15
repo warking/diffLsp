@@ -82,7 +82,9 @@ fn ranges(body: &Value, file: &Path) -> Vec<Range> {
         .filter_map(|span| {
             let start = position(&span["start"])?;
             let end = position(&span["end"])?;
-            (start < end).then_some(Range { start, end })
+            // As VS Code reads tsserver: only written references are writes.
+            let write = span["kind"] == "writtenReference";
+            (start < end).then_some(Range { start, end, write })
         })
         .collect()
 }
@@ -256,13 +258,14 @@ mod tests {
 
     #[test]
     fn native_positions_are_one_based_and_file_scoped() {
-        let spans = json!([{"start":{"line":3,"offset":2},"end":{"line":3,"offset":8}}]);
+        let spans = json!([{"start":{"line":3,"offset":2},"end":{"line":3,"offset":8},"kind":"writtenReference"}]);
         let docs = json!([{"file":"other.ts","highlightSpans":spans},{"file":"file.ts","highlightSpans":spans}]);
         assert_eq!(
             ranges(&docs, Path::new("file.ts")),
             [Range {
                 start: (2, 1),
-                end: (2, 7)
+                end: (2, 7),
+                write: true,
             }]
         );
         let tree = json!({"childItems":[{"text":"foo","kind":"method","spans":spans,"nameSpan":{"start":{"line":3,"offset":6}}}]});

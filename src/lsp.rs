@@ -27,6 +27,8 @@ use transport::{Event, Protocol, Server};
 pub struct Range {
     pub start: (usize, usize),
     pub end: (usize, usize),
+    /// A write access (assignment, or a declaration the server marks as one).
+    pub write: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

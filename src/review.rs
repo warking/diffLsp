@@ -144,6 +144,9 @@ pub struct Review {
     pairs: Vec<LinePair>,
     // Sparse per-side anchors allow navigation through unchanged regions outside hunks.
     anchors: [Vec<(usize, usize)>; 2],
+    // The first line of each side after each hunk, after a leading [0, 0]:
+    // unchanged lines outside hunks keep their offset from the latest one.
+    gaps: Vec<[usize; 2]>,
     pub mark: Option<usize>,
 }
 
@@ -248,6 +251,7 @@ impl Review {
         let mut first_change = false;
         for (i, line) in r.patch.text.lines().enumerate() {
             if let Some(at) = header(line) {
+                r.gaps.push(next);
                 next = at;
                 hunk = Some(r.hunks.len());
                 r.hunks.push(i);
@@ -273,6 +277,7 @@ impl Review {
             }
             r.rows.push(row);
         }
+        r.gaps.push(next);
         let mut i = 0;
         while i < r.rows.len() {
             if !r.rows[i].change {
@@ -382,6 +387,17 @@ impl Review {
             .ok()
             .map(|i| anchors[i].1)
     }
+    /// The other side's copy of line `row` of side `s`; `None` for a changed line.
+    pub fn counterpart(&self, s: usize, row: usize) -> Option<usize> {
+        let other = match self.patch_at(s, row) {
+            Some(p) => self.rows[p].lines[1 - s].filter(|_| !self.rows[p].change)?,
+            None => {
+                let gap = self.gaps[self.gaps.partition_point(|g| g[s] <= row).checked_sub(1)?];
+                gap[1 - s] + (row - gap[s])
+            }
+        };
+        (other < self.docs[1 - s].len()).then_some(other)
+    }
     pub fn sync(&mut self, s: usize) {
         let row = self.docs[s].row;
         let Some((n, p)) = nearest(&self.anchors[s], |&(n, _)| n < row) else {
@@ -436,6 +452,48 @@ fn nearest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn counterparts_skip_changed_lines_and_follow_hunk_offsets() {
+        // Old: a b c d e f g h i; new drops c, changes e to E and inserts X after h.
+        let review = Review::new(crate::git::Comparison {
+            old: Some("a\nb\nc\nd\ne\nf\ng\nh\ni\n".into()),
+            new: Some("a\nb\nd\nE\nf\ng\nh\nX\ni\n".into()),
+            patch: "@@ -2,4 +2,3 @@\n b\n-c\n d\n-e\n+E\n@@ -8,2 +7,3 @@\n h\n+X\n i\n".into(),
+        });
+        let old: Vec<_> = (0..9).map(|row| review.counterpart(0, row)).collect();
+        let none = None;
+        assert_eq!(
+            old,
+            [
+                Some(0),
+                Some(1),
+                none,
+                Some(2),
+                none,
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(8)
+            ]
+        );
+        let new: Vec<_> = (0..9).map(|row| review.counterpart(1, row)).collect();
+        assert_eq!(
+            new,
+            [
+                Some(0),
+                Some(1),
+                Some(3),
+                none,
+                Some(5),
+                Some(6),
+                Some(7),
+                none,
+                Some(8)
+            ]
+        );
+        assert_eq!(review.counterpart(1, 9), None);
+    }
+
     #[test]
     fn word_diff_offsets_handle_punctuation_and_unicode() {
         let old = "café.call(foo, 1);";

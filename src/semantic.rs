@@ -236,6 +236,10 @@ impl Highlights {
         self.position = Some((side, doc.row, doc.col));
         Ok(Occurrence::Moved(index + 1, count))
     }
+    /// The side whose cursor the hits were requested for.
+    pub fn side(&self) -> Option<usize> {
+        self.position.map(|(side, ..)| side)
+    }
     pub fn ranges(&self, row: usize) -> &[Range] {
         &self.hits[self.hits.partition_point(|range| range.end.0 < row)..]
     }
@@ -464,10 +468,12 @@ mod tests {
                     Range {
                         start: (0, 2),
                         end: (0, 5),
+                        write: false,
                     },
                     Range {
                         start: (0, 6),
                         end: (0, 9),
+                        write: false,
                     },
                 ],
                 ..Highlights::default()
@@ -544,6 +550,7 @@ mod tests {
         let hit = |column| Range {
             start: (0, column),
             end: (0, column + 4),
+            write: false,
         };
 
         // The review asks for highlights at its cursor.
@@ -631,6 +638,7 @@ mod tests {
         let old = Range {
             start: (0, 8),
             end: (0, 11),
+            write: false,
         };
         assert!(!hits.receive(7, Ok(vec![old]), &mut notice));
         assert!(hits.occurrence(&mut doc, 1, true).is_err());
@@ -638,6 +646,7 @@ mod tests {
         let current = Range {
             start: (0, 4),
             end: (0, 7),
+            write: false,
         };
         assert!(hits.receive(8, Ok(vec![current]), &mut notice));
         assert_eq!(

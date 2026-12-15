@@ -7,6 +7,7 @@ mod lsp;
 mod navigation;
 mod review;
 mod semantic;
+mod term;
 mod text;
 mod ui;
 mod workspace;
@@ -71,7 +72,7 @@ fn main() -> Result<()> {
     let mut app = app::App::new(repo, mode, show_diff, trust, config)?;
     // try_init's panic hook restores the screen; this guard's Drop also runs
     // while unwinding, so the shell gets its keyboard and paste modes back.
-    let mut terminal = ratatui::try_init()?;
+    let mut terminal = term::init()?;
     let _modes = Modes::enable();
     run(&mut terminal, &mut app)
 }
@@ -127,7 +128,7 @@ fn handle_event(event: Event, app: &mut app::App, dirty: &mut bool) -> bool {
     false
 }
 
-fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App) -> Result<()> {
+fn run(terminal: &mut term::Terminal, app: &mut app::App) -> Result<()> {
     let mut dirty = true;
     loop {
         if app.tick() || dirty {

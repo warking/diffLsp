@@ -1,7 +1,7 @@
 use crate::text::{self, width};
 use crate::{
     app::{App, Input, Modal},
-    config::{Action, CurrentLine, LineStyle},
+    config::{Action, CurrentLine, LineStyle, SymbolHighlight},
     git::Mode,
     lsp::Range,
     review::{Focus, Review},
@@ -59,10 +59,13 @@ const ACTIVE: Color = rgb(0x04395E);
 const LINE_NUMBER: Color = rgb(0x4F4F4F);
 /// editorLineNumber.activeForeground (custom)
 const LINE_NUMBER_ACTIVE: Color = rgb(0x00E481);
-/// Semantic ranges: editor.wordHighlightBackground (custom)
+/// Symbol occurrences: editor.wordHighlightBackground (custom), the one under
+/// the cursor at twice its opacity, boxed in editor.wordHighlightBorder (custom).
 const HIT: Color = rgb(over(EDITOR, 0x60FEC43B));
-/// Overview-ruler marks for semantic ranges: editorOverviewRuler.wordHighlightForeground
-const HIT_MARK: Color = rgb(over(EDITOR, 0xA0A0A0CC));
+const HIT_CURRENT: Color = rgb(over(EDITOR, 0x60FEC480));
+const HIT_BORDER: Color = rgb(0xFFFFFF);
+/// Overview-ruler marks for occurrences: editor.wordHighlightBackground (custom), opaque
+const HIT_MARK: Color = rgb(0x60FEC4);
 /// Marked rows: editor.selectionBackground (custom)
 const SELECTION: Color = rgb(0x9B5F05);
 /// Search matches outside semantic ranges: editor.findMatchHighlightBackground
@@ -198,13 +201,72 @@ fn files(f: &mut Frame, a: &App, area: Rect) {
     );
 }
 
+/// How symbol occurrences are drawn: `[symbol_highlight]` over the theme.
+#[derive(Clone, Copy)]
+struct Occurrences {
+    fill: Color,
+    current: Color,
+    border: Color,
+    boxed: bool,
+}
+
+impl Default for Occurrences {
+    fn default() -> Self {
+        Self::new(SymbolHighlight::default())
+    }
+}
+
+impl Occurrences {
+    fn new(config: SymbolHighlight) -> Self {
+        Self {
+            fill: config.background.unwrap_or(HIT),
+            current: config.current_background.unwrap_or(HIT_CURRENT),
+            border: config.border.unwrap_or(HIT_BORDER),
+            boxed: config.boxed,
+        }
+    }
+
+    /// A filled cell with bold text in the border color, which terminals
+    /// also draw the overline in, between lines above and below (a terminal
+    /// cell has no room for sides). Writes get a double line below.
+    fn style(self, current: bool, write: bool) -> Style {
+        let mut style = Style::new()
+            .bg(if current { self.current } else { self.fill })
+            .fg(self.border)
+            .bold();
+        if self.boxed || write {
+            style = style.underlined().underline_color(self.border);
+        }
+        if self.boxed {
+            style = style.add_modifier(crate::term::OVERLINE);
+        }
+        if write {
+            style = style.add_modifier(crate::term::DOUBLE_UNDERLINE);
+        }
+        style
+    }
+}
+
+/// The occurrence at the cursor of `doc`, from hits starting on its row or before.
+fn current_hit(hits: &[Range], doc: &crate::review::Document) -> Option<Range> {
+    let at = (doc.row, doc.utf16());
+    hits.iter()
+        .take_while(|hit| hit.start <= at)
+        .find(|hit| at <= hit.end)
+        .copied()
+}
+
 #[derive(Default)]
 struct Paint<'a> {
     prefix: usize,
     tokens: &'a [crate::highlight::Token],
     spans: &'a [std::ops::Range<usize>],
     span_bg: Option<Color>,
+    /// Occurrences from `row` on, in the coordinates of the side they were found on.
     ranges: &'a [Range],
+    row: usize,
+    current: Option<Range>,
+    occurrences: Occurrences,
     search: &'a str,
 }
 
@@ -215,7 +277,6 @@ fn code(
     line: &str,
     scroll: usize,
     cursor: Option<usize>,
-    row: usize,
     mut paint: Paint<'_>,
 ) {
     let right = scroll + area.width as usize;
@@ -269,13 +330,19 @@ fn code(
             } else if c == '-' {
                 style = style.fg(RED);
             }
-            while ranges.first().is_some_and(|r| r.end <= (row, unit)) {
-                ranges = &ranges[1..];
+            let mut hit = None;
+            if let Some(unit) = unit.checked_sub(paint.prefix) {
+                let at = (paint.row, unit);
+                while ranges.first().is_some_and(|r| r.end <= at) {
+                    ranges = &ranges[1..];
+                }
+                hit = ranges.first().filter(|r| r.start <= at).copied();
             }
-            let hit = ranges.first().is_some_and(|r| r.start <= (row, unit));
-            if hit {
-                style = style.bg(HIT).fg(Color::White).bold();
+            if let Some(range) = hit {
+                let current = paint.current == Some(range);
+                style = style.patch(paint.occurrences.style(current, range.write));
             }
+            let hit = hit.is_some();
             if !paint.search.is_empty() {
                 while matches
                     .peek()
@@ -327,15 +394,7 @@ fn field(f: &mut Frame, area: Rect, input: &Input) {
     let before = &input.text[..input.cursor];
     let scroll = hscroll(before.chars().map(width).sum(), area.width, 1);
     let cursor = before.chars().count();
-    code(
-        f,
-        area,
-        &input.text,
-        scroll,
-        Some(cursor),
-        0,
-        Paint::default(),
-    );
+    code(f, area, &input.text, scroll, Some(cursor), Paint::default());
 }
 
 /// Multi-line text wrapped at cell boundaries, scrolled to follow the caret
@@ -400,6 +459,7 @@ fn minimap(
     doc: &crate::review::Document,
     hits: &[Range],
     active: bool,
+    fill: Color,
 ) {
     if inner.height == 0 {
         return;
@@ -427,7 +487,7 @@ fn minimap(
     let cell = &mut f.buffer_mut()[(inner.right(), cursor)];
     cell.set_char('◀').set_fg(if active { ACCENT } else { DIM });
     if overlap {
-        cell.set_bg(HIT);
+        cell.set_bg(fill);
     }
 }
 
@@ -479,20 +539,41 @@ fn row_style(
     }
 }
 
-/// Syntax colors, changed spans, semantic ranges and search matches of row `n`.
-fn row_paint(a: &App, focus: Focus, n: usize, patch: Option<usize>, marked: bool) -> Paint<'_> {
+/// Syntax colors, changed spans, symbol occurrences and search matches of row
+/// `n`. `current` is the occurrence at the cursor.
+fn row_paint(
+    a: &App,
+    focus: Focus,
+    n: usize,
+    patch: Option<usize>,
+    marked: bool,
+    current: Option<Range>,
+) -> Paint<'_> {
     let review = &a.review;
     let diff = focus == Focus::Diff;
     let source = a.focus == focus && !diff;
     let mut paint = Paint {
-        ranges: if source {
-            a.semantic.highlights.ranges(n)
-        } else {
-            &[]
-        },
+        current,
+        occurrences: Occurrences::new(a.symbol_highlight),
         search: if source { &a.search } else { "" },
         ..Paint::default()
     };
+    // Occurrences show wherever a line of the side they were found on
+    // appears: that pane, the unified diff, and unchanged lines opposite.
+    let hits = &a.semantic.highlights;
+    if let Some(side) = hits.side() {
+        let row = if diff {
+            review.rows.get(n).and_then(|row| row.lines[side])
+        } else if review.side(focus) == side {
+            Some(n)
+        } else {
+            review.counterpart(review.side(focus), n)
+        };
+        if let Some(row) = row {
+            paint.row = row;
+            paint.ranges = hits.ranges(row);
+        }
+    }
     if let Some((side, row)) = review.source_row(focus, n) {
         paint.prefix = usize::from(diff);
         paint.tokens = review.syntax[side].tokens(row);
@@ -597,7 +678,7 @@ impl<'a> Viewport<'a> {
         }
         let line = self.doc.line(n);
         let cursor = (current && active).then_some(self.doc.col);
-        code(f, row, line, self.scroll, cursor, n, paint);
+        code(f, row, line, self.scroll, cursor, paint);
         if let Some(overlay) = &self.overlay {
             decorate(f, row, line, n, overlay, cursor.map(|_| self.caret));
         }
@@ -631,14 +712,20 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
         );
         return;
     }
+    let occurrences = &a.semantic.highlights;
+    let fill = Occurrences::new(a.symbol_highlight).fill;
     if show_cursor {
         let hits = if active && !diff {
-            a.semantic.highlights.ranges(0)
+            occurrences.ranges(0)
         } else {
             &[]
         };
-        minimap(f, inner, doc, hits, active);
+        minimap(f, inner, doc, hits, active, fill);
     }
+    let under_cursor = occurrences.side().and_then(|side| {
+        let doc = &review.docs[side];
+        current_hit(occurrences.ranges(doc.row), doc)
+    });
     let viewport = Viewport::new(doc, inner, (!diff).then_some(&review.brackets[s]), active);
     let start = viewport.visible.start;
     let end = viewport.visible.end;
@@ -677,7 +764,7 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
             n,
             current,
             active,
-            row_paint(a, focus, n, patch, selected),
+            row_paint(a, focus, n, patch, selected, under_cursor),
         );
     }
 }
@@ -804,7 +891,7 @@ fn draw_summary(f: &mut Frame, area: Rect, rows: Vec<SummaryRow<'_>>) {
                     tokens,
                     ..Paint::default()
                 };
-                code(f, row, line, offset, None, 0, paint);
+                code(f, row, line, offset, None, paint);
             }
             SummaryRow::Docs(text) => {
                 f.render_widget(Paragraph::new(format!(" {text}")).fg(TEXT), row);
@@ -819,6 +906,7 @@ fn expanded_file(
     p: &crate::navigation::Peek,
     reader: &crate::navigation::Expanded,
     current_line: CurrentLine,
+    occurrences: Occurrences,
 ) {
     let doc = &p.source;
     let path = p.relative(&p.items[p.index].path);
@@ -828,7 +916,15 @@ fn expanded_file(
     let [body, hints] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
     reader.page.set(body.height as isize);
     f.render_widget(" Enter results   Esc close".fg(ACCENT).bg(BAR), hints);
-    minimap(f, body, doc, reader.highlights.ranges(0), true);
+    minimap(
+        f,
+        body,
+        doc,
+        reader.highlights.ranges(0),
+        true,
+        occurrences.fill,
+    );
+    let under_cursor = current_hit(reader.highlights.ranges(doc.row), doc);
     let viewport = Viewport::new(doc, body, Some(&reader.brackets), true);
     for (n, row) in viewport.visible.clone().zip(body.rows()) {
         let current = n == doc.row;
@@ -844,6 +940,9 @@ fn expanded_file(
         let paint = Paint {
             tokens: reader.syntax.tokens(n),
             ranges: reader.highlights.ranges(n),
+            row: n,
+            current: under_cursor,
+            occurrences,
             ..Paint::default()
         };
         viewport.draw_row(f, row, n, current, true, paint);
@@ -956,7 +1055,6 @@ fn peek(f: &mut Frame, rect: Rect, p: &crate::navigation::Peek) {
             doc.line(n),
             scroll,
             (n == doc.row).then_some(doc.col),
-            n,
             Paint::default(),
         );
     }
@@ -1207,7 +1305,14 @@ fn modal(f: &mut Frame, a: &App, m: &Modal) {
         Modal::Peek(p) => {
             let bounds = shared_bounds(f.area(), a.popup);
             if let Some(reader) = &p.expanded {
-                expanded_file(f, bounds, p, reader, a.current_line);
+                expanded_file(
+                    f,
+                    bounds,
+                    p,
+                    reader,
+                    a.current_line,
+                    Occurrences::new(a.symbol_highlight),
+                );
             } else {
                 peek(f, bounds, p);
             }
@@ -1592,7 +1697,7 @@ mod tests {
     fn render(line: &str, cursor: Option<usize>) -> Vec<(String, Option<Color>)> {
         let mut terminal = Terminal::new(TestBackend::new(6, 1)).unwrap();
         let frame = terminal
-            .draw(|f| code(f, f.area(), line, 0, cursor, 0, Paint::default()))
+            .draw(|f| code(f, f.area(), line, 0, cursor, Paint::default()))
             .unwrap();
         frame
             .buffer
@@ -1628,7 +1733,6 @@ mod tests {
                         line,
                         0,
                         None,
-                        n,
                         Paint {
                             prefix: 1,
                             ..Paint::default()
@@ -1638,6 +1742,121 @@ mod tests {
                 .unwrap();
             assert_eq!(frame.buffer[(0, 0)].fg, marker);
             assert!(frame.buffer.content[1..].iter().all(|cell| cell.fg == TEXT));
+        }
+    }
+
+    #[test]
+    fn occurrences_are_boxed_over_the_line_and_changed_text_styles() {
+        use crate::term::{DOUBLE_UNDERLINE, OVERLINE};
+        let hit = |start, end, write| Range {
+            start: (7, start),
+            end: (7, end),
+            write,
+        };
+        // In the unified diff: `+` then source line 7, `count = count;`.
+        let ranges = [hit(0, 5, true), hit(8, 13, false)];
+        let mut terminal = Terminal::new(TestBackend::new(16, 1)).unwrap();
+        let frame = terminal
+            .draw(|f| {
+                let area = f.area();
+                // The cursor line's own underline, as `highlight_line` sets it.
+                let line = Style::new().underlined().underline_color(ACCENT);
+                f.buffer_mut().set_style(area, line);
+                let paint = Paint {
+                    prefix: 1,
+                    spans: &[8..10, 10..13],
+                    span_bg: Some(INSERTED_TEXT),
+                    ranges: &ranges,
+                    row: 7,
+                    current: Some(ranges[1]),
+                    ..Paint::default()
+                };
+                code(f, area, "+count = count;", 0, None, paint);
+            })
+            .unwrap();
+        let cell = |x: u16| &frame.buffer[(x, 0)];
+        let boxed = OVERLINE | Modifier::UNDERLINED | Modifier::BOLD;
+        // The prefix and the text between occurrences keep the line's underline only.
+        for x in [0, 6, 7, 8, 14] {
+            assert!(!cell(x).modifier.contains(OVERLINE), "{x}");
+            assert_eq!(cell(x).underline_color, ACCENT, "{x}");
+        }
+        // The write: ordinary fill, white box, double line below.
+        for x in 1..6 {
+            let c = cell(x);
+            assert_eq!(
+                (c.bg, c.fg, c.underline_color),
+                (HIT, HIT_BORDER, HIT_BORDER)
+            );
+            assert!(c.modifier.contains(boxed | DOUBLE_UNDERLINE), "{x}");
+        }
+        // The read under the cursor, on changed text: the stronger fill wins.
+        for x in 9..14 {
+            let c = cell(x);
+            assert_eq!(
+                (c.bg, c.fg, c.underline_color),
+                (HIT_CURRENT, HIT_BORDER, HIT_BORDER)
+            );
+            assert!(c.modifier.contains(boxed) && !c.modifier.contains(DOUBLE_UNDERLINE));
+        }
+    }
+
+    #[test]
+    fn unboxed_occurrences_keep_fills_and_underline_only_writes() {
+        let occurrences = Occurrences::new(SymbolHighlight {
+            background: Some(Color::Blue),
+            boxed: false,
+            ..SymbolHighlight::default()
+        });
+        let read = occurrences.style(false, false);
+        assert_eq!(read.bg, Some(Color::Blue));
+        assert!(!read.add_modifier.intersects(
+            crate::term::OVERLINE | crate::term::DOUBLE_UNDERLINE | Modifier::UNDERLINED
+        ));
+        let write = occurrences.style(true, true);
+        assert_eq!(write.bg, Some(HIT_CURRENT));
+        assert!(
+            write
+                .add_modifier
+                .contains(crate::term::DOUBLE_UNDERLINE | Modifier::UNDERLINED)
+        );
+        assert!(!write.add_modifier.contains(crate::term::OVERLINE));
+    }
+
+    /// WCAG contrast ratio of two opaque colors.
+    fn contrast(a: Color, b: Color) -> f64 {
+        let luminance = |color| {
+            let Color::Rgb(r, g, b) = color else {
+                panic!("{color:?} is not RGB")
+            };
+            let channel = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn occurrence_boxes_and_the_current_fill_stand_out_on_every_background() {
+        let lines = [BACKGROUND, rgb(INSERTED_LINE), rgb(REMOVED_LINE)];
+        let all = [
+            lines.as_slice(),
+            &[INSERTED_TEXT, REMOVED_TEXT, HIT, HIT_CURRENT],
+        ]
+        .concat();
+        for bg in all {
+            assert!(contrast(HIT_BORDER, bg) >= 3.0, "border on {bg:?}");
+        }
+        for bg in lines {
+            assert!(contrast(HIT_CURRENT, bg) >= 3.0, "current fill on {bg:?}");
+            assert!(contrast(HIT_MARK, bg) >= 3.0, "ruler mark on {bg:?}");
         }
     }
 
@@ -1653,7 +1872,7 @@ mod tests {
                         span_bg: Some(GREEN),
                         ..Paint::default()
                     };
-                    code(f, f.area(), "+a\tbcd", scroll, None, 0, paint);
+                    code(f, f.area(), "+a\tbcd", scroll, None, paint);
                 })
                 .unwrap();
             let highlighted: Vec<_> = (0..6)
