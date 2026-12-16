@@ -30,6 +30,7 @@ fn lookup(app: &mut App, side: usize, path: &str, line: usize, column: usize) ->
         path: root.join(path),
         line,
         column,
+        end: None,
     };
     let p = Peek::new(Request::Lookup(Lookup::References), side, vec![item], root);
     app.modal = Some(Modal::Peek(Box::new(p)));
@@ -219,6 +220,7 @@ fn diff_lookup_uses_its_source_side_and_expanded_peek_opens_at_the_cursor() -> R
         path: root.join("target.rs"),
         line: 0,
         column: 0,
+        end: None,
     };
     let peek = Peek::new(Request::Lookup(Lookup::Definition), 0, vec![location], root);
     app.modal = Some(Modal::Peek(Box::new(peek)));

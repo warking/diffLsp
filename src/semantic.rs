@@ -625,6 +625,7 @@ mod tests {
             path: tmp.path().join("main.rs"),
             line: 0,
             column: 3,
+            end: None,
         };
         let mut peek = Peek::new(
             Request::Lookup(Lookup::References),

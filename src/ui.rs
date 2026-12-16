@@ -921,29 +921,40 @@ fn expanded_file(
     }
 }
 
-/// A reference's line without its indentation, the symbol at the reported
-/// UTF-16 column emphasized. The rest inherits the row's (selection) colours.
-fn reference_spans(line: &str, column: usize) -> [Span<'static>; 3] {
-    let mut units = 0;
-    let start = line
-        .char_indices()
-        .find(|(_, c)| {
-            let reached = units >= column;
-            units += c.len_utf16();
-            reached
-        })
-        .map_or(line.len(), |(n, _)| n);
-    let end = line[start..]
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .map_or(line.len(), |n| start + n);
+/// A reference's line without its indentation, `symbol` (bytes) emphasized,
+/// clipped to about `width` chars around the symbol: work per frame stays
+/// proportional to the row, never to a minified line. The rest inherits the
+/// row's (selection) colours.
+fn reference_spans(line: &str, symbol: std::ops::Range<usize>, width: usize) -> [Span<'static>; 4] {
+    let width = width.max(1);
+    let first = |text: &str, chars: usize| -> usize {
+        text.char_indices()
+            .nth(chars)
+            .map_or(text.len(), |(n, _)| n)
+    };
     let indent = line.len() - line.trim_start().len();
-    let start = start.max(indent);
-    let end = end.max(start);
-    let text = |range: std::ops::Range<usize>| line[range].replace('\t', "    ");
+    let start = symbol.start.clamp(indent, line.len());
+    let end = symbol.end.clamp(start, line.len());
+    let before = &line[indent..start];
+    // Keep the symbol in view: on overflow, only the last third of the row precedes it.
+    let (ellipsis, before) = if line[indent..].chars().nth(width).is_some() {
+        match before.char_indices().rev().nth((width / 3).max(8) - 1) {
+            Some((n, _)) if n > 0 => ("…", &before[n..]),
+            _ => ("", before),
+        }
+    } else {
+        ("", before)
+    };
+    let symbol = &line[start..end];
+    let symbol = &symbol[..first(symbol, width)];
+    let after = &line[end..];
+    let after = &after[..first(after, width)];
+    let text = |text: &str| text.replace('\t', "    ");
     [
-        Span::raw(text(indent..start)),
-        text(start..end).fg(palette().warning).bold(),
-        Span::raw(text(end..line.len())),
+        ellipsis.fg(palette().dim),
+        Span::raw(text(before)),
+        text(symbol).fg(palette().warning).bold(),
+        Span::raw(text(after)),
     ]
 }
 
@@ -999,18 +1010,32 @@ fn peek(
         Line::from(progress).right_aligned().fg(palette().accent),
         heading,
     );
-    let name = item.path.file_name().unwrap_or_default().to_string_lossy();
     f.render_widget(
         Paragraph::new(Line::from(vec![
             " Preview  ".fg(palette().added).bold(),
-            format!("{name}:{}", item.line + 1).fg(palette().text),
+            format!("{}:{}", p.relative(&item.path).display(), item.line + 1).fg(palette().text),
         ]))
         .bg(palette().bar),
         divider,
     );
     use crate::navigation::ResultRow;
-    let start = top(p.row_of(p.index), p.row_count(), count);
-    for (result, row) in p.rows().skip(start).zip(list.rows()) {
+    let selected_row = p.row_of(p.index);
+    let group = p.group_of(p.index);
+    let mut start = top(selected_row, p.row_count(), count);
+    // Pin the selected location's file heading to the first row once it would
+    // scroll away, keeping the selection below it.
+    let heading_row = p.groups[group].start + group;
+    let pinned = count > 1 && heading_row < start;
+    if pinned && selected_row == start {
+        start -= 1;
+    }
+    let rows = pinned
+        .then_some(ResultRow::File(group))
+        .into_iter()
+        .chain(p.rows().skip(start + usize::from(pinned)));
+    // "   12345:1234 " precedes each line.
+    let text_width = (list.width as usize).saturating_sub(14);
+    for (result, row) in rows.zip(list.rows()) {
         match result {
             ResultRow::File(g) => {
                 let range = &p.groups[g];
@@ -1030,8 +1055,8 @@ fn peek(
                     format!("   {:>5}:{:<4} ", item.line + 1, item.column + 1)
                         .fg(palette().line_number),
                 ];
-                if let Some(line) = p.line(i) {
-                    spans.extend(reference_spans(line, item.column));
+                if let Some((line, symbol)) = p.reference(i) {
+                    spans.extend(reference_spans(line, symbol, text_width));
                 }
                 f.render_widget(
                     Paragraph::new(Line::from(spans)).style(selected(i == p.index)),
@@ -1822,6 +1847,7 @@ mod tests {
             path: dir.path().join(file),
             line,
             column,
+            end: None,
         };
         // UTF-16 columns: the surrogate pair counts twice.
         let items = vec![at("a.rs", 0, 3), at("a.rs", 1, 9), at("b.rs", 0, 7)];
@@ -1860,11 +1886,65 @@ mod tests {
             .expect("preview row");
         let x = line[..line.find("let").unwrap()].chars().count() as u16;
         assert_ne!(frame.buffer[(x, y)].fg, palette().text);
-        let [_, symbol, rest] = reference_spans("\tlet x = 𐐀();", 9);
+        let (line, symbol) = p.reference(1).unwrap();
+        let [_, _, symbol, rest] = reference_spans(line, symbol, 40);
         assert_eq!(
             (symbol.content.as_ref(), rest.content.as_ref()),
             ("𐐀", "();")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn long_groups_pin_their_heading_and_long_lines_stay_clipped() -> anyhow::Result<()> {
+        use crate::{
+            lsp::{Location, Lookup},
+            navigation::{Peek, Request},
+        };
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join("src/client"))?;
+        let file = dir.path().join("src/client/index.ts");
+        std::fs::write(&file, "call();\n".repeat(60))?;
+        let items = (0..60)
+            .map(|line| Location {
+                path: file.clone(),
+                line,
+                column: 0,
+                end: Some((line, 4)),
+            })
+            .collect();
+        let mut p = Peek::new(
+            Request::Lookup(Lookup::References),
+            1,
+            items,
+            dir.path().to_owned(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+        let rect = shared_bounds(Rect::new(0, 0, 80, 24), Default::default());
+        let keys = crate::config::Keymap::default();
+        for selected in [0, 1, 30, 59] {
+            p.select(selected);
+            let frame = terminal.draw(|f| peek(f, rect, &p, &keys, "Current · Worktree"))?;
+            let text: String = frame.buffer.content.iter().map(Cell::symbol).collect();
+            assert!(
+                text.contains(" src/client/index.ts  60"),
+                "heading at {selected}"
+            );
+            assert!(
+                text.contains(&format!("{}:1", selected + 1)),
+                "selection at {selected}"
+            );
+            assert!(text.contains(&format!("src/client/index.ts:{}", selected + 1)));
+        }
+
+        // A megabyte-long line yields spans about the row's width, the symbol kept.
+        let line = format!("{}target{}", "x".repeat(1 << 20), "y".repeat(1 << 20));
+        let start = 1 << 20;
+        let spans = reference_spans(&line, start..start + 6, 60);
+        assert_eq!(spans[2].content, "target");
+        assert_eq!(spans[0].content, "…");
+        let chars: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+        assert!(chars <= 3 * 60, "{chars}");
         Ok(())
     }
 
@@ -2353,6 +2433,7 @@ mod tests {
                     path: dir.path().join(format!("{}.rs", line / 10)),
                     line,
                     column: 0,
+                    end: None,
                 })
                 .collect();
             let mut p = Peek::new(Request::Lookup(lookup), 1, items, dir.path().to_owned());

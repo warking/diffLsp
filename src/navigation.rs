@@ -75,14 +75,46 @@ pub struct Peek {
     pub items: Vec<Location>,
     /// Item ranges that share a file, in list order.
     pub groups: Vec<Range<usize>>,
-    /// Per group, each location's source line, read when the group is first shown.
-    lines: Vec<OnceCell<Vec<Option<String>>>>,
+    /// Per group, its locations' source lines, read when the group is first shown.
+    lines: Vec<OnceCell<GroupLines>>,
     pub index: usize,
     pub source: Document,
     /// Colours of `source`; the expanded reader takes them over.
     pub syntax: Syntax,
     pub root: PathBuf,
     pub expanded: Option<Expanded>,
+}
+
+/// One file's location lines. Locations sharing a line share its text, so a
+/// group never holds more than its file.
+struct GroupLines {
+    lines: Vec<String>,
+    /// Per location: its entry in `lines` and the symbol's byte range there.
+    items: Vec<Option<(usize, Range<usize>)>>,
+}
+
+/// Byte range of the symbol at `item` in `line`: the reported range, else the
+/// identifier starting there.
+fn symbol_bytes(line: &str, item: &Location) -> Range<usize> {
+    let byte = |column: usize| {
+        let mut units = 0;
+        line.char_indices()
+            .find(|(_, c)| {
+                let reached = units >= column;
+                units += c.len_utf16();
+                reached
+            })
+            .map_or(line.len(), |(n, _)| n)
+    };
+    let start = byte(item.column);
+    let end = match item.end {
+        Some((line_end, column)) if line_end == item.line => byte(column),
+        Some((line_end, _)) if line_end > item.line => line.len(),
+        _ => line[start..]
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .map_or(line.len(), |n| start + n),
+    };
+    start..end.max(start)
 }
 
 /// Only text a reader could show: regular files within the size limit.
@@ -153,22 +185,35 @@ impl Peek {
     pub fn row_of(&self, index: usize) -> usize {
         index + self.group_of(index) + 1
     }
-    /// The source line of item `index`. Reads its file once, and only when
-    /// shown: a project-wide reference list never loads every file up front.
-    pub fn line(&self, index: usize) -> Option<&str> {
+    /// The source line of item `index` and its symbol's byte range. Reads the
+    /// file once, and only when shown: a project-wide reference list never
+    /// loads every file up front.
+    pub fn reference(&self, index: usize) -> Option<(&str, Range<usize>)> {
         let g = self.group_of(index);
         let range = self.groups[g].clone();
-        let lines = self.lines[g].get_or_init(|| {
+        let cache = self.lines[g].get_or_init(|| {
             let text = read_source(&self.items[range.start].path);
             let all: Vec<&str> = text
                 .as_deref()
                 .map_or_else(Vec::new, |t| t.lines().collect());
-            self.items[range.clone()]
+            let mut lines: Vec<String> = Vec::new();
+            let mut last = None;
+            // Sorted by line, so repeated lines are adjacent.
+            let items = self.items[range.clone()]
                 .iter()
-                .map(|item| all.get(item.line).map(|line| (*line).to_owned()))
-                .collect()
+                .map(|item| {
+                    let line = *all.get(item.line)?;
+                    if last != Some(item.line) {
+                        lines.push(line.to_owned());
+                        last = Some(item.line);
+                    }
+                    Some((lines.len() - 1, symbol_bytes(line, item)))
+                })
+                .collect();
+            GroupLines { lines, items }
         });
-        lines[index - range.start].as_deref()
+        let (slot, symbol) = cache.items[index - range.start].clone()?;
+        Some((&cache.lines[slot], symbol))
     }
 }
 
@@ -264,6 +309,43 @@ pub fn find(doc: &mut Document, query: &str, forward: bool, include_cursor: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_lines_are_shared_and_symbols_use_reported_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("min.js");
+        // One long line with many references, as in minified code.
+        let line = "$store.get$value();".repeat(2000);
+        std::fs::write(&path, format!("{line}\nlet get$value = 1;\n")).unwrap();
+        let at = |line, column, end| Location {
+            path: path.clone(),
+            line,
+            column,
+            end,
+        };
+        let mut items: Vec<_> = (0..1000).map(|n| at(0, n * 19, None)).collect();
+        items.push(at(0, 7, Some((0, 16))));
+        items.push(at(1, 4, Some((1, 13))));
+        items.sort();
+        let p = Peek::new(
+            Request::Lookup(Lookup::References),
+            1,
+            items,
+            dir.path().into(),
+        );
+        let symbol = |i: usize| {
+            let (line, range) = p.reference(i).unwrap();
+            &line[range]
+        };
+        // Without a reported end, `$` counts as part of an identifier.
+        assert_eq!(symbol(0), "$store");
+        let ranged = p.items.iter().position(|l| l.end == Some((0, 16))).unwrap();
+        assert_eq!(symbol(ranged), "get$value");
+        assert_eq!(symbol(p.items.len() - 1), "get$value");
+        let cache = p.lines[0].get().unwrap();
+        assert_eq!(cache.lines.len(), 2, "each distinct line is stored once");
+    }
+
     #[test]
     fn unicode_search_wraps_in_both_directions() {
         let mut d = Document::new(Some("𐐀ab ab\nno\nab".into()));

@@ -74,6 +74,7 @@ fn locations(body: &Value, kind: Lookup) -> Vec<Location> {
             path: path.into(),
             line,
             column,
+            end: position(&span["end"]),
         })
     }))
 }
@@ -184,6 +185,11 @@ mod tests {
         let usage = json!({"file":b,"start":{"line":1,"offset":4}});
         let defs = locations(&json!([declaration]), Lookup::Definition);
         assert_eq!((&defs[0].path, defs[0].line, defs[0].column), (&a, 1, 4));
+        let span = json!({"file":a,"start":{"line":2,"offset":5},"end":{"line":2,"offset":11}});
+        assert_eq!(
+            locations(&json!([span]), Lookup::Definition)[0].end,
+            Some((1, 10))
+        );
         let body = json!({"refs":[usage, declaration, usage,
             {"file":a,"start":{"line":0,"offset":1}},
             {"file":"relative.ts","start":{"line":1,"offset":1}}]});

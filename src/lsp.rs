@@ -60,12 +60,14 @@ pub struct Location {
     pub path: PathBuf,
     pub line: usize,
     pub column: usize,
+    /// The reported end (line, UTF-16 column) of the symbol's range, if any.
+    pub end: Option<(usize, usize)>,
 }
 
 fn sorted_locations(items: impl Iterator<Item = Location>) -> Vec<Location> {
     let mut locations: Vec<_> = items.collect();
     locations.sort_unstable();
-    locations.dedup();
+    locations.dedup_by(|a, b| (&a.path, a.line, a.column) == (&b.path, b.line, b.column));
     locations
 }
 

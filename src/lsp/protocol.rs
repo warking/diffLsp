@@ -158,19 +158,29 @@ fn locations(raw: &Value) -> Vec<Location> {
         item => std::slice::from_ref(item),
     };
     sorted_locations(items.iter().filter_map(|item| {
-        let (uri, (line, column)) = if let Some(target) = item.get("targetUri") {
-            let start = position(&item["targetSelectionRange"]["start"])
-                .or_else(|| position(&item["targetRange"]["start"]))?;
-            (target, start)
+        let (uri, range) = if let Some(target) = item.get("targetUri") {
+            let range = if position(&item["targetSelectionRange"]["start"]).is_some() {
+                &item["targetSelectionRange"]
+            } else {
+                &item["targetRange"]
+            };
+            (target, range)
         } else {
-            (&item["uri"], position(&item["range"]["start"])?)
+            (&item["uri"], &item["range"])
         };
+        let (line, column) = position(&range["start"])?;
+        let end = position(&range["end"]);
         let url = Url::parse(uri.as_str()?).ok()?;
         if url.scheme() != "file" {
             return None;
         }
         let path = url.to_file_path().ok()?;
-        Some(Location { path, line, column })
+        Some(Location {
+            path,
+            line,
+            column,
+            end,
+        })
     }))
 }
 
@@ -441,6 +451,11 @@ mod tests {
         assert!(locations(&Value::Null).is_empty());
         assert_eq!(locations(&direct)[0].path, b);
         assert_eq!(locations(&link)[0].column, 7);
+        // The selection range's end is kept for emphasis; a missing one stays unknown.
+        let ranged = json!({"uri":uri(&b), "range":{"start":{"line":2,"character":4},
+            "end":{"line":2,"character":10}}});
+        assert_eq!(locations(&ranged)[0].end, Some((2, 10)));
+        assert_eq!(locations(&link)[0].end, None);
         let items = json!([direct, link, {"targetUri":uri(&a), "targetRange":range},
             {"uri":uri(&a), "range":range}, {"uri":"untitled:foo", "range":range},
             {"uri":uri(&b)}, {"uri":uri(&a), "range":{"start":{"line":2,"character":1}}}]);

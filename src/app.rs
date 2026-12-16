@@ -1022,6 +1022,7 @@ mod tests {
                 path: path.clone(),
                 line,
                 column: 4,
+                end: None,
             });
             let mut peek = Peek::new(
                 Request::Lookup(kind),
@@ -1190,6 +1191,7 @@ mod tests {
                 path: path.clone(),
                 line,
                 column: 0,
+                end: None,
             })
             .collect();
         let peek = Peek::new(
@@ -1231,6 +1233,7 @@ mod tests {
             path,
             line: 0,
             column: 3,
+            end: None,
         };
         let peek = Peek::new(
             Request::Lookup(Lookup::Definition),
