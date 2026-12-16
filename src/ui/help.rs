@@ -44,9 +44,35 @@ const GROUPS: &[(&str, &[Entry])] = &[
         ],
     ),
     (
+        "File tabs & history",
+        &[
+            (&[Fixed("Enter")], "Open selected file"),
+            (&[Bound(Action::OpenFile)], "Open repository file"),
+            (&[Bound(Action::OpenTabs)], "All open files"),
+            (&[Bound(Action::CloseTab)], "Close active tab"),
+            (
+                &[Bound(Action::PrevTab), Bound(Action::NextTab)],
+                "Previous / next tab",
+            ),
+            (&[Bound(Action::HistoryBack)], "Go back"),
+            (&[Bound(Action::HistoryForward)], "Go forward"),
+        ],
+    ),
+    (
+        "In open files",
+        &[
+            (&[Fixed("Enter")], "Switch to selected tab"),
+            (&[Bound(Action::TabFilter)], "Filter tabs"),
+            (&[Fixed("Esc")], "End filter or close"),
+            (&[Bound(Action::TabHere)], "Open in this comparison"),
+            (&[Bound(Action::TabClose)], "Close selected tab"),
+            (&[Bound(Action::TabCloseOthers)], "Close other tabs"),
+            (&[Bound(Action::TabCloseGroup)], "Close comparison's tabs"),
+        ],
+    ),
+    (
         "Panes",
         &[
-            (&[Fixed("Enter")], "Focus source"),
             (&[Bound(Action::NextPane)], "Next pane"),
             (&[Bound(Action::PrevPane)], "Previous pane"),
             (&[Bound(Action::ToggleDiff)], "Toggle unified diff"),
@@ -169,7 +195,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
                 &[Bound(Action::PickerFirst), Bound(Action::PickerLast)],
                 "Details start / end",
             ),
-            (&[Fixed("Enter")], "Open file / return"),
+            (&[Fixed("Enter")], "Choose / peek / return"),
             (&[Fixed("Esc")], "Close picker or results"),
         ],
     ),
@@ -180,6 +206,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
                 &[Results(Action::Up), Results(Action::Down)],
                 "Select a result",
             ),
+            (&[Results(Action::OpenLocation)], "Open peek target in tab"),
             (&[Bound(Action::PopupWider)], "Wider popup"),
             (&[Bound(Action::PopupNarrower)], "Narrower popup"),
             (&[Bound(Action::PopupTaller)], "Taller popup"),

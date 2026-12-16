@@ -13,6 +13,7 @@ use ratatui::{
 };
 mod feedback;
 pub mod help;
+mod tabs;
 
 fn caret_style() -> Style {
     Style::new().bg(palette().accent).fg(palette().contrast)
@@ -133,11 +134,22 @@ fn files(f: &mut Frame, a: &App, area: Rect) {
         let i = r - usize::from(heading.is_some_and(|h| r > h));
         let file = &a.files[i];
         let color = status_color(file.status);
+        let opened = a.tabs().iter().any(|t| t.file.path == file.path);
         let line = Line::from(vec![
-            format!(" {} ", file.status).fg(color),
+            if opened {
+                "●".fg(palette().accent)
+            } else {
+                " ".into()
+            },
+            format!("{} ", file.status).fg(color),
             file.path.as_str().into(),
         ]);
-        f.render_widget(Paragraph::new(line).style(selected(i == a.index)), row);
+        let selected_file = if a.focus == Focus::Files {
+            i == a.index
+        } else {
+            a.current_file() == Some(file)
+        };
+        f.render_widget(Paragraph::new(line).style(selected(selected_file)), row);
     }
     scrollbar(
         f,
@@ -850,18 +862,32 @@ fn expanded_file(
     rect: Rect,
     p: &crate::navigation::Peek,
     reader: &crate::navigation::Expanded,
+    keys: &crate::config::Keymap,
+    revision: &str,
 ) {
     let doc = &p.source;
     let path = p.relative(&p.items[p.index].path);
-    let title = format!("{}/{} · {}", doc.row + 1, doc.len(), path.display());
+    let title = format!(
+        "{revision} · {}/{} · {}",
+        doc.row + 1,
+        doc.len(),
+        path.display()
+    );
     let rect = fit_popup(f, rect, doc.len() + 1);
     let inner = panel(f, rect, &title, true);
     let [body, hints] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
     reader.page.set(body.height as isize);
     f.render_widget(
-        " Enter results   Esc close"
-            .fg(palette().accent)
-            .bg(palette().bar),
+        hint_bar(
+            keys,
+            &[
+                (None, "Enter results"),
+                (Some(Action::OpenLocation), "open"),
+                (None, "Esc close"),
+            ],
+        )
+        .fg(palette().accent)
+        .bg(palette().bar),
         hints,
     );
     minimap(
@@ -896,8 +922,13 @@ fn expanded_file(
     }
 }
 
-fn peek(f: &mut Frame, rect: Rect, p: &crate::navigation::Peek, keys: &crate::config::Keymap) {
-    let revision = crate::review::SIDE_NAMES[p.side];
+fn peek(
+    f: &mut Frame,
+    rect: Rect,
+    p: &crate::navigation::Peek,
+    keys: &crate::config::Keymap,
+    revision: &str,
+) {
     let title = format!("{} · {revision}", p.action.title());
     let inner = rect.inner(Margin::new(1, 1));
     let max_summary = (inner.height / 3).min(inner.height.saturating_sub(6));
@@ -983,8 +1014,15 @@ fn peek(f: &mut Frame, rect: Rect, p: &crate::navigation::Peek, keys: &crate::co
         start,
         p.items.len().saturating_sub(count),
     );
-    let mut hint = keys.list_hint(false);
-    hint.push_str("Enter open   Esc close");
+    let mut hint = hint_bar(
+        keys,
+        &[
+            (None, "Enter peek"),
+            (Some(Action::OpenLocation), "open"),
+            (None, "Esc close"),
+        ],
+    );
+    hint.push_str(&keys.list_hint(false));
     f.render_widget(
         Paragraph::new(hint).fg(palette().accent).bg(palette().bar),
         hints,
@@ -1253,23 +1291,28 @@ fn picker(f: &mut Frame, p: &crate::app::Picker, keys: &crate::config::Keymap) {
         f.render_widget(Line::from(spans).bg(palette().bar), tabs);
         inner = rest;
     }
-    let mut rows = inner.rows();
-    if let Some(mut row) = rows.next() {
+    let list = if let Some(typing) = p.tab_filter() {
+        tabs::picker(f, inner, keys, typing, p.query())
+    } else {
+        let [mut row, list] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
         f.render_widget(" / ".fg(palette().accent), row);
         f.buffer_mut()
             .set_style(row, Style::new().fg(palette().accent));
         row.x += 3.min(row.width);
         row.width = row.width.saturating_sub(3);
         field(f, row, p.query());
-    }
-    let visible = inner.height.saturating_sub(1);
+        list
+    };
+    let mut rows = list.rows();
+    let visible = list.height;
     let start = p
         .selected
         .saturating_sub(visible.saturating_sub(1) as usize);
     let total = p.matching().len();
     scrollbar(
         f,
-        Rect::new(rect.x, inner.y + 1, rect.width, visible),
+        Rect::new(rect.x, list.y, rect.width, visible),
         start,
         total.saturating_sub(visible as usize),
     );
@@ -1312,10 +1355,12 @@ fn modal(f: &mut Frame, a: &App, m: &Modal) {
         Modal::Help(scroll) => help::draw(f, f.area(), *scroll, &a.keys),
         Modal::Peek(p) => {
             let bounds = shared_bounds(f.area(), a.popup);
+            let side = crate::review::SIDE_NAMES[p.side];
+            let revision = format!("{side} · {}", revision_names(&a.mode)[p.side]);
             if let Some(reader) = &p.expanded {
-                expanded_file(f, bounds, p, reader);
+                expanded_file(f, bounds, p, reader, &a.keys, &revision);
             } else {
-                peek(f, bounds, p, &a.keys);
+                peek(f, bounds, p, &a.keys, &revision);
             }
         }
         Modal::Comments(p) => feedback::draw(f, a, p),
@@ -1426,16 +1471,18 @@ fn review_areas(a: &App, body: Rect) -> [Rect; 4] {
     };
     let [list, main] =
         Layout::horizontal([Constraint::Length(sidebar), Constraint::Min(1)]).areas(body);
-    if a.files.is_empty() {
-        return [list, Rect::default(), main, Rect::default()];
-    }
-    let patch = diff_height(a, main.height);
+    let extra = u16::from(!a.tabs().is_empty());
+    let patch = if a.review.rows.is_empty() {
+        0
+    } else {
+        diff_height(a, main.height.saturating_sub(extra))
+    };
     // Leave room for the source borders and at least one line of code.
     let header = path_rows(a.loaded_path().unwrap_or_default(), main.width)
-        .take(main.height.saturating_sub(patch + 3) as usize)
+        .take(main.height.saturating_sub(patch + 3 + extra) as usize)
         .count();
     let [path, sources, patch] = Layout::vertical([
-        Constraint::Length(header as u16),
+        Constraint::Length(header as u16 + extra),
         Constraint::Min(1),
         Constraint::Length(patch),
     ])
@@ -1498,6 +1545,15 @@ pub fn draw(f: &mut Frame, a: &App) {
     }
 }
 
+fn revision_names(mode: &Mode) -> [&str; 2] {
+    match mode {
+        Mode::Working => ["Index", "Disk"],
+        Mode::Staged => ["HEAD", "Index"],
+        Mode::Base(base) => [crate::git::short(base), "Disk"],
+        Mode::Between(x, y) => [crate::git::short(x), crate::git::short(y)],
+    }
+}
+
 fn draw_app(f: &mut Frame, a: &App) {
     let area = f.area();
     if area.width < 42 || area.height < 11 {
@@ -1507,12 +1563,7 @@ fn draw_app(f: &mut Frame, a: &App) {
         return;
     }
     let [header, body, footer] = page_areas(a, area);
-    let (old, new) = match &a.mode {
-        Mode::Working => ("Index", "Disk"),
-        Mode::Staged => ("HEAD", "Index"),
-        Mode::Base(base) => (crate::git::short(base), "Disk"),
-        Mode::Between(x, y) => (crate::git::short(x), crate::git::short(y)),
-    };
+    let [old, new] = revision_names(&a.mode);
     let mut title = vec![
         " difflsp "
             .fg(palette().contrast)
@@ -1551,7 +1602,14 @@ fn draw_app(f: &mut Frame, a: &App) {
     if list.width > 0 {
         files(f, a, list);
     }
-    if a.files.is_empty() {
+    let path = if !a.tabs().is_empty() {
+        let [row, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(path);
+        tabs::draw(f, row, a.tabs(), a.active_tab());
+        rest
+    } else {
+        path
+    };
+    if a.current_file().is_none() {
         let keys: Vec<&str> = VIEWS
             .iter()
             .filter_map(|&(action, _)| a.keys.labels(action).first().map(String::as_str))
@@ -1580,15 +1638,42 @@ fn draw_app(f: &mut Frame, a: &App) {
                 remaining = &remaining[part.len()..];
             }
         }
-        let [left, right] = Layout::horizontal([
-            Constraint::Ratio(a.split.into(), 100),
-            Constraint::Ratio((100 - a.split).into(), 100),
-        ])
-        .areas(sources);
-        let [previous, current] = crate::review::SIDE_NAMES;
-        pane(f, a, left, Focus::Old, &format!("{previous} · {old}"));
-        pane(f, a, right, Focus::New, &format!("{current} · {new}"));
-        if a.show_diff {
+        match a.review.docs.each_ref().map(|doc| doc.present) {
+            [true, true] => {
+                let [left, right] = Layout::horizontal([
+                    Constraint::Ratio(a.split.into(), 100),
+                    Constraint::Ratio((100 - a.split).into(), 100),
+                ])
+                .areas(sources);
+                pane(f, a, left, Focus::Old, &format!("Previous · {old}"));
+                pane(f, a, right, Focus::New, &format!("Current · {new}"));
+            }
+            [false, false] => f.render_widget(
+                Paragraph::new("Source unavailable")
+                    .centered()
+                    .fg(palette().warning),
+                sources,
+            ),
+            [has_old, _] => {
+                let side = usize::from(!has_old);
+                let label = if a
+                    .current_file()
+                    .is_some_and(|f| f.external_side().is_some())
+                {
+                    "External · read-only"
+                } else {
+                    [old, new][side]
+                };
+                pane(
+                    f,
+                    a,
+                    sources,
+                    Focus::source(side),
+                    &format!("{} · {label}", crate::review::SIDE_NAMES[side]),
+                );
+            }
+        }
+        if patch.height > 0 {
             pane(f, a, patch, Focus::Diff, "Diff");
         }
     }
@@ -1600,8 +1685,8 @@ fn draw_app(f: &mut Frame, a: &App) {
 
 /// Notices share the shortcut row so they never resize the review panes.
 fn draw_footer(f: &mut Frame, a: &App, mut area: Rect) {
-    if let Some((path, file)) = a.loaded_path().zip(a.files.get(a.index))
-        && path != file.path
+    if a.preview_pending()
+        && let Some(file) = a.files.get(a.index)
         && a.notice.is_empty()
     {
         f.render_widget(
@@ -1658,7 +1743,9 @@ fn hints(a: &App) -> String {
             &[
                 (Some(Action::Help), "keys"),
                 (Some(Action::Comments), "comments"),
-                (None, "Enter read"),
+                (None, "Enter open"),
+                (Some(Action::OpenFile), "files"),
+                (Some(Action::OpenTabs), "tabs"),
                 (Some(Action::FindFile), "find"),
                 (Some(Action::Stage), "stage/unstage"),
                 (Some(Action::ToggleDiff), "diff"),
@@ -2178,7 +2265,7 @@ mod tests {
             let mut p = Peek::new(Request::Lookup(lookup), 1, items, dir.path().to_owned());
             let keys = crate::config::Keymap::default();
             let mut capture = |p: &Peek| -> anyhow::Result<_> {
-                let frame = terminal.draw(|f| peek(f, rect, p, &keys))?;
+                let frame = terminal.draw(|f| peek(f, rect, p, &keys, "Current · Disk"))?;
                 let text: String = frame.buffer.content.iter().map(Cell::symbol).collect();
                 let thumb = (rect.y..rect.bottom())
                     .find(|&y| frame.buffer[(rect.right() - 1, y)].symbol() == "█");

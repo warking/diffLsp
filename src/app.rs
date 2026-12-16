@@ -16,35 +16,39 @@ use std::{
 const CACHE_MAX_ENTRIES: usize = 16;
 const CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-// Only immutable comparisons are cached. File indices are stable until refresh.
+// Only immutable, repository-relative pairs can survive a comparison switch.
 #[derive(Default)]
 struct ComparisonCache {
-    entries: VecDeque<(usize, Comparison)>,
+    entries: VecDeque<(Mode, File, Comparison)>,
     bytes: usize,
 }
 
 impl ComparisonCache {
-    fn get(&mut self, index: usize) -> Option<Comparison> {
-        let pos = self.entries.iter().position(|(i, _)| *i == index)?;
+    fn get(&mut self, mode: &Mode, file: &File) -> Option<Comparison> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|(m, f, _)| m == mode && f == file)?;
         let entry = self.entries.remove(pos)?;
-        let comparison = entry.1.clone();
+        let comparison = entry.2.clone();
         self.entries.push_back(entry);
         Some(comparison)
     }
 
-    fn insert(&mut self, index: usize, comparison: &Comparison) {
+    fn insert(&mut self, mode: &Mode, file: &File, comparison: &Comparison) {
         let size = comparison.byte_len();
         if size > CACHE_MAX_BYTES {
             return;
         }
         while self.entries.len() >= CACHE_MAX_ENTRIES || self.bytes + size > CACHE_MAX_BYTES {
-            let Some((_, oldest)) = self.entries.pop_front() else {
+            let Some((_, _, oldest)) = self.entries.pop_front() else {
                 break;
             };
             self.bytes -= oldest.byte_len();
         }
         self.bytes += size;
-        self.entries.push_back((index, comparison.clone()));
+        self.entries
+            .push_back((mode.clone(), file.clone(), comparison.clone()));
     }
 
     fn clear(&mut self) {
@@ -56,6 +60,8 @@ impl ComparisonCache {
 pub(crate) mod comments;
 mod input;
 mod picker;
+mod tabs;
+pub use tabs::Tab;
 mod watch;
 use comments::{Comments, Panel};
 pub use input::Input;
@@ -74,6 +80,7 @@ pub enum Modal {
 }
 
 /// Keep history anchored at the selected tip even when browsing older commits.
+#[derive(Clone)]
 struct ReviewBranch {
     reference: String,
     tip: String,
@@ -90,9 +97,11 @@ pub struct App {
     pub view: Option<Action>,
     pub files: Vec<File>,
     pub index: usize,
-    /// Index of the file currently loaded in `review` (may trail `index` while
-    /// scrolling the file list).
-    loaded: Option<usize>,
+    /// Displayed file, independent of the sidebar (which lists changes only).
+    loaded: Option<File>,
+    group: tabs::Group,
+    suspended: Vec<tabs::Session>,
+    history: tabs::History,
     /// When a deferred file-list selection should be loaded.
     load_due: Option<Instant>,
     cache: ComparisonCache,
@@ -137,6 +146,9 @@ impl App {
             files: vec![],
             index: 0,
             loaded: None,
+            group: Default::default(),
+            suspended: Vec::new(),
+            history: Default::default(),
             load_due: None,
             cache: ComparisonCache::default(),
             watch: None,
@@ -181,26 +193,22 @@ impl App {
         self.set_comparison(mode, view, files)
     }
     fn set_comparison(&mut self, mode: Mode, view: Option<Action>, files: Vec<File>) -> Result<()> {
+        self.prepare_comparison(mode, view, files)?;
+        self.restore_view();
+        Ok(())
+    }
+    fn prepare_comparison(
+        &mut self,
+        mode: Mode,
+        view: Option<Action>,
+        files: Vec<File>,
+    ) -> Result<()> {
         let branch = self.repo.head_name()?;
         let interval = self.preferences.watch_interval;
         let watch = (!interval.is_zero() && matches!(mode, Mode::Working | Mode::Base(_)))
             .then(|| watch::Watch::new(&self.repo, mode.clone(), interval))
             .transpose()?;
-        self.watch = watch;
-        self.cache.clear();
-        self.index = self.selection_in(&files);
-        self.view = match &mode {
-            Mode::Working | Mode::Base(_) => Some(Action::Worktree),
-            Mode::Staged => Some(Action::Staged),
-            Mode::Between(..) => view,
-        };
-        if !matches!(self.view, Some(Action::Branches | Action::Commits)) {
-            self.review_branch = None;
-        }
-        self.mode = mode;
-        self.files = files;
-        self.branch = branch;
-        self.load_preview(true);
+        self.install_comparison(mode, view, files, branch, watch);
         Ok(())
     }
     fn selection_in(&self, files: &[File]) -> usize {
@@ -212,9 +220,13 @@ impl App {
     }
     /// Path of the file currently loaded in `review`, if any.
     pub fn loaded_path(&self) -> Option<&str> {
-        self.loaded
-            .and_then(|i| self.files.get(i))
-            .map(|f| f.path.as_str())
+        self.current_file().map(|f| f.path.as_str())
+    }
+    pub fn current_file(&self) -> Option<&File> {
+        self.loaded.as_ref()
+    }
+    pub fn preview_pending(&self) -> bool {
+        self.load_due.is_some()
     }
     /// Next poll duration so deferred file loads fire promptly without extra lag.
     pub fn poll_timeout(&self) -> Duration {
@@ -230,72 +242,23 @@ impl App {
             return;
         }
         self.index = i;
-        self.load_due =
-            (self.loaded != Some(i)).then(|| Instant::now() + self.preferences.preview_delay);
+        self.load_due = (self.current_file() != self.files.get(i))
+            .then(|| Instant::now() + self.preferences.preview_delay);
     }
-    /// Ensures the currently selected file is loaded before inspecting `review`.
     fn flush_load(&mut self) {
-        if self.loaded != Some(self.index) && !self.files.is_empty() {
+        if self.load_due.is_some() {
             self.load();
         }
-    }
-    /// Selects file `i`, loading it unless already selected and loaded.
-    fn open_file(&mut self, i: usize) {
-        self.select_file(i);
-        self.flush_load();
     }
     fn clear_marks(&mut self) {
         self.comments.mark = None;
         self.review.mark = None;
     }
-    fn load(&mut self) {
-        self.load_preview(false);
-    }
-    fn load_preview(&mut self, new_comparison: bool) {
-        self.load_due = None;
-        self.comments.mark = None;
-        self.search.clear();
-        self.review = Review::default();
-        let index_changed = self
-            .watch
-            .as_mut()
-            .is_some_and(|watch| watch.record(&self.repo, self.files.get(self.index)));
-        if new_comparison || index_changed {
-            self.semantic.reset(&self.repo, &self.mode);
-        } else {
-            self.semantic.close_file();
-        }
-        let Some(f) = self.files.get(self.index) else {
-            self.loaded = None;
-            self.focus = Focus::Files;
-            return;
-        };
-        self.loaded = Some(self.index);
-        let loaded = if matches!(self.mode, Mode::Between(..)) {
-            match self.cache.get(self.index) {
-                Some(c) => Ok(c),
-                None => self
-                    .repo
-                    .load(&self.mode, f)
-                    .inspect(|c| self.cache.insert(self.index, c)),
-            }
-        } else {
-            self.repo.load(&self.mode, f)
-        };
-        match loaded {
-            Ok(c) => {
-                self.review = Review::new(c);
-                self.review.highlight(&f.old_path, &f.path);
-            }
-            Err(e) => {
-                self.notice = format!("{e:#}");
-                self.focus = Focus::Files;
-            }
-        }
-    }
     fn choose(&mut self, choice: Choice) -> Result<()> {
         match choice {
-            Choice::File(i) => self.open_file(i),
+            Choice::File(i) => self.open_file(i)?,
+            Choice::Path(path) => self.open_path(&path)?,
+            Choice::Tab(mode, index) => self.switch_tab(mode, index)?,
             Choice::Branch(reference) => {
                 let tip = self.repo.resolve(&reference, "commit")?;
                 let head = self.repo.resolve("HEAD", "commit")?;
@@ -312,13 +275,13 @@ impl App {
             }
             Choice::Base(commit) => {
                 self.refresh(Mode::Base(commit.id), None)?;
-                self.focus = Focus::Files;
             }
             Choice::Stash(id) => self.refresh(
                 self.repo.between(&format!("{id}^1"), &id)?,
                 Some(Action::Stashes),
             )?,
             Choice::Jump(s, line, col) => {
+                self.remember_jump();
                 self.clear_marks();
                 self.focus = Focus::source(s);
                 self.review.docs[s].jump(line, col);
@@ -329,6 +292,15 @@ impl App {
     }
     fn picker(&self, key: Action) -> Result<Picker> {
         let (title, items) = match key {
+            Action::OpenTabs => return Ok(self.tab_picker()),
+            Action::OpenFile => (
+                "Open repository file",
+                self.repo
+                    .paths(&self.mode, &self.files)?
+                    .into_iter()
+                    .map(|path| (path.clone(), Choice::Path(path)))
+                    .collect(),
+            ),
             Action::FindFile => (
                 "Find changed file",
                 self.files
@@ -382,8 +354,10 @@ impl App {
     fn modal_key(&mut self, event: &KeyEvent) -> Result<bool> {
         let key = event.code;
         let modal = self.modal.take().unwrap();
-        // Comment panels handle Esc themselves.
-        if key == Esc && !matches!(modal, Modal::Comments(_)) {
+        if key == Esc
+            && !matches!(&modal, Modal::Comments(_))
+            && !matches!(&modal, Modal::Pick(p) if p.tab_filter().is_some())
+        {
             if matches!(modal, Modal::Trust(_)) {
                 self.focus = Focus::Files;
             }
@@ -406,6 +380,13 @@ impl App {
                 ));
             }
             Modal::Peek(mut peek) => {
+                if self.keys.action(config::Context::Normal, event) == Some(Action::OpenLocation) {
+                    if let Err(error) = self.open_location(&peek) {
+                        self.modal = Some(Modal::Peek(peek));
+                        return Err(error);
+                    }
+                    return Ok(false);
+                }
                 let result = self.peek_key(&mut peek, event);
                 self.modal = Some(Modal::Peek(peek));
                 result?;
@@ -428,10 +409,11 @@ impl App {
                     Char(c) if !c.is_ascii_digit() => {}
                     Enter => {
                         let s = self.review.side(self.focus);
-                        let doc = &mut self.review.docs[s];
+                        let doc = &self.review.docs[s];
                         let line = number.text.parse::<usize>().unwrap_or(0);
                         if (1..=doc.len()).contains(&line) {
-                            doc.set(line - 1, 0);
+                            self.remember_jump();
+                            self.review.docs[s].set(line - 1, 0);
                             self.review.sync(s);
                             return Ok(false);
                         }
@@ -460,6 +442,9 @@ impl App {
                     }
                 }
                 self.modal = Some(Modal::Commit(msg));
+            }
+            Modal::Pick(picker) if picker.tab_filter().is_some() => {
+                self.tab_picker_key(picker, event)?
             }
             Modal::Pick(mut picker) => {
                 if let Some(index) = picker.key(event, &self.keys) {
@@ -493,12 +478,28 @@ impl App {
             matches!(self.mode, Mode::Working | Mode::Staged),
             "Revision comparisons are read-only"
         );
-        let file = self.files.get(self.index).context("No file selected")?;
         let reverse = matches!(self.mode, Mode::Staged);
         if self.focus == Focus::Files {
+            let file = self.files.get(self.index).context("No file selected")?;
             self.repo.toggle(file)?;
         } else {
+            let file = self.current_file().context("No file selected")?;
+            ensure!(
+                file.external_side().is_none() && file.status != '=',
+                "No patch to stage"
+            );
             let r = &self.review;
+            let fresh = self.repo.load(&self.mode, file);
+            if !fresh.is_ok_and(|c| {
+                c.patch == r.patch.text
+                    && [c.old, c.new]
+                        .iter()
+                        .zip(&r.docs)
+                        .all(|(text, doc)| text.as_ref() == doc.present.then_some(&doc.text))
+            }) {
+                self.refresh(self.mode.clone(), self.view)?;
+                anyhow::bail!("Source changed · review the refreshed patch before staging");
+            }
             if let Some(range) = r.selected() {
                 self.repo.apply_lines(&r.patch.text, range, reverse)?;
             } else {
@@ -553,10 +554,7 @@ impl App {
             if peek.expanded.take().is_some() {
                 peek.select(peek.index);
             } else {
-                let file = self
-                    .loaded
-                    .and_then(|i| self.files.get(i))
-                    .context("No file selected")?;
+                let file = self.loaded.as_ref().context("No file selected")?;
                 self.semantic.expand(peek, file, &mut self.notice)?;
             }
             return Ok(());
@@ -665,7 +663,11 @@ impl App {
             self.modal = Some(Modal::Trust(Some(action)));
             return Ok(());
         }
-        let file = self.files.get(self.index).context("No file selected")?;
+        let file = self.loaded.as_ref().context("No file selected")?;
+        ensure!(
+            file.external_side().is_none(),
+            "External source is outside the LSP workspace"
+        );
         let id = self
             .semantic
             .request(file, &self.review, self.focus, action)?;
@@ -678,10 +680,13 @@ impl App {
             self.load();
             dirty = true;
         }
-        let Some(file) = self.loaded.and_then(|i| self.files.get(i)) else {
+        let Some(file) = self.loaded.as_ref() else {
             return dirty;
         };
         let colors_changed = self.review.poll_colors();
+        if file.external_side().is_some() {
+            return dirty || colors_changed;
+        }
         self.semantic.tick(
             file,
             &self.review,
@@ -746,16 +751,31 @@ impl App {
             self.navigate(movement);
             return Ok(false);
         }
-        self.flush_load();
+        if !matches!(
+            action,
+            Some(
+                Action::PrevTab
+                    | Action::NextTab
+                    | Action::CloseTab
+                    | Action::OpenTabs
+                    | Action::HistoryBack
+                    | Action::HistoryForward
+            )
+        ) {
+            self.flush_load();
+        }
         match key {
             Esc => {
-                self.search.clear();
                 if self.comments.mark.take().is_none() && self.review.mark.take().is_none() {
+                    self.save_tab();
                     self.focus = Focus::Files;
                 }
+                if self.active_tab().is_none() {
+                    self.search.clear();
+                }
             }
-            Enter if self.focus == Focus::Files && self.review.docs.iter().any(|d| d.present) => {
-                self.focus = self.review.preferred()
+            Enter if self.focus == Focus::Files && !self.files.is_empty() => {
+                self.open_file(self.index)?
             }
             Enter if self.focus == Focus::Diff => {
                 self.focus_source()?;
@@ -768,6 +788,9 @@ impl App {
         }
         if self.modal.is_none()
             && self.semantic.trust.is_none()
+            && self
+                .current_file()
+                .is_none_or(|file| file.external_side().is_none())
             && matches!(self.focus, Focus::Old | Focus::New)
         {
             self.modal = Some(Modal::Trust(None));
@@ -815,6 +838,11 @@ impl App {
             }
             Action::PeekDefinition => self.request(Request::Lookup(Lookup::Definition))?,
             Action::References => self.request(Request::Lookup(Lookup::References))?,
+            Action::NextTab | Action::PrevTab => self.cycle_tab(action == Action::NextTab)?,
+            Action::CloseTab => self.close_current()?,
+            Action::HistoryBack | Action::HistoryForward => {
+                self.traverse(action == Action::HistoryForward)?
+            }
             Action::Worktree | Action::Staged => {
                 self.refresh(
                     if action == Action::Worktree {
@@ -824,15 +852,24 @@ impl App {
                     },
                     None,
                 )?;
-                self.focus = Focus::Files;
             }
-            Action::FindFile
+            Action::OpenFile
+            | Action::OpenTabs
+            | Action::FindFile
             | Action::Branches
             | Action::Commits
             | Action::Stashes
             | Action::WorktreeBase => self.modal = Some(Modal::Pick(self.picker(action)?)),
-            Action::Refresh => self.refresh(self.mode.clone(), self.view)?,
-            Action::Commit if matches!(self.mode, Mode::Working | Mode::Staged) => {
+            Action::Refresh => {
+                self.cache.clear();
+                self.refresh(self.mode.clone(), self.view)?;
+            }
+            Action::Commit
+                if matches!(self.mode, Mode::Working | Mode::Staged)
+                    && self
+                        .current_file()
+                        .is_none_or(|file| file.external_side().is_none()) =>
+            {
                 self.modal = Some(Modal::Commit(Input::default()))
             }
             Action::Stage if self.comments.mark.is_some() => {
@@ -849,6 +886,7 @@ impl App {
                 self.show_diff = !self.show_diff;
             }
             Action::NextPane | Action::PrevPane => {
+                self.save_tab();
                 self.comments.mark = None;
                 self.cycle(action == Action::NextPane);
             }
@@ -1119,7 +1157,7 @@ mod tests {
         assert!(text.contains(&previous) && text.contains("Current · Disk"));
         for path in ["gone", "untracked"] {
             let i = app.files.iter().position(|f| f.path == path).unwrap();
-            app.open_file(i);
+            app.open_file(i)?;
             assert!(app.notice.is_empty(), "{}", app.notice);
             assert!(!app.review.rows.is_empty(), "{path} has a patch");
         }
@@ -1224,17 +1262,19 @@ mod tests {
             new: Some("body".into()),
             patch: "patch".into(),
         };
+        let mode = Mode::Between("a".into(), "b".into());
+        let file = |i: usize| File::resolve(&[], &i.to_string(), None).unwrap();
         for i in 0..=CACHE_MAX_ENTRIES {
-            cache.insert(i, &c);
+            cache.insert(&mode, &file(i), &c);
         }
-        assert!(cache.get(0).is_none());
-        let hit = cache.get(1).unwrap();
+        assert!(cache.get(&mode, &file(0)).is_none());
+        let hit = cache.get(&mode, &file(1)).unwrap();
         assert!(std::sync::Arc::ptr_eq(&hit.patch, &c.patch));
-        cache.insert(CACHE_MAX_ENTRIES + 1, &c);
-        assert!(cache.get(1).is_some());
-        assert!(cache.get(2).is_none());
+        cache.insert(&mode, &file(CACHE_MAX_ENTRIES + 1), &c);
+        assert!(cache.get(&mode, &file(1)).is_some());
+        assert!(cache.get(&mode, &file(2)).is_none());
         cache.clear();
-        assert!(cache.get(1).is_none());
+        assert!(cache.get(&mode, &file(1)).is_none());
         assert_eq!(cache.bytes, 0);
     }
 
@@ -1281,21 +1321,21 @@ mod tests {
         std::fs::write(repo.root.join("c.txt"), "ccc\n")?;
         let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
         assert_eq!(app.index, 0);
-        assert_eq!(app.loaded, Some(0));
+        assert_eq!(app.loaded_path(), Some("a.txt"));
         assert!(app.load_due.is_none());
 
         // Moving twice in the file list only moves selection and defers loading.
         app.key(KeyEvent::new(Char('j'), Mod::NONE))?;
         app.key(KeyEvent::new(Char('j'), Mod::NONE))?;
         assert_eq!(app.index, 2);
-        assert_eq!(app.loaded, Some(0));
+        assert_eq!(app.loaded_path(), Some("a.txt"));
         assert!(app.load_due.is_some());
 
         // Returning to the already-loaded file cancels the pending load.
         app.key(KeyEvent::new(Char('k'), Mod::NONE))?;
         app.key(KeyEvent::new(Char('k'), Mod::NONE))?;
         assert_eq!(app.index, 0);
-        assert_eq!(app.loaded, Some(0));
+        assert_eq!(app.loaded_path(), Some("a.txt"));
         assert!(app.load_due.is_none());
 
         // Moving to c.txt then pressing Enter flushes the load before focusing.
@@ -1303,7 +1343,7 @@ mod tests {
         app.key(KeyEvent::new(Char('j'), Mod::NONE))?;
         assert!(app.load_due.is_some());
         app.key(KeyEvent::new(Enter, Mod::NONE))?;
-        assert_eq!(app.loaded, Some(2));
+        assert_eq!(app.loaded_path(), Some("c.txt"));
         assert!(app.load_due.is_none());
         assert_eq!(app.focus, Focus::New);
         assert_eq!(app.review.docs[1].text.as_ref(), "ccc\n");
@@ -1313,14 +1353,14 @@ mod tests {
         app.key(KeyEvent::new(Esc, Mod::NONE))?;
         app.key(KeyEvent::new(Char('g'), Mod::NONE))?;
         assert_eq!(app.index, 0);
-        assert_eq!(app.loaded, Some(2));
+        assert_eq!(app.loaded_path(), Some("c.txt"));
         assert!(
             app.refresh(Mode::Between("invalid".into(), "HEAD".into()), None)
                 .is_err()
         );
         assert!(app.load_due.is_some());
         app.key(KeyEvent::new(Enter, Mod::NONE))?;
-        assert_eq!(app.loaded, Some(0));
+        assert_eq!(app.loaded_path(), Some("a.txt"));
         assert!(app.load_due.is_none());
         assert_eq!(app.review.docs[1].text.as_ref(), "AAA\n");
         Ok(())

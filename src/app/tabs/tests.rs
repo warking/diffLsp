@@ -1,0 +1,294 @@
+use super::*;
+use crate::lsp;
+use std::fs;
+
+fn fixture() -> Result<(tempfile::TempDir, Repo)> {
+    let dir = tempfile::tempdir()?;
+    let repo = Repo::from_root(dir.path().to_owned());
+    repo.run(&["init", "-q"])?;
+    repo.run(&["config", "user.name", "Test"])?;
+    repo.run(&["config", "user.email", "test@example.org"])?;
+    Ok((dir, repo))
+}
+
+fn commit(repo: &Repo) -> Result<String> {
+    repo.run(&["add", "-A"])?;
+    repo.run(&[
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--no-gpg-sign",
+        "-qm",
+        "test",
+    ])?;
+    repo.resolve("HEAD", "commit")
+}
+
+fn lookup(app: &mut App, side: usize, path: &str, line: usize, column: usize) -> Result<()> {
+    let root = app.repo.root.clone();
+    let item = lsp::Location {
+        path: root.join(path),
+        line,
+        column,
+    };
+    let p = Peek::new(Request::Lookup(Lookup::References), side, vec![item], root);
+    app.modal = Some(Modal::Peek(Box::new(p)));
+    app.key(Char('o').into())?;
+    Ok(())
+}
+
+#[test]
+fn both_lookup_sides_reuse_renamed_tab_and_history_restores_unicode() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    let common = "same line of code\n".repeat(10);
+    fs::write(repo.root.join("old.rs"), format!("𐐀old\n{common}"))?;
+    fs::write(repo.root.join("caller.rs"), "before\n")?;
+    fs::write(repo.root.join("same.rs"), &common)?;
+    let a = commit(&repo)?;
+    fs::rename(repo.root.join("old.rs"), repo.root.join("new.rs"))?;
+    fs::write(repo.root.join("new.rs"), format!("extra\n𐐀new\n{common}"))?;
+    fs::write(repo.root.join("caller.rs"), "after\n")?;
+    let b = commit(&repo)?;
+    let mut app = App::new(
+        repo,
+        Mode::Between(a, b),
+        true,
+        Some(false),
+        Default::default(),
+    )?;
+    app.open_path("caller.rs")?;
+    app.focus = Focus::Old;
+    app.review.docs[0].set(0, 3);
+    lookup(&mut app, 0, "old.rs", 0, 2)?;
+    assert_eq!(app.loaded_path(), Some("new.rs"));
+    assert_eq!(app.focus, Focus::Old);
+    assert_eq!(app.review.docs[0].cursor_line(), "𐐀old");
+    assert_eq!(app.review.docs[0].col, 1);
+    app.key(KeyEvent::new(Left, Mod::ALT))?;
+    assert_eq!(
+        (app.loaded_path(), app.focus, app.review.docs[0].col),
+        (Some("caller.rs"), Focus::Old, 3)
+    );
+    app.focus = Focus::New;
+    lookup(&mut app, 1, "new.rs", 1, 3)?;
+    assert_eq!(app.focus, Focus::New);
+    assert_eq!(app.review.docs[1].cursor_line(), "𐐀new");
+    assert_eq!(app.review.docs[1].col, 2);
+    assert_eq!(app.tabs().len(), 2);
+    assert!(app.traverse(true).is_err());
+    lookup(&mut app, 0, "same.rs", 5, 2)?;
+    assert_eq!(app.focus, Focus::Old);
+    assert_eq!(app.review.docs[1].row, 5);
+    assert!(app.review.rows.is_empty());
+    app.close_current()?;
+    app.traverse(false)?;
+    assert_eq!(app.loaded_path(), Some("new.rs"));
+    lookup(&mut app, 1, "same.rs", 4, 1)?;
+    app.traverse(false)?;
+    app.traverse(true)?;
+    assert_eq!(
+        (app.loaded_path(), app.focus, app.review.docs[1].row),
+        (Some("same.rs"), Focus::New, 4)
+    );
+    assert!(lookup(&mut app, 1, "missing.rs", 0, 0).is_err());
+    assert!(matches!(app.modal, Some(Modal::Peek(_))));
+    assert_eq!(app.loaded_path(), Some("same.rs"));
+    Ok(())
+}
+
+#[test]
+fn comparison_groups_keep_independent_search_and_closed_comment_locations() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    let path = repo.root.join("app.rs");
+    fs::write(&path, "first\nnext\n")?;
+    let a = commit(&repo)?;
+    fs::write(&path, "second\nnext\n")?;
+    let b = commit(&repo)?;
+    fs::write(&path, "third\nnext\n")?;
+    let c = commit(&repo)?;
+    let ab = Mode::Between(a.clone(), b.clone());
+    let bc = Mode::Between(b, c.clone());
+    let ac = Mode::Between(a, c);
+    let mut app = App::new(repo, ab.clone(), true, Some(false), Default::default())?;
+    app.key(Enter.into())?;
+    app.focus = Focus::Old;
+    app.search = "first".into();
+    app.review.docs[0].set(0, 2);
+    app.key(Char('a').into())?;
+    app.paste("remember");
+    app.key(Enter.into())?;
+    for mode in [bc.clone(), ac] {
+        app.refresh(mode, None)?;
+        assert!(app.tabs().is_empty());
+        app.key(Enter.into())?;
+        assert_eq!(app.review.docs[1].cursor_line(), "third");
+        assert!(app.search.is_empty());
+    }
+    app.key(KeyEvent::new(Char('o'), Mod::CONTROL))?;
+    app.key(Char('/').into())?;
+    app.paste("app.rs");
+    app.key(Esc.into())?;
+    app.key(Down.into())?;
+    app.key(Enter.into())?;
+    assert_eq!(app.mode, ab);
+    assert_eq!(
+        (app.focus, app.search.as_str(), app.review.docs[0].col),
+        (Focus::Old, "first", 2)
+    );
+    app.key(KeyEvent::new(Char('w'), Mod::CONTROL))?;
+    app.refresh(bc.clone(), None)?;
+    app.key(Char('C').into())?;
+    app.key(Enter.into())?;
+    assert_eq!((app.mode.clone(), app.focus), (ab, Focus::Old));
+    assert_eq!(app.review.docs[0].cursor_line(), "first");
+    assert!(app.comments.dirty);
+    app.traverse(false)?;
+    assert_eq!(app.mode, bc);
+    Ok(())
+}
+
+#[test]
+fn previews_closing_and_narrow_layout_do_not_lose_tab_state() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for d in ["one", "two", "three"] {
+        fs::create_dir(repo.root.join(d))?;
+        fs::write(repo.root.join(d).join("lib.rs"), "first\nsecond\n")?;
+    }
+    let mut app = App::new(repo, Mode::Working, false, Some(false), Default::default())?;
+    for path in ["one/lib.rs", "two/lib.rs", "three/lib.rs"] {
+        app.open_path(path)?;
+    }
+    app.review.docs[1].set(1, 3);
+    app.search = "second".into();
+    app.key(Esc.into())?;
+    app.key(Down.into())?;
+    app.key(Char('{').into())?;
+    assert!(!app.preview_pending());
+    assert_eq!(app.loaded_path(), Some("two/lib.rs"));
+    app.key(Char('}').into())?;
+    assert_eq!(
+        (
+            app.review.docs[1].row,
+            app.review.docs[1].col,
+            app.search.as_str()
+        ),
+        (1, 3, "second")
+    );
+    for (width, height) in [(42, 11), (120, 32)] {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))?;
+        let frame = term.draw(|f| crate::ui::draw(f, &app))?;
+        let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("three/lib.rs") && text.contains("3/3"));
+    }
+    app.close_current()?;
+    assert_eq!(app.loaded_path(), Some("two/lib.rs"));
+    app.close_current()?;
+    app.close_current()?;
+    assert!(app.tabs().is_empty());
+    assert_eq!(app.focus, Focus::Files);
+    Ok(())
+}
+
+#[test]
+fn diff_lookup_uses_its_source_side_and_expanded_peek_opens_at_the_cursor() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    let path = repo.root.join("source.rs");
+    fs::write(&path, "context\nbefore\n")?;
+    fs::write(repo.root.join("target.rs"), "first\nsecond\n")?;
+    commit(&repo)?;
+    fs::write(path, "context\nafter\n")?;
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.key(Enter.into())?;
+    for (text, expected) in [("-before", 0), ("+after", 1), (" context", 1)] {
+        let row = app
+            .review
+            .patch
+            .text
+            .lines()
+            .position(|line| line == text)
+            .unwrap();
+        app.focus = Focus::Diff;
+        app.review.goto_patch(row, 1);
+        assert_eq!(app.focus_source()?, expected);
+    }
+    let root = app.repo.root.clone();
+    let location = lsp::Location {
+        path: root.join("target.rs"),
+        line: 0,
+        column: 0,
+    };
+    let peek = Peek::new(Request::Lookup(Lookup::Definition), 0, vec![location], root);
+    app.modal = Some(Modal::Peek(Box::new(peek)));
+    for key in [Enter, Down, Right, Char('o')] {
+        app.key(key.into())?;
+    }
+    assert_eq!(app.focus, Focus::Old);
+    assert_eq!(app.loaded_path(), Some("target.rs"));
+    assert_eq!((app.review.docs[0].row, app.review.docs[0].col), (1, 1));
+    app.key(Char('a').into())?;
+    app.paste("unchanged file");
+    app.key(Enter.into())?;
+    assert_eq!(app.comments.items[0].file, "target.rs");
+    app.close_current()?;
+    app.key(Char('C').into())?;
+    app.key(Enter.into())?;
+    assert_eq!(app.loaded_path(), Some("target.rs"));
+    assert_eq!(app.review.docs[0].cursor_line(), "second");
+    Ok(())
+}
+
+#[test]
+fn open_any_file_in_clean_comparison_and_manage_groups() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for name in ["a", "b"] {
+        fs::write(repo.root.join(name), name)?;
+    }
+    commit(&repo)?;
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    assert!(app.files.is_empty());
+    let ctrl = |c| KeyEvent::new(Char(c), Mod::CONTROL);
+    for name in ["a", "b"] {
+        app.key(ctrl('p'))?;
+        app.paste(name);
+        app.key(Enter.into())?;
+        assert_eq!(app.loaded_path(), Some(name));
+    }
+    app.key(Char('2').into())?;
+    app.key(ctrl('o'))?;
+    app.key(Char('o').into())?;
+    assert_eq!(app.mode, Mode::Staged);
+    assert_eq!(app.loaded_path(), Some("a"));
+    app.key(ctrl('o'))?;
+    app.key(Down.into())?;
+    app.key(Char('X').into())?;
+    app.key(Esc.into())?;
+    app.key(Char('1').into())?;
+    assert_eq!(app.tabs().len(), 1);
+    assert_eq!(app.loaded_path(), Some("a"));
+    app.key(ctrl('o'))?;
+    app.key(Char('D').into())?;
+    app.key(Char('x').into())?;
+    assert!(app.tabs().is_empty() && app.suspended.is_empty() && app.modal.is_none());
+    Ok(())
+}
+#[test]
+fn stale_hunk_rejected_and_final_stage_keeps_unchanged_tab() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    let path = repo.root.join("a");
+    fs::write(&path, "first\n")?;
+    commit(&repo)?;
+    fs::write(&path, "second\n")?;
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.key(Enter.into())?;
+    fs::write(&path, "third\n")?;
+    assert!(app.stage().is_err());
+    assert_eq!(app.repo.run(&["show", ":a"])?, "first\n");
+    app.stage()?;
+    assert_eq!(app.repo.run(&["show", ":a"])?, "third\n");
+    assert!(app.files.is_empty());
+    assert_eq!(app.loaded_path(), Some("a"));
+    assert!(app.review.docs.iter().all(|d| d.present));
+    assert!(app.review.rows.is_empty());
+    assert!(app.stage().is_err());
+    Ok(())
+}

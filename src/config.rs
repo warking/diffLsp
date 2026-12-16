@@ -269,6 +269,7 @@ pub enum Context {
     CommentEditor,
     Popup,
     Picker,
+    Tabs,
 }
 
 impl Context {
@@ -313,6 +314,13 @@ actions! {
     Stashes "stashes" Normal ["5"];
     WorktreeBase "worktree_base" Normal ["B"];
     FindFile "find_file" Normal ["/"];
+    OpenFile "open_file" Normal ["ctrl+p"];
+    OpenTabs "open_tabs" Normal ["ctrl+o"];
+    CloseTab "close_tab" Normal ["ctrl+w"];
+    NextTab "next_tab" Normal ["}"];
+    PrevTab "prev_tab" Normal ["{"];
+    HistoryBack "history_back" Normal ["alt+left"];
+    HistoryForward "history_forward" Normal ["alt+right"];
     Refresh "refresh" Normal ["r", "R"];
     Commit "commit" Normal ["c"];
     Help "help" Normal ["?"];
@@ -350,6 +358,7 @@ actions! {
     PrevOccurrence "prev_occurrence" Normal ["alt+shift+g"];
     PeekDefinition "peek_definition" Normal ["F11"];
     References "references" Normal ["F12"];
+    OpenLocation "open_location" Normal ["o"];
     Stage "stage" Normal ["space"];
     Select "select" Normal ["v"];
     Comment "comment" Normal ["a"];
@@ -372,6 +381,11 @@ actions! {
     PickerPageDown "picker_page_down" Picker ["pagedown"];
     PickerFirst "picker_first" Picker ["home"];
     PickerLast "picker_last" Picker ["end"];
+    TabFilter "tab_filter" Tabs ["/"];
+    TabHere "tab_here" Tabs ["o"];
+    TabClose "tab_close" Tabs ["x"];
+    TabCloseOthers "tab_close_others" Tabs ["X"];
+    TabCloseGroup "tab_close_group" Tabs ["D"];
 }
 
 /// A normalized key: `Char` never carries SHIFT (it is folded into the
@@ -888,6 +902,28 @@ mod tests {
         assert!(keys.list_labels(Action::Down, false).eq(["↓"]));
         assert!(keys.list_labels(Action::Down, true).next().is_none());
         assert!(error("[keys]\npopup_wider = 'x'\ncomment_edit = 'x'").contains("both bound"));
+    }
+
+    #[test]
+    fn tab_commands_and_lookup_shortcuts_remain_scoped() {
+        let keys = Config::parse(
+            "[keys]\nopen_location = ['alt+left', 'z']\ntab_here = 'z'\ntab_close = 'shift+z'",
+        )
+        .unwrap()
+        .keys;
+        let command = |c, mods| keys.action(Context::Tabs, &event(KeyCode::Char(c), mods));
+        assert_eq!(command('z', NONE), Some(Action::TabHere));
+        assert_eq!(command('z', SHIFT), Some(Action::TabClose));
+        assert_eq!(
+            normal(&keys, KeyCode::Char('z'), NONE),
+            Some(Action::OpenLocation)
+        );
+        assert!(keys.list_labels(Action::OpenLocation, false).eq(["z"]));
+        assert_eq!(
+            keys.action(Context::Popup, &event(KeyCode::Left, ALT)),
+            Some(Action::PopupNarrower)
+        );
+        assert!(error("[keys]\ntab_close = 'x'\ntab_filter = 'x'").contains("both bound"));
     }
 
     #[test]

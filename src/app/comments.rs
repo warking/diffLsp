@@ -48,12 +48,16 @@ fn lines(start: usize, end: usize) -> String {
 
 impl Comment {
     pub fn comparison(&self) -> String {
-        match &self.mode {
-            Mode::Working => "Index → Worktree".into(),
-            Mode::Staged => "HEAD → Index".into(),
-            Mode::Base(base) => format!("{} → Worktree", short(base)),
-            Mode::Between(a, b) => format!("{} → {}", short(a), short(b)),
-        }
+        comparison_label(&self.mode)
+    }
+}
+
+pub(super) fn comparison_label(mode: &Mode) -> String {
+    match mode {
+        Mode::Working => "Index → Worktree".into(),
+        Mode::Staged => "HEAD → Index".into(),
+        Mode::Base(base) => format!("{} → Worktree", short(base)),
+        Mode::Between(a, b) => format!("{} → {}", short(a), short(b)),
     }
 }
 
@@ -144,7 +148,7 @@ impl App {
         (anchor.min(row), anchor.max(row))
     }
     pub fn comment_location(&self) -> Result<String> {
-        let file = self.files.get(self.index).context("No file selected")?;
+        let file = self.current_file().context("No file selected")?;
         let (start, end) = self.comment_range();
         let r = &self.review;
         if self.focus == Focus::Diff {
@@ -203,7 +207,7 @@ impl App {
         }
         self.comments.items.push(Comment {
             mode: self.mode.clone(),
-            file: self.files[self.index].path.clone(),
+            file: self.current_file().unwrap().path.clone(),
             side: self.focus,
             start,
             end,
@@ -219,20 +223,19 @@ impl App {
         );
     }
     fn jump_comment(&mut self, i: usize) -> Result<()> {
-        if self.mode != self.comments.items[i].mode {
-            self.refresh(self.comments.items[i].mode.clone(), None)?;
-        }
         let n = &self.comments.items[i];
-        let index = self
-            .files
-            .iter()
-            .position(|f| f.path == n.file)
-            .context("File no longer in comparison; comment retained")?;
-        self.open_file(index);
+        self.open_comment_file(n.mode.clone(), &n.file.clone(), n.side)?;
         self.clear_marks();
         let n = &self.comments.items[i];
-        self.focus = n.side;
         let r = &mut self.review;
+        if (n.side == Focus::Diff && r.rows.is_empty())
+            || (n.side != Focus::Diff && !r.docs[r.side(n.side)].present)
+        {
+            self.notice = "Commented side no longer available · comment retained".into();
+            self.modal = None;
+            return Ok(());
+        }
+        self.focus = n.side;
         let doc = if self.focus == Focus::Diff {
             self.show_diff = true;
             r.goto_patch(n.start, 0);

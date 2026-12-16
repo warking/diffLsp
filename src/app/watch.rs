@@ -46,7 +46,7 @@ impl Watch {
         })
     }
 
-    // Record before reading. A file switch may observe staging before the next poll.
+    // A file switch may observe staging before the next poll.
     pub(super) fn record(&mut self, repo: &Repo, file: Option<&File>) -> bool {
         let index = stamp(&self.index_path);
         let changed = self.index != index;
@@ -98,6 +98,24 @@ impl App {
     fn apply_scan(&mut self, scan: Scan) -> bool {
         let watch = self.watch.as_ref().unwrap();
         let index = self.selection_in(&scan.files);
+        if self.active_tab().is_some() {
+            let changed = scan.files != self.files || scan.branch != self.branch;
+            let disk = self
+                .current_file()
+                .and_then(|file| stamp(&self.repo.root.join(&file.path)));
+            if !changed && watch.disk == disk && watch.index == stamp(&watch.index_path) {
+                return false;
+            }
+            let sidebar = self.focus == Focus::Files;
+            self.files = scan.files;
+            self.index = index;
+            self.branch = scan.branch;
+            self.reload_tabs();
+            if sidebar {
+                self.focus = Focus::Files;
+            }
+            return true;
+        }
         let current = self.files.get(self.index);
         let next = scan.files.get(index);
         let same_path = current.zip(next).is_some_and(|(a, b)| a.path == b.path);
@@ -114,7 +132,7 @@ impl App {
         self.files = scan.files;
         self.index = index;
         if !reload {
-            self.loaded = self.files.get(index).map(|_| index);
+            self.loaded = self.files.get(index).cloned();
             return true;
         }
 
@@ -154,6 +172,37 @@ impl App {
 mod tests {
     use super::*;
 
+    #[test]
+    fn watching_an_open_file_does_not_follow_the_next_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        let path = dir.path().join("b");
+        fs::write(&path, "one\ntwo\n")?;
+        fs::write(dir.path().join("a"), "other")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        app.open_path("b")?;
+        app.review.docs[1].set(1, 1);
+        let scan = |app: &mut App| -> Result<bool> {
+            Ok(app.apply_scan(Scan {
+                files: app.repo.files(&Mode::Working)?,
+                branch: app.repo.head_name()?,
+            }))
+        };
+        app.repo.run(&["add", "b"])?;
+        assert!(scan(&mut app)?);
+        assert_eq!(app.loaded_path(), Some("b"));
+        assert!(app.review.rows.is_empty());
+        assert_eq!(app.review.docs[1].row, 1);
+        fs::write(&path, "one\nnew contents\n")?;
+        assert!(scan(&mut app)?);
+        assert_eq!(app.review.docs[1].cursor_line(), "new contents");
+        assert_eq!(app.review.hunks.len(), 1);
+        fs::remove_file(path)?;
+        assert!(scan(&mut app)?);
+        assert_eq!(app.focus, Focus::Old);
+        Ok(())
+    }
     #[test]
     fn watch_preserves_selection_and_follows_external_edits_and_staging() -> Result<()> {
         let dir = tempfile::tempdir()?;

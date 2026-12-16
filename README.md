@@ -72,7 +72,12 @@ These are the defaults; see [Configuration](#configuration) to change them. `Esc
 | `3` / `4` / `5` | Compare a branch to `HEAD` / review a commit / review a stash |
 | `/` | Find a changed file |
 | `r` | Refresh |
-| `Enter` | Focus the source of the selected file |
+| `Enter` | Open the selected file in a tab |
+| `Ctrl+P` | Open a repository file from either side, including unchanged files |
+| `Ctrl+O` | Browse open tabs across comparisons |
+| `{` / `}` | Previous / next tab in this comparison |
+| `Ctrl+W` | Close the active tab |
+| `Alt+←` / `Alt+→` | Jump back / forward outside popups |
 | `Tab` / `Shift+Tab` | Next / previous pane |
 | `D` | Toggle the unified diff |
 | `Cmd+B` | Show / hide the file list |
@@ -81,6 +86,14 @@ These are the defaults; see [Configuration](#configuration) to change them. `Esc
 | `Esc` | Clear selection, or return to the file list |
 
 Worktree (`1`, or `B` with a commit) watches for changes automatically, including new files, deletions and edits to the selected file. The list and diff update about once a second, keeping the current file selected when possible. Updates pause while a dialog is open. Other views don't watch; use `r` to refresh manually.
+
+### Open files
+
+Moving through the changed-file list previews files without opening tabs. Each comparison keeps its own tabs, cursor positions, focused panes and searches for the session. Returning to a comparison restores its tabs. Closing a tab returns to the most recently used tab or the list preview. Comments survive closing a tab.
+
+In `Ctrl+O`, use the arrows and `Enter` to switch to a tab and its comparison, or `o` to open that path in the current comparison. Press `/` to filter and `Esc` to return to commands. Use `x` to close the selected tab, `X` to close the others in its comparison, or `D` to close that entire group.
+
+Commit pairs stay pinned to their object IDs. Worktree and staged tabs follow live files when refreshed. Staging the last hunk leaves the file open without a diff. If a file disappears entirely, its tab remains available to retry with `r` or close.
 
 ### Movement and search
 
@@ -107,6 +120,9 @@ Worktree (`1`, or `B` with a commit) watches for changes automatically, includin
 | `Alt+G` / `Alt+Shift+G` | Next / previous occurrence of the highlighted symbol; stops at the first / last |
 | `F11` | Peek definition, with the symbol's signature and docs above the source |
 | `F12` | All references |
+| `o` in either lookup | Open the selected location or expanded reader cursor in a full tab |
+
+Lookup jumps stay on the originating revision. Previous and Current results for a renamed file open the same tab on different sides. In the diff, removed lines use Previous; added and context lines use Current. Unchanged files still have both language-server contexts. External files open as read-only source outside the repository workspace, without staging or language-server commands.
 
 Symbols start in File order (line, then column). Name sorts alphabetically. Type groups classes, structs, interfaces and enums first, then functions, constructors, methods, operators and local functions. Each group follows file order. The symbol order and branch filter are remembered independently until you quit.
 
@@ -239,7 +255,9 @@ A key is a character (`"G"` and `"g"` differ) or a named key (`tab`, `space`, `b
 | Panes | `next_pane` `prev_pane` `toggle_diff` `toggle_files` `grow_pane` `shrink_pane` `reset_panes` |
 | Movement | `down` `up` `left` `right` `half_page_down` `half_page_up` `page_down` `page_up` `next_word` `prev_word` `first_line` `last_line` `line_start` `line_end` `match_bracket` `next_hunk` `prev_hunk` |
 | Search | `search` `search_next` `search_prev` `goto_line` |
-| Code intelligence | `symbols` `next_occurrence` `prev_occurrence` `peek_definition` `references` |
+| Open files | `open_file` `open_tabs` `close_tab` `next_tab` `prev_tab` `history_back` `history_forward` |
+| Open files picker | `tab_filter` `tab_here` `tab_close` `tab_close_others` `tab_close_group` |
+| Code intelligence | `symbols` `next_occurrence` `prev_occurrence` `peek_definition` `references` `open_location` |
 | Staging and comments | `stage` `select` `comment` `comments` |
 | Comments list | `comment_edit` `comment_delete` `comment_copy` |
 | Comment editor | `comment_newline` |

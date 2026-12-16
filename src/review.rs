@@ -401,6 +401,10 @@ impl Review {
     pub fn sync(&mut self, s: usize) {
         let row = self.docs[s].row;
         let Some((n, p)) = nearest(&self.anchors[s], |&(n, _)| n < row) else {
+            // Identical files have no patch anchors, but still scroll together.
+            if let Some(other) = self.counterpart(s, row) {
+                self.docs[1 - s].set(other, self.docs[1 - s].col);
+            }
             return;
         };
         self.patch.set(p, 0);

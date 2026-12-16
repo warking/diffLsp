@@ -170,6 +170,60 @@ pub struct File {
 }
 
 impl File {
+    /// Resolve a lookup in its originating revision, or a picker entry by name.
+    pub fn resolve(files: &[File], path: &str, side: Option<usize>) -> Result<Self> {
+        ensure!(side.is_none_or(|s| s < 2), "Invalid file side");
+        let target = Path::new(path);
+        let external = target.is_absolute();
+        ensure!(
+            !path.contains('\0')
+                && target.file_name().is_some()
+                && path.split(std::path::is_separator).all(|part| {
+                    (external || !part.is_empty())
+                        && !matches!(part, "." | "..")
+                        && !part.eq_ignore_ascii_case(".git")
+                })
+                && (external
+                    || target
+                        .components()
+                        .all(|p| matches!(p, Component::Normal(_)))),
+            "Invalid file path: {path}"
+        );
+        if external {
+            return Ok(Self {
+                path: path.into(),
+                old_path: if side == Some(0) {
+                    path.into()
+                } else {
+                    String::new()
+                },
+                status: 'E',
+                staged: false,
+            });
+        }
+
+        let found = match side {
+            // A copy's source remains a separate file in the comparison.
+            Some(s) => files.iter().find(|f| {
+                f.side_path(s) == path && !matches!((s, f.status), (0, 'A' | '?' | 'C') | (1, 'D'))
+            }),
+            None => files
+                .iter()
+                .find(|f| f.path == path)
+                .or_else(|| files.iter().find(|f| f.status == 'R' && f.old_path == path)),
+        };
+        Ok(found.cloned().unwrap_or_else(|| Self {
+            path: path.into(),
+            old_path: path.into(),
+            status: '=',
+            staged: false,
+        }))
+    }
+
+    pub fn external_side(&self) -> Option<usize> {
+        (self.status == 'E').then_some(usize::from(self.old_path.is_empty()))
+    }
+
     /// The path on side 0 (previous revision) or 1 (current).
     pub fn side_path(&self, side: usize) -> &str {
         if side == 0 {
@@ -291,6 +345,35 @@ fn text(bytes: Vec<u8>) -> Result<String> {
     String::from_utf8(bytes).context("Not UTF-8 text; use whole-file staging")
 }
 
+fn regular_bytes(path: &Path, meta: &fs::Metadata) -> Result<Vec<u8>> {
+    ensure!(meta.is_file(), "Not a regular file: {}", path.display());
+    ensure!(
+        meta.len() <= MAX_BYTES,
+        "File exceeds 10 MiB: {}",
+        path.display()
+    );
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Do not follow a link or block on a FIFO swapped in after the stat.
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
+    options
+        .open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        "File exceeds 10 MiB: {}",
+        path.display()
+    );
+    Ok(bytes)
+}
+
 fn worktree_text(root: &Path, path: &str) -> Result<String> {
     let mut full = root.to_owned();
     let mut parts = Path::new(path).components().peekable();
@@ -310,9 +393,7 @@ fn worktree_text(root: &Path, path: &str) -> Result<String> {
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("Non-UTF-8 symlink target"));
         } else {
-            ensure!(meta.is_file(), "Not a regular file: {path}");
-            ensure!(meta.len() <= MAX_BYTES, "File exceeds 10 MiB: {path}");
-            return text(fs::read(full)?);
+            return text(regular_bytes(&full, &meta)?);
         }
     }
     bail!("Empty repository path")
@@ -622,7 +703,74 @@ impl Repo {
         Ok(files)
     }
 
+    /// Repository picker names, including both sides of renames and deletions.
+    pub fn paths(&self, mode: &Mode, files: &[File]) -> Result<Vec<String>> {
+        let tree = |rev: &str| self.run(&["ls-tree", "-r", "-z", "--name-only", rev, "--"]);
+        let current = match mode {
+            Mode::Working | Mode::Base(_) => self.run(&[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ])?,
+            Mode::Staged => self.run(&["ls-files", "-z"])?,
+            Mode::Between(_, tip) => tree(tip)?,
+        };
+        let previous = match mode {
+            Mode::Base(base) | Mode::Between(base, _) => tree(base)?,
+            // The index already includes the old names in Working. For Staged,
+            // restore the names removed from it without requiring a born HEAD.
+            Mode::Working | Mode::Staged => String::new(),
+        };
+        let mut paths: Vec<_> = current
+            .split_terminator('\0')
+            .chain(previous.split_terminator('\0'))
+            .collect();
+        if matches!(mode, Mode::Staged) {
+            paths.extend(
+                files
+                    .iter()
+                    .filter(|f| matches!(f.status, 'R' | 'D'))
+                    .map(|f| f.old_path.as_str()),
+            );
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(paths.into_iter().map(str::to_owned).collect())
+    }
+
+    fn has_head(&self) -> Result<bool> {
+        let out = self
+            .git()
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .output()?;
+        if out.status.code() == Some(1) {
+            return Ok(false);
+        }
+        check(out)?;
+        Ok(true)
+    }
+
     pub fn load(&self, mode: &Mode, file: &File) -> Result<Comparison> {
+        if let Some(side) = file.external_side() {
+            let path = Path::new(&file.path);
+            let bytes = regular_bytes(path, &path.symlink_metadata()?)?;
+            ensure!(!bytes.contains(&0), "Binary external file: {}", file.path);
+            let source: Arc<str> = String::from_utf8(bytes)
+                .context("External file is not UTF-8 text")?
+                .into();
+            let (old, new) = if side == 0 {
+                (Some(source), None)
+            } else {
+                (None, Some(source))
+            };
+            return Ok(Comparison {
+                old,
+                new,
+                patch: Arc::default(),
+            });
+        }
         ensure!(
             file.status != 'U',
             "Unmerged path has no stage-zero index entry"
@@ -657,8 +805,9 @@ impl Repo {
             Mode::Staged => {
                 // No explicit HEAD: git diff --cached uses an empty tree on an unborn branch.
                 diff.arg("--cached");
+                let has_old = !added && (file.status != '=' || self.has_head()?);
                 (
-                    (!added)
+                    has_old
                         .then(|| self.blob("HEAD", &file.old_path))
                         .transpose()?,
                     (!deleted)
@@ -714,6 +863,10 @@ impl Repo {
     }
 
     pub fn toggle(&self, file: &File) -> Result<()> {
+        ensure!(
+            !matches!(file.status, 'E' | '='),
+            "Not a changed repository file"
+        );
         let mut cmd = self.git();
         cmd.arg("--literal-pathspecs");
         if file.staged {
@@ -1097,6 +1250,138 @@ mod tests {
         repo.toggle(rename)?;
         assert!(repo.files(&Staged)?.is_empty());
         assert_eq!(repo.blob(":0", "old")?, "one\n");
+        Ok(())
+    }
+
+    #[test]
+    fn picker_and_lookups_follow_the_comparison_not_disk() -> Result<()> {
+        let (_dir, repo) = setup()?;
+        fs::write(repo.root.join("old"), "original\n")?;
+        fs::write(repo.root.join("deleted"), "gone\n")?;
+        fs::write(repo.root.join("same"), "tracked\n")?;
+        repo.run(&["add", "."])?;
+        commit(&repo)?;
+        repo.run(&["mv", "old", "new\tname"])?;
+        repo.run(&["rm", "deleted"])?;
+        fs::write(repo.root.join("loose"), "untracked\n")?;
+        let names = ["deleted", "new\tname", "old", "same"];
+        assert_eq!(repo.paths(&Staged, &repo.files(&Staged)?)?, names);
+        assert_eq!(
+            repo.paths(&Working, &repo.files(&Working)?)?,
+            ["loose", "new\tname", "same"]
+        );
+        let base = Mode::Base(repo.resolve("HEAD", "commit")?);
+        assert_eq!(
+            repo.paths(&base, &repo.files(&base)?)?,
+            ["deleted", "loose", "new\tname", "old", "same"]
+        );
+        commit(&repo)?;
+        fs::write(repo.root.join("same"), "different on disk\n")?;
+        let mode = repo.between("HEAD~1", "HEAD")?;
+        let files = repo.files(&mode)?;
+        assert_eq!(repo.paths(&mode, &files)?, names);
+        let rename = File::resolve(&files, "old", Some(0))?;
+        assert_eq!(rename, File::resolve(&files, "new\tname", Some(1))?);
+        assert_eq!(rename, File::resolve(&files, "old", None)?);
+        assert_eq!(
+            repo.load(&mode, &rename)?.old.as_deref(),
+            Some("original\n")
+        );
+        let deleted = File::resolve(&files, "deleted", Some(0))?;
+        assert_eq!(repo.load(&mode, &deleted)?.new, None);
+        let absent = File::resolve(&files, "deleted", Some(1))?;
+        assert!(repo.load(&mode, &absent).is_err());
+        let same = File::resolve(&files, "same", Some(0))?;
+        let cmp = repo.load(&mode, &same)?;
+        assert_eq!(cmp.old.as_deref(), Some("tracked\n"));
+        assert_eq!(cmp.old, cmp.new);
+        assert!(cmp.patch.is_empty());
+        let invalid = Mode::Base("no-such-revision".into());
+        assert!(repo.paths(&invalid, &[]).is_err());
+        assert!(repo.load(&invalid, &same).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn copy_sources_and_reused_names_resolve_on_the_requested_side() -> Result<()> {
+        let mut rename = File::resolve(&[], "destination", None)?;
+        rename.old_path = "source".into();
+        rename.status = 'R';
+        let mut added = File::resolve(&[], "source", None)?;
+        added.status = 'A';
+        let files = [rename.clone(), added.clone()];
+        assert_eq!(File::resolve(&files, "source", None)?, added);
+        assert_eq!(File::resolve(&files, "source", Some(1))?, added);
+        assert_eq!(File::resolve(&files, "source", Some(0))?, rename);
+        rename.status = 'C';
+        let files = [rename, added];
+        assert_eq!(File::resolve(&files, "source", Some(0))?.status, '=');
+        Ok(())
+    }
+
+    #[test]
+    fn repository_files_open_before_the_first_commit() -> Result<()> {
+        let (_dir, repo) = setup()?;
+        fs::write(repo.root.join("new"), "index\n")?;
+        repo.run(&["add", "new"])?;
+        assert_eq!(repo.paths(&Staged, &repo.files(&Staged)?)?, ["new"]);
+        let file = File::resolve(&repo.files(&Working)?, "new", None)?;
+        let cmp = repo.load(&Working, &file)?;
+        assert_eq!(cmp.old.as_deref(), Some("index\n"));
+        assert_eq!(cmp.old, cmp.new);
+        assert!(cmp.patch.is_empty());
+        let staged = repo.load(&Staged, &file)?;
+        assert_eq!(staged.old, None);
+        assert_eq!(staged.new.as_deref(), Some("index\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn external_targets_are_bounded_one_sided_and_read_only() -> Result<()> {
+        for bad in [
+            "",
+            "./a",
+            "a/../b",
+            "a/./b",
+            "a//b",
+            ".git/config",
+            "a/.GIT/x",
+            "a\0b",
+        ] {
+            assert!(File::resolve(&[], bad, None).is_err(), "{bad:?}");
+        }
+        let (_dir, repo) = setup()?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dependency");
+        fs::write(&path, "library\n")?;
+        let resolve = |path: &Path, side| File::resolve(&[], path.to_str().unwrap(), Some(side));
+        for side in 0..2 {
+            let file = resolve(&path, side)?;
+            assert_eq!(file.external_side(), Some(side));
+            let cmp = repo.load(&Working, &file)?;
+            let sources = [cmp.old, cmp.new];
+            assert_eq!(sources[side].as_deref(), Some("library\n"));
+            assert_eq!(sources[1 - side], None);
+            assert!(cmp.patch.is_empty());
+        }
+        let inside = repo.root.join("untracked");
+        fs::write(&inside, "must not be staged")?;
+        assert!(repo.toggle(&resolve(&inside, 1)?).is_err());
+        assert!(repo.files(&Staged)?.is_empty());
+        assert!(repo.load(&Working, &resolve(dir.path(), 1)?).is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&path, &link)?;
+            assert!(repo.load(&Working, &resolve(&link, 1)?).is_err());
+        }
+        let file = resolve(&path, 1)?;
+        for invalid in [b"a\0", b"a\xff"] {
+            fs::write(&path, invalid)?;
+            assert!(repo.load(&Working, &file).is_err());
+        }
+        fs::File::create(&path)?.set_len(MAX_BYTES + 1)?;
+        assert!(repo.load(&Working, &file).is_err());
         Ok(())
     }
 
