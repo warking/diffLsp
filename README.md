@@ -130,7 +130,7 @@ Language servers stay running while you move between files of the same language 
 
 Symbols start in File order (line, then column). Name sorts alphabetically. Type groups classes, structs, interfaces and enums first, then functions, constructors, methods, operators and local functions. Each group follows file order. The symbol order and branch filter are remembered independently until you quit.
 
-Definition and reference lists show the selected location, total locations and distinct file count. A scrollbar on the right tracks longer lists.
+Definition and reference lists group locations by file: each file heading shows its path and number of locations once, followed by every location's `line:col` and source line with the symbol emphasized. The header shows the selected location, total locations and distinct file count, and a scrollbar on the right tracks longer lists. The preview below is syntax coloured.
 
 Press `Enter` on a result to read that file in the same popup. Use the usual cursor, word, line, page and half-page keys, `%` for matching brackets and `Alt+G` / `Alt+Shift+G` for highlighted occurrences. `Enter` returns to the selected result; `Esc` closes the lookup. Commands that would open another popup are disabled in the reader.
 

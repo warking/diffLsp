@@ -921,6 +921,32 @@ fn expanded_file(
     }
 }
 
+/// A reference's line without its indentation, the symbol at the reported
+/// UTF-16 column emphasized. The rest inherits the row's (selection) colours.
+fn reference_spans(line: &str, column: usize) -> [Span<'static>; 3] {
+    let mut units = 0;
+    let start = line
+        .char_indices()
+        .find(|(_, c)| {
+            let reached = units >= column;
+            units += c.len_utf16();
+            reached
+        })
+        .map_or(line.len(), |(n, _)| n);
+    let end = line[start..]
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .map_or(line.len(), |n| start + n);
+    let indent = line.len() - line.trim_start().len();
+    let start = start.max(indent);
+    let end = end.max(start);
+    let text = |range: std::ops::Range<usize>| line[range].replace('\t', "    ");
+    [
+        Span::raw(text(indent..start)),
+        text(start..end).fg(palette().warning).bold(),
+        Span::raw(text(end..line.len())),
+    ]
+}
+
 fn peek(
     f: &mut Frame,
     rect: Rect,
@@ -950,7 +976,7 @@ fn peek(
     let capacity = (available / 3)
         .max(1)
         .max(available.saturating_sub(preview_rows));
-    let count = p.items.len().min(capacity);
+    let count = p.row_count().min(capacity);
     let rect = fit_popup(f, rect, summary_height as usize + 3 + count + preview_rows);
     let inner = panel(f, rect, &title, true);
     let [about, heading, list, divider, preview, hints] = Layout::vertical([
@@ -965,25 +991,10 @@ fn peek(
     if let Some(rows) = summary {
         draw_summary(f, about, rows);
     }
-    let files = if p.file_count == 1 { "file" } else { "files" };
-    let progress = format!(
-        " {}/{} · {} {files} ",
-        p.index + 1,
-        p.items.len(),
-        p.file_count
-    );
-    let label = if heading.width as usize >= 17 + Span::raw(&progress).width() {
-        " LINE :COL   FILE"
-    } else {
-        ""
-    };
-    f.render_widget(
-        Paragraph::new(label)
-            .bg(palette().bar)
-            .fg(palette().dim)
-            .bold(),
-        heading,
-    );
+    let file_count = p.groups.len();
+    let files = if file_count == 1 { "file" } else { "files" };
+    let progress = format!(" {}/{} · {file_count} {files} ", p.index + 1, p.items.len(),);
+    f.render_widget(Paragraph::new("").bg(palette().bar), heading);
     f.render_widget(
         Line::from(progress).right_aligned().fg(palette().accent),
         heading,
@@ -997,21 +1008,43 @@ fn peek(
         .bg(palette().bar),
         divider,
     );
-    let start = top(p.index, p.items.len(), count);
-    for ((i, item), row) in p.items.iter().enumerate().skip(start).zip(list.rows()) {
-        let label = format!(
-            " {:>5}:{:<4}  {}",
-            item.line + 1,
-            item.column + 1,
-            p.relative(&item.path).display()
-        );
-        f.render_widget(Paragraph::new(label).style(selected(i == p.index)), row);
+    use crate::navigation::ResultRow;
+    let start = top(p.row_of(p.index), p.row_count(), count);
+    for (result, row) in p.rows().skip(start).zip(list.rows()) {
+        match result {
+            ResultRow::File(g) => {
+                let range = &p.groups[g];
+                let path = p.relative(&p.items[range.start].path);
+                f.render_widget(
+                    Line::from(vec![
+                        " ".into(),
+                        path.display().to_string().fg(palette().accent).bold(),
+                        format!("  {}", range.len()).fg(palette().dim),
+                    ]),
+                    row,
+                );
+            }
+            ResultRow::Item(i) => {
+                let item = &p.items[i];
+                let mut spans = vec![
+                    format!("   {:>5}:{:<4} ", item.line + 1, item.column + 1)
+                        .fg(palette().line_number),
+                ];
+                if let Some(line) = p.line(i) {
+                    spans.extend(reference_spans(line, item.column));
+                }
+                f.render_widget(
+                    Paragraph::new(Line::from(spans)).style(selected(i == p.index)),
+                    row,
+                );
+            }
+        }
     }
     scrollbar(
         f,
         Rect::new(rect.x, list.y, rect.width, list.height),
         start,
-        p.items.len().saturating_sub(count),
+        p.row_count().saturating_sub(count),
     );
     let mut hint = hint_bar(
         keys,
@@ -1053,7 +1086,10 @@ fn peek(
             doc.line(n),
             scroll,
             (n == doc.row).then_some(doc.col),
-            Paint::default(),
+            Paint {
+                tokens: p.syntax.tokens(n),
+                ..Paint::default()
+            },
         );
     }
     scrollbar(
@@ -1772,6 +1808,65 @@ mod tests {
     use super::*;
     use crate::git::Mode;
     use ratatui::{backend::TestBackend, buffer::Cell};
+
+    #[test]
+    fn reference_rows_group_by_file_and_show_each_line() -> anyhow::Result<()> {
+        use crate::{
+            lsp::{Location, Lookup},
+            navigation::{Peek, Request},
+        };
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("a.rs"), "fn 𐐀() {}\n\tlet x = 𐐀();\n")?;
+        std::fs::write(dir.path().join("b.rs"), "use a::𐐀;\n")?;
+        let at = |file: &str, line, column| Location {
+            path: dir.path().join(file),
+            line,
+            column,
+        };
+        // UTF-16 columns: the surrogate pair counts twice.
+        let items = vec![at("a.rs", 0, 3), at("a.rs", 1, 9), at("b.rs", 0, 7)];
+        let mut p = Peek::new(
+            Request::Lookup(Lookup::References),
+            1,
+            items,
+            dir.path().to_owned(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while p.syntax.tokens(1).is_empty() && std::time::Instant::now() < deadline {
+            p.syntax.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let rows: Vec<_> = p.rows().collect();
+        use crate::navigation::ResultRow::{File, Item};
+        assert_eq!(rows, [File(0), Item(0), Item(1), File(1), Item(2)]);
+        assert_eq!(p.row_of(2), 4);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+        let rect = shared_bounds(Rect::new(0, 0, 80, 24), Default::default());
+        let keys = crate::config::Keymap::default();
+        let frame = terminal.draw(|f| peek(f, rect, &p, &keys, "Current · Worktree"))?;
+        let lines: Vec<String> = (0..24)
+            .map(|y| (0..80).map(|x| frame.buffer[(x, y)].symbol()).collect())
+            .collect();
+        let row = |needle: &str| lines.iter().filter(|l| l.contains(needle)).count();
+        assert_eq!(row(" a.rs  2"), 1);
+        assert_eq!(row(" b.rs  1"), 1);
+        assert_eq!(row("1:4    fn 𐐀() {}"), 1);
+        assert_eq!(row("2:10   let x = 𐐀();"), 1);
+        assert_eq!(row("1:8    use a::𐐀;"), 1);
+        // The preview below the list is syntax coloured: `let` differs from plain text.
+        let (y, line) = (0..)
+            .zip(&lines)
+            .find(|(_, l)| l.contains("let x") && !l.contains("2:10"))
+            .expect("preview row");
+        let x = line[..line.find("let").unwrap()].chars().count() as u16;
+        assert_ne!(frame.buffer[(x, y)].fg, palette().text);
+        let [_, symbol, rest] = reference_spans("\tlet x = 𐐀();", 9);
+        assert_eq!(
+            (symbol.content.as_ref(), rest.content.as_ref()),
+            ("𐐀", "();")
+        );
+        Ok(())
+    }
 
     #[test]
     fn long_path_wraps_without_losing_spaces_or_wide_characters() {

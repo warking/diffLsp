@@ -564,7 +564,8 @@ impl App {
 
     fn peek_key(&mut self, peek: &mut Peek, event: &KeyEvent) -> Result<()> {
         if event.code == Enter {
-            if peek.expanded.take().is_some() {
+            if let Some(reader) = peek.expanded.take() {
+                peek.syntax = reader.syntax;
                 peek.select(peek.index);
             } else {
                 let file = self.loaded.as_ref().context("No file selected")?;
@@ -685,6 +686,9 @@ impl App {
     }
     pub fn tick(&mut self) -> bool {
         let mut dirty = self.poll_worktree();
+        if let Some(Modal::Peek(peek)) = &mut self.modal {
+            dirty |= peek.syntax.poll();
+        }
         if self.load_due.is_some_and(|due| Instant::now() >= due) {
             self.load();
             dirty = true;

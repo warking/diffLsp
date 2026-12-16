@@ -6,7 +6,11 @@ use crate::{
     review::Document,
     semantic::Highlights,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    cell::OnceCell,
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy)]
 pub enum Request {
@@ -57,30 +61,58 @@ pub struct Expanded {
     pub client: ReaderClient,
 }
 
+/// A row of the results list: a file heading, then each of its locations.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResultRow {
+    File(usize),
+    Item(usize),
+}
+
 pub struct Peek {
     pub action: Request,
     pub hover: Hover,
     pub side: usize,
     pub items: Vec<Location>,
-    pub file_count: usize,
+    /// Item ranges that share a file, in list order.
+    pub groups: Vec<Range<usize>>,
+    /// Per group, each location's source line, read when the group is first shown.
+    lines: Vec<OnceCell<Vec<Option<String>>>>,
     pub index: usize,
     pub source: Document,
+    /// Colours of `source`; the expanded reader takes them over.
+    pub syntax: Syntax,
     pub root: PathBuf,
     pub expanded: Option<Expanded>,
 }
+
+/// Only text a reader could show: regular files within the size limit.
+fn read_source(path: &Path) -> Option<String> {
+    path.metadata()
+        .ok()
+        .filter(|m| m.is_file() && m.len() <= crate::git::MAX_BYTES)
+        .and_then(|_| std::fs::read_to_string(path).ok())
+}
+
 impl Peek {
     /// `root` is canonical (see `Workspace::prepare`), like the paths servers return.
     pub fn new(action: Request, side: usize, items: Vec<Location>, root: PathBuf) -> Self {
         // Both backends return locations sorted by path, line and column.
-        let file_count = items.chunk_by(|a, b| a.path == b.path).count();
+        let mut groups = Vec::new();
+        let mut start = 0;
+        for chunk in items.chunk_by(|a, b| a.path == b.path) {
+            groups.push(start..start + chunk.len());
+            start += chunk.len();
+        }
         let mut peek = Self {
             action,
             hover: Hover::Unavailable,
             side,
             items,
-            file_count,
+            lines: groups.iter().map(|_| OnceCell::new()).collect(),
+            groups,
             index: 0,
             source: Document::default(),
+            syntax: Syntax::default(),
             root,
             expanded: None,
         };
@@ -94,17 +126,49 @@ impl Peek {
         let index = index.min(self.items.len() - 1);
         let item = &self.items[index];
         if !self.source.present || item.path != self.items[self.index].path {
-            // Read only the selected target, never eagerly load a project's references.
-            let text = item
-                .path
-                .metadata()
-                .ok()
-                .filter(|m| m.is_file() && m.len() <= crate::git::MAX_BYTES)
-                .and_then(|_| std::fs::read_to_string(&item.path).ok());
-            self.source = Document::new(text.map(Into::into));
+            let text: Option<std::sync::Arc<str>> = read_source(&item.path).map(Into::into);
+            self.syntax = match &text {
+                Some(text) => Syntax::start(&item.path.to_string_lossy(), text.clone()),
+                None => Syntax::default(),
+            };
+            self.source = Document::new(text);
         }
         self.index = index;
         self.source.jump(item.line, item.column);
+    }
+    /// The group holding item `index`.
+    pub fn group_of(&self, index: usize) -> usize {
+        self.groups.partition_point(|g| g.end <= index)
+    }
+    /// Results list rows, each file heading followed by its locations.
+    pub fn rows(&self) -> impl Iterator<Item = ResultRow> + '_ {
+        self.groups.iter().enumerate().flat_map(|(g, items)| {
+            std::iter::once(ResultRow::File(g)).chain(items.clone().map(ResultRow::Item))
+        })
+    }
+    pub fn row_count(&self) -> usize {
+        self.items.len() + self.groups.len()
+    }
+    /// The list row of item `index`, below its own and earlier file headings.
+    pub fn row_of(&self, index: usize) -> usize {
+        index + self.group_of(index) + 1
+    }
+    /// The source line of item `index`. Reads its file once, and only when
+    /// shown: a project-wide reference list never loads every file up front.
+    pub fn line(&self, index: usize) -> Option<&str> {
+        let g = self.group_of(index);
+        let range = self.groups[g].clone();
+        let lines = self.lines[g].get_or_init(|| {
+            let text = read_source(&self.items[range.start].path);
+            let all: Vec<&str> = text
+                .as_deref()
+                .map_or_else(Vec::new, |t| t.lines().collect());
+            self.items[range.clone()]
+                .iter()
+                .map(|item| all.get(item.line).map(|line| (*line).to_owned()))
+                .collect()
+        });
+        lines[index - range.start].as_deref()
     }
 }
 

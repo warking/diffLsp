@@ -211,7 +211,8 @@ impl Semantic {
             ReaderClient::Unavailable
         };
         peek.expanded = Some(crate::navigation::Expanded {
-            syntax: crate::highlight::Syntax::start(&name, doc.text.clone()),
+            // The list preview already coloured this file.
+            syntax: std::mem::take(&mut peek.syntax),
             brackets: crate::brackets::Brackets::scan(&name, &doc.text),
             highlights: Highlights::default(),
             page: std::cell::Cell::new(1),
