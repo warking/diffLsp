@@ -20,6 +20,17 @@ struct ViewState {
     focus: Focus,
     cursors: [(usize, usize); 3],
     search: String,
+    /// Fingerprint of the review the cursors were saved in.
+    content: u64,
+}
+
+/// Changes when hunks can have moved: the patch carries every hunk's lines.
+fn content(r: &Review) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    r.patch.text.hash(&mut hasher);
+    r.docs.each_ref().map(|d| d.text.len()).hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Default)]
@@ -175,6 +186,7 @@ impl App {
             focus,
             cursors: [&r.docs[0], &r.docs[1], &r.patch].map(|d| (d.row, d.col)),
             search: self.search.clone(),
+            content: content(r),
         });
     }
 
@@ -198,6 +210,17 @@ impl App {
             doc.set(row, col);
         }
         r.patch.set(state.cursors[2].0, state.cursors[2].1);
+        if state.content != content(r) {
+            // Hunks may have moved: realign the diff and the other side with the
+            // source cursor of the focused (or preferred) side.
+            let s = match state.focus {
+                f @ (Focus::Old | Focus::New) => r.side(f),
+                _ => r.side(r.preferred()),
+            };
+            if r.docs[s].present {
+                r.sync(s);
+            }
+        }
         match state.focus {
             Focus::Diff if self.show_diff && !r.rows.is_empty() => self.focus = Focus::Diff,
             f @ (Focus::Old | Focus::New) if r.docs[r.side(f)].present => self.focus = f,

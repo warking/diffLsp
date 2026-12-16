@@ -396,6 +396,80 @@ fn switching_tabs_keeps_unchanged_reviews_and_records_navigation() -> Result<()>
     Ok(())
 }
 #[test]
+fn whole_file_staging_from_the_list_keeps_the_list_focused() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for name in ["a", "b"] {
+        fs::write(repo.root.join(name), "one\n")?;
+    }
+    commit(&repo)?;
+    for name in ["a", "b"] {
+        fs::write(repo.root.join(name), "two\n")?;
+    }
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.open_file(0)?;
+    app.key(Esc.into())?;
+    for _ in 0..2 {
+        app.key(Char(' ').into())?;
+        assert_eq!(app.focus, Focus::Files);
+    }
+    assert!(app.files.is_empty());
+    assert_eq!(app.repo.files(&Mode::Staged)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn ignored_dependency_results_open_read_only() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    fs::write(repo.root.join(".gitignore"), "node_modules/\n")?;
+    fs::write(repo.root.join("app.ts"), "use();\n")?;
+    commit(&repo)?;
+    fs::create_dir_all(repo.root.join("node_modules/lib"))?;
+    fs::write(
+        repo.root.join("node_modules/lib/index.d.ts"),
+        "declare function use(): void;\n",
+    )?;
+    fs::write(repo.root.join("app.ts"), "use();\nuse();\n")?;
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.open_path("app.ts")?;
+    app.focus = Focus::New;
+    lookup(&mut app, 1, "node_modules/lib/index.d.ts", 0, 17)?;
+    assert_eq!(app.current_file().and_then(File::external_side), Some(1));
+    assert_eq!(
+        app.review.docs[1].cursor_line(),
+        "declare function use(): void;"
+    );
+    Ok(())
+}
+
+#[test]
+fn opening_from_a_preview_starts_from_the_left_tab_and_drops_forward_history() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for name in ["a", "b", "c"] {
+        fs::write(repo.root.join(name), "one\n")?;
+    }
+    commit(&repo)?;
+    for name in ["a", "b", "c"] {
+        fs::write(repo.root.join(name), "two\n")?;
+    }
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.open_file(0)?;
+    app.open_path("b")?;
+    app.traverse(false)?;
+    assert_eq!(app.loaded_path(), Some("a"));
+    // Preview c from the list, then open it: a is where that navigation started.
+    app.key(Esc.into())?;
+    app.index = 2;
+    app.load();
+    assert_eq!(app.active_tab(), None);
+    app.key(Enter.into())?;
+    assert_eq!(app.loaded_path(), Some("c"));
+    assert!(app.traverse(true).is_err(), "forward to b was dropped");
+    app.traverse(false)?;
+    assert_eq!(app.loaded_path(), Some("a"));
+    Ok(())
+}
+
+#[test]
 fn stale_hunk_rejected_and_final_stage_keeps_unchanged_tab() -> Result<()> {
     let (_dir, repo) = fixture()?;
     let path = repo.root.join("a");

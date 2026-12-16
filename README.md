@@ -124,9 +124,9 @@ Commit pairs stay pinned to their object IDs. Worktree and staged tabs follow li
 | `F12` | All references |
 | `o` in either lookup | Open the selected location or expanded reader cursor in a full tab |
 
-Lookup jumps stay on the originating revision. Previous and Current results for a renamed file open the same tab on different sides. In the diff, removed lines use Previous; added and context lines use Current. Unchanged files still have both language-server contexts. External files, such as dependency sources, open read-only and can't be staged; lookups there use that side's language server for the same language.
+Lookup jumps stay on the originating revision. Previous and Current results for a renamed file open the same tab on different sides. In the diff, removed lines use Previous; added and context lines use Current. Unchanged files still have both language-server contexts. External files, such as dependency sources, open read-only and can't be staged; lookups there use that side's language server for the same language. So do ignored files inside the repository, such as `node_modules` or `.venv` sources.
 
-Language servers stay running while you move between files of the same language and project, so following references doesn't restart them.
+Language servers stay running while you move between files of the same language, project and tools, so following references doesn't restart them. Reading another file in a lookup popup reuses them too. The servers of the two comparisons you left most recently stay warm for a return; worktree and staged ones restart if the index changed meanwhile.
 
 Symbols start in File order (line, then column). Name sorts alphabetically. Type groups classes, structs, interfaces and enums first, then functions, constructors, methods, operators and local functions. Each group follows file order. The symbol order and branch filter are remembered independently until you quit.
 

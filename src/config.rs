@@ -630,7 +630,12 @@ impl Keymap {
             .zip(self.labels(action))
             .filter_map(move |(&key, label)| {
                 (self.lookup(Context::Popup, key).is_none()
-                    && (!comments || self.lookup(Context::Comments, key).is_none()))
+                    && if comments {
+                        self.lookup(Context::Comments, key).is_none()
+                    } else {
+                        // Result lists are only in Peek popups.
+                        self.lookup(Context::Peek, key).is_none()
+                    })
                 .then_some(label.as_str())
             })
     }
@@ -948,6 +953,10 @@ mod tests {
         assert!(
             error("[keys]\nopen_location = 'alt+z'\npopup_taller = 'alt+z'").contains("both bound")
         );
+        // A Peek command on a movement key is no longer advertised for moving.
+        let keys = Config::parse("[keys]\nopen_location = 'j'").unwrap().keys;
+        assert!(keys.list_labels(Action::Down, false).eq(["↓"]));
+        assert!(keys.list_labels(Action::Down, true).eq(["j", "↓"]));
     }
 
     #[test]

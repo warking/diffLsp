@@ -110,6 +110,10 @@ pub struct App {
     history: history::History,
     /// Open-file names of the last commit pair.
     paths: Option<(Mode, Vec<String>)>,
+    /// Watch stamps taken before reading the review about to be shown.
+    read_stamps: Option<watch::ReadStamps>,
+    /// Language servers of recently left comparisons, oldest first.
+    servers: VecDeque<session::Servers>,
     /// When a deferred file-list selection should be loaded.
     load_due: Option<Instant>,
     cache: ComparisonCache,
@@ -161,6 +165,8 @@ impl App {
             suspended: Vec::new(),
             history: Default::default(),
             paths: None,
+            read_stamps: None,
+            servers: VecDeque::new(),
             load_due: None,
             cache: ComparisonCache::default(),
             watch: None,
@@ -202,8 +208,22 @@ impl App {
     }
 
     fn refresh(&mut self, mode: Mode, view: Option<Action>) -> Result<()> {
+        // Refreshing from the file list (r, whole-file staging) stays there.
+        let sidebar = self.focus == Focus::Files && mode == self.mode;
         let files = self.repo.files(&mode)?;
-        self.set_comparison(mode, view, files)
+        self.set_comparison(mode, view, files)?;
+        if sidebar {
+            self.focus = Focus::Files;
+        }
+        Ok(())
+    }
+    /// Closes a modal; a peek reader's server goes back to the warm pool.
+    fn drop_modal(&mut self, modal: Modal) {
+        if let Modal::Peek(mut peek) = modal
+            && let Some(reader) = peek.expanded.take()
+        {
+            self.semantic.release_reader(reader.client, peek.side);
+        }
     }
     fn set_comparison(&mut self, mode: Mode, view: Option<Action>, files: Vec<File>) -> Result<()> {
         self.recorded(|app| {
@@ -376,6 +396,7 @@ impl App {
             if matches!(modal, Modal::Trust(_)) {
                 self.focus = Focus::Files;
             }
+            self.drop_modal(modal);
             return Ok(false);
         }
         match modal {
@@ -400,6 +421,7 @@ impl App {
                         self.modal = Some(Modal::Peek(peek));
                         return Err(error);
                     }
+                    self.drop_modal(Modal::Peek(peek));
                     return Ok(false);
                 }
                 let result = self.peek_key(&mut peek, event);
@@ -566,6 +588,7 @@ impl App {
         if event.code == Enter {
             if let Some(reader) = peek.expanded.take() {
                 peek.syntax = reader.syntax;
+                self.semantic.release_reader(reader.client, peek.side);
                 peek.select(peek.index);
             } else {
                 let file = self.loaded.as_ref().context("No file selected")?;
@@ -1311,6 +1334,46 @@ mod tests {
         app.run(Action::Worktree)?;
         assert_eq!(app.review_branch(), None);
         assert_eq!(app.picker(Action::Commits)?.commit().unwrap().id, head);
+        Ok(())
+    }
+
+    #[test]
+    fn a_commit_chosen_from_head_history_keeps_head_context_when_its_tabs_return() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q", "-b", "develop"])?;
+        repo.run(&["config", "user.name", "Test"])?;
+        repo.run(&["config", "user.email", "test@example.org"])?;
+        let commit = |text: &str, parent: Option<&str>| -> Result<String> {
+            std::fs::write(dir.path().join("f"), text)?;
+            repo.run(&["add", "f"])?;
+            let tree = repo.run(&["write-tree"])?;
+            let mut args = vec!["commit-tree", tree.trim(), "-m", text];
+            if let Some(parent) = parent {
+                args.extend(["-p", parent]);
+            }
+            Ok(repo.run(&args)?.trim().to_owned())
+        };
+        let base = commit("base\n", None)?;
+        let tip = commit("tip\n", Some(&base))?;
+        repo.run(&["update-ref", "HEAD", &base])?;
+        repo.run(&["reset", "-q", "--hard"])?;
+        let remote = "refs/remotes/origin/topic";
+        repo.run(&["update-ref", remote, &tip])?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        app.choose(Choice::Branch(remote.into()))?;
+        // The base commit, reached through the branch's history, with a tab.
+        let history = app.picker(Action::Commits)?;
+        app.choose(history.items.into_iter().nth(1).unwrap().1)?;
+        assert_eq!(app.review_branch(), Some("origin/topic"));
+        app.open_file(0)?;
+        app.run(Action::Worktree)?;
+        // The same commit, now chosen from HEAD's history.
+        let history = app.picker(Action::Commits)?;
+        app.choose(history.items.into_iter().next().unwrap().1)?;
+        assert_eq!(app.tabs().len(), 1, "the comparison's tab returns");
+        assert_eq!(app.review_branch(), None);
+        assert_eq!(app.picker(Action::Commits)?.commit().unwrap().id, base);
         Ok(())
     }
 

@@ -106,6 +106,18 @@ fn nearest(repo: &Path, relative: &Path, names: &[&str]) -> Option<PathBuf> {
     dirs(repo, relative).find(|dir| has_any(dir, names))
 }
 
+const BIN_DIRS: [&str; 4] = ["node_modules/.bin", ".venv/bin", "vendor/bin", "bin"];
+
+/// The repository bin directories searched for the tools of `relative`,
+/// nearest first. Only stats: documents with the same directories get the
+/// same tools.
+pub(super) fn bins(checkout: &Path, relative: &Path) -> Vec<PathBuf> {
+    dirs(checkout, relative)
+        .flat_map(|base| BIN_DIRS.map(|suffix| base.join(suffix)))
+        .filter(|bin| bin.is_dir())
+        .collect()
+}
+
 fn check(file: PathBuf) -> Option<PathBuf> {
     let meta = file.metadata().ok()?;
     #[cfg(unix)]
@@ -234,35 +246,31 @@ pub(super) struct Candidates {
 }
 
 impl Language {
+    /// The candidates and the repository bin directories they were searched
+    /// in (see `bins`); None for a custom command, which ignores them.
     pub fn discover(
         &self,
         checkout: &Path,
         relative: &Path,
         custom: Option<(Arc<OsStr>, &'static str)>,
-    ) -> Result<Candidates> {
+    ) -> Result<(Candidates, Option<Vec<PathBuf>>)> {
         if let Some((name, source)) = custom {
             let path = executable(&name).with_context(|| format!("{source} is not executable"))?;
-            return Ok(Candidates {
+            let candidates = Candidates {
                 installed: vec![],
                 custom: Some(Command::new(path)),
                 sdk: None,
-            });
+            };
+            return Ok((candidates, None));
         }
-        let mut bins = Vec::new();
-        let mut sdk = None;
-        for dir in relative.ancestors().skip(1) {
-            let base = checkout.join(dir);
-            for suffix in ["node_modules/.bin", ".venv/bin", "vendor/bin", "bin"] {
-                let bin = base.join(suffix);
-                if suffix == "node_modules/.bin" && self.commands == JS && sdk.is_none() {
-                    sdk = typescript_sdk(&bin);
-                }
-                if bin.is_dir() {
-                    bins.push(bin);
-                }
-            }
-        }
-        self.find_tools(checkout, &bins, sdk, env::var_os("PATH").as_deref())
+        let sdk = if self.commands == JS {
+            dirs(checkout, relative).find_map(|base| typescript_sdk(&base.join(BIN_DIRS[0])))
+        } else {
+            None
+        };
+        let bins = bins(checkout, relative);
+        let candidates = self.find_tools(checkout, &bins, sdk, env::var_os("PATH").as_deref())?;
+        Ok((candidates, Some(bins)))
     }
 
     fn find_tools(

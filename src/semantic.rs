@@ -36,6 +36,13 @@ pub struct Semantic {
     hover: Option<(u64, Hover)>,
 }
 
+/// The workspaces and warm servers of a comparison that is not shown.
+/// Dropping it closes the servers without waiting for them.
+pub struct Suspended {
+    parked: [Vec<Client>; 2],
+    workspaces: Option<[Workspace; 2]>,
+}
+
 #[derive(Default)]
 pub struct Highlights {
     position: Option<(usize, usize, usize)>,
@@ -84,48 +91,83 @@ impl Semantic {
             ..Self::default()
         }
     }
+    /// Whether workspaces are set up (by `reset` or `resume`).
+    pub fn ready(&self) -> bool {
+        self.workspaces.is_some()
+    }
     /// Drops every client: the workspaces change.
     pub fn reset(&mut self, repo: &Repo, mode: &Mode) {
         self.close_file();
         self.parked = Default::default();
         self.workspaces = Some(Workspace::pair(repo, mode));
     }
+    /// Sets the workspaces and their servers aside, warm: active clients are
+    /// parked first. Leaves no workspace until `resume` or `reset`.
+    pub fn suspend(&mut self) -> Suspended {
+        self.close_file();
+        Suspended {
+            parked: std::mem::take(&mut self.parked),
+            workspaces: self.workspaces.take(),
+        }
+    }
+    /// Replaces the workspaces and every client with suspended ones.
+    pub fn resume(&mut self, suspended: Suspended) {
+        self.clients = Default::default();
+        self.parked = suspended.parked;
+        self.workspaces = suspended.workspaces;
+        self.highlights = Highlights::default();
+        self.hover = None;
+    }
     /// Closes the current document; healthy clients are parked for reuse.
     pub fn close_file(&mut self) {
         for (active, parked) in self.clients.iter_mut().zip(&mut self.parked) {
-            if let Some(Ok(client)) = active.take()
-                && !client.failed()
-            {
-                parked.insert(0, client);
-                parked.truncate(PARKED);
+            if let Some(Ok(client)) = active.take() {
+                Self::park(parked, client);
             }
         }
         self.highlights = Highlights::default();
         self.hover = None;
     }
-    /// The client for `path` on side `s`: a parked one that accepts it, or a
-    /// new one. Paths outside the workspace (absolute) are never started.
+    /// Keeps the server of a closed reader warm for side `side`.
+    pub fn release_reader(&mut self, client: ReaderClient, side: usize) {
+        if let ReaderClient::Dedicated(client) = client {
+            Self::park(&mut self.parked[side], client);
+        }
+    }
+    /// Parks a healthy client as the most recently used one.
+    fn park(parked: &mut Vec<Client>, client: Client) {
+        if !client.failed() {
+            parked.insert(0, client);
+            parked.truncate(PARKED);
+        }
+    }
+    /// A parked client of side `s` that accepts `path`, now reading `text`,
+    /// or a new one. Paths outside the workspace (absolute) are never started.
+    fn acquire(&mut self, path: &str, text: &Arc<str>, s: usize) -> Result<Client> {
+        let parked = &mut self.parked[s];
+        parked.retain(|client| !client.failed());
+        let file = Path::new(path);
+        if let Some(i) = parked.iter().position(|c| c.accepts(file)) {
+            let client = parked.remove(i);
+            client.open(file, text.clone());
+            return Ok(client);
+        }
+        let workspace = &self.workspaces.as_ref().unwrap()[s];
+        Client::start(
+            workspace.clone(),
+            path,
+            text.clone(),
+            &self.reaper,
+            &self.lsp,
+        )
+    }
+    /// The client for `path` on side `s` (see `acquire`).
     fn client(&mut self, path: &str, doc: &Document, s: usize) -> Result<&Client> {
         ensure!(doc.present, "No source on this side");
         if self.clients[s].is_none() {
-            let parked = &mut self.parked[s];
-            parked.retain(|client| !client.failed());
-            let file = Path::new(path);
-            let client = if let Some(i) = parked.iter().position(|c| c.accepts(file)) {
-                let client = parked.remove(i);
-                client.open(file, doc.text.clone());
-                Ok(client)
-            } else {
-                let workspace = &self.workspaces.as_ref().unwrap()[s];
-                Client::start(
-                    workspace.clone(),
-                    path,
-                    doc.text.clone(),
-                    &self.reaper,
-                    &self.lsp,
-                )
-                .map_err(|e| format!("{e:#}"))
-            };
+            let client = self
+                .acquire(path, &doc.text, s)
+                .map_err(|e| format!("{e:#}"));
             self.clients[s] = Some(client);
         }
         self.clients[s]
@@ -180,7 +222,9 @@ impl Semantic {
         Ok(result)
     }
 
-    pub fn expand(&self, peek: &mut Peek, file: &File, notice: &mut String) -> Result<()> {
+    /// Opens the selected result in the reader. Another file than the loaded
+    /// one gets its own client: a warm one that accepts it, else a new one.
+    pub fn expand(&mut self, peek: &mut Peek, file: &File, notice: &mut String) -> Result<()> {
         let item = &peek.items[peek.index];
         let doc = &peek.source;
         ensure!(
@@ -191,16 +235,8 @@ impl Semantic {
         let name = path.to_string_lossy();
         let client = if path == std::path::Path::new(file.side_path(peek.side)) {
             ReaderClient::Review
-        } else if self.trust == Some(true)
-            && let Some(workspaces) = &self.workspaces
-        {
-            match Client::start(
-                workspaces[peek.side].clone(),
-                &name,
-                doc.text.clone(),
-                &self.reaper,
-                &self.lsp,
-            ) {
+        } else if self.trust == Some(true) && self.workspaces.is_some() {
+            match self.acquire(&name, &doc.text, peek.side) {
                 Ok(client) => ReaderClient::Dedicated(client),
                 Err(e) => {
                     *notice = lsp_notice(&e);
@@ -760,6 +796,98 @@ mod tests {
         );
         state.reset(&repo, &Mode::Working);
         assert!(state.parked.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn suspended_servers_stay_warm_and_replace_the_current_ones_on_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let repo = Repo::from_root(root.into());
+        let mut lsp = Lsp::default();
+        // Every start attempt fails at once: a served file proves reuse.
+        lsp.configure(&"enabled = false".parse().unwrap()).unwrap();
+        let mut state = Semantic {
+            lsp,
+            ..Semantic::default()
+        };
+        state.reset(&repo, &Mode::Working);
+        let doc = Document::new(Some("text".into()));
+        state.clients[1] = Some(Ok(Client::serving(root, "main.rs")));
+        state.parked[0].push(Client::serving(root, "main.go"));
+        let suspended = state.suspend();
+        assert!(state.workspaces.is_none());
+        assert!(state.clients.iter().all(Option::is_none));
+        assert!(state.parked.iter().all(Vec::is_empty));
+
+        // Another comparison and its server, all dropped on resume.
+        state.reset(&repo, &Mode::Staged);
+        state.clients[1] = Some(Ok(Client::serving(root, "main.py")));
+        state.resume(suspended);
+        assert!(state.workspaces.is_some());
+        assert!(state.clients.iter().all(Option::is_none));
+        assert!(state.client("util.py", &doc, 1).is_err());
+        state.close_file();
+        assert!(state.client("lib.rs", &doc, 1).is_ok());
+        assert!(state.client("lib.go", &doc, 0).is_ok());
+    }
+
+    #[test]
+    fn reader_takes_warm_servers_and_parks_them_on_release() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().to_path_buf();
+        let repo = Repo::from_root(root.clone());
+        repo.run(&["init", "-q"])?;
+        for name in ["main.rs", "lib.rs"] {
+            std::fs::write(root.join(name), "fn main() {}\n")?;
+        }
+        let file = repo
+            .files(&Mode::Working)?
+            .into_iter()
+            .find(|f| f.side_path(1) == "main.rs")
+            .unwrap();
+        let outside = tempfile::tempdir()?;
+        let other = outside.path().join("other.rs");
+        std::fs::write(&other, "fn other() {}\n")?;
+        let mut state = Semantic {
+            trust: Some(true),
+            ..Semantic::default()
+        };
+        state.reset(&repo, &Mode::Working);
+        let mut notice = String::new();
+        let mut expand = |state: &mut Semantic, path: &Path| {
+            let item = Location {
+                path: path.into(),
+                line: 0,
+                column: 3,
+                end: None,
+            };
+            let action = Request::Lookup(Lookup::References);
+            let mut peek = Peek::new(action, 1, vec![item], root.clone());
+            state.expand(&mut peek, &file, &mut notice).unwrap();
+            peek.expanded.unwrap().client
+        };
+
+        // Outside the workspace, nothing is started without a warm server.
+        let ReaderClient::Unavailable = expand(&mut state, &other) else {
+            panic!("started a server outside the workspace")
+        };
+        state.parked[1].push(Client::serving(&root, "main.rs"));
+        let reader = expand(&mut state, &root.join("lib.rs"));
+        let ReaderClient::Dedicated(client) = &reader else {
+            panic!("no warm server")
+        };
+        assert_eq!(client.queued().as_deref(), Some(Path::new("lib.rs")));
+        assert!(state.parked[1].is_empty());
+        state.release_reader(reader, 1);
+        let reader = expand(&mut state, &other);
+        let ReaderClient::Dedicated(client) = &reader else {
+            panic!("released server not reused")
+        };
+        assert_eq!(client.queued().as_deref(), Some(other.as_path()));
+        state.release_reader(reader, 1);
+        assert_eq!(state.parked.each_ref().map(Vec::len), [0, 1]);
+        assert_eq!(notice, "LSP: Open a repository file in this language first");
+        Ok(())
     }
 
     #[test]

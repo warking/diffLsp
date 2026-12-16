@@ -7,9 +7,13 @@ use crate::{
     semantic::Highlights,
 };
 use std::{
-    cell::OnceCell,
+    cell::RefCell,
+    collections::VecDeque,
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::SystemTime,
 };
 
 #[derive(Clone, Copy)]
@@ -75,8 +79,12 @@ pub struct Peek {
     pub items: Vec<Location>,
     /// Item ranges that share a file, in list order.
     pub groups: Vec<Range<usize>>,
-    /// Per group, its locations' source lines, read when the group is first shown.
-    lines: Vec<OnceCell<GroupLines>>,
+    /// Recently shown files other than the selected one, least recent first.
+    snapshots: RefCell<VecDeque<Rc<Snapshot>>>,
+    /// The selected file: the preview, the reader and its list rows all show it.
+    current: Option<Rc<Snapshot>>,
+    /// Bytes of text `snapshots` may keep.
+    budget: usize,
     pub index: usize,
     pub source: Document,
     /// Colours of `source`; the expanded reader takes them over.
@@ -85,36 +93,41 @@ pub struct Peek {
     pub expanded: Option<Expanded>,
 }
 
-/// One file's location lines. Locations sharing a line share its text, so a
-/// group never holds more than its file.
-struct GroupLines {
-    lines: Vec<String>,
-    /// Per location: its entry in `lines` and the symbol's byte range there.
-    items: Vec<Option<(usize, Range<usize>)>>,
+/// Text kept for files that aren't selected, across all of them.
+const SNAPSHOT_BUDGET: usize = 64 << 20;
+
+type Stamp = (SystemTime, u64);
+
+/// One read of a result file. Every view of the file comes from it, so the
+/// list and the preview can't disagree.
+#[derive(Default)]
+struct Snapshot {
+    group: usize,
+    stamp: Option<Stamp>,
+    text: Option<Arc<str>>,
+    /// Per location in the group: its line's and its symbol's byte ranges.
+    items: Vec<Option<(Range<usize>, Range<usize>)>>,
 }
 
-/// Byte range of the symbol at `item` in `line`: the reported range, else the
-/// identifier starting there.
-fn symbol_bytes(line: &str, item: &Location) -> Range<usize> {
-    let byte = |column: usize| {
-        let mut units = 0;
-        line.char_indices()
-            .find(|(_, c)| {
-                let reached = units >= column;
-                units += c.len_utf16();
-                reached
-            })
-            .map_or(line.len(), |(n, _)| n)
-    };
-    let start = byte(item.column);
-    let end = match item.end {
-        Some((line_end, column)) if line_end == item.line => byte(column),
-        Some((line_end, _)) if line_end > item.line => line.len(),
-        _ => line[start..]
-            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-            .map_or(line.len(), |n| start + n),
-    };
-    start..end.max(start)
+/// A location's source line and its symbol's byte range within that line.
+pub struct Reference {
+    snapshot: Rc<Snapshot>,
+    line: Range<usize>,
+    symbol: Range<usize>,
+}
+
+impl Reference {
+    pub fn line(&self) -> &str {
+        &self.snapshot.text.as_deref().unwrap_or_default()[self.line.clone()]
+    }
+    pub fn symbol(&self) -> Range<usize> {
+        self.symbol.clone()
+    }
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = path.metadata().ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 /// Only text a reader could show: regular files within the size limit.
@@ -123,6 +136,98 @@ fn read_source(path: &Path) -> Option<String> {
         .ok()
         .filter(|m| m.is_file() && m.len() <= crate::git::MAX_BYTES)
         .and_then(|_| std::fs::read_to_string(path).ok())
+}
+
+/// Byte ranges of the symbols of `items`, all on `line` (row `row`), sorted
+/// by column: the reported range, else the identifier starting there. Each
+/// line is walked once, however many locations it holds.
+fn symbols(line: &str, row: usize, items: &[Location]) -> Vec<Range<usize>> {
+    let end_column = |item: &Location| item.end.filter(|e| e.0 == row).map(|e| e.1);
+    let mut wanted: Vec<usize> = items
+        .iter()
+        .flat_map(|item| [Some(item.column), end_column(item)])
+        .flatten()
+        .collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut offsets = Vec::with_capacity(wanted.len());
+    let (mut chars, mut units) = (line.char_indices().peekable(), 0);
+    for &column in &wanted {
+        while let Some(&(_, c)) = chars.peek()
+            && units < column
+        {
+            units += c.len_utf16();
+            chars.next();
+        }
+        offsets.push(chars.peek().map_or(line.len(), |&(n, _)| n));
+    }
+    let byte = |column| offsets[wanted.binary_search(&column).unwrap()];
+    items
+        .iter()
+        .map(|item| {
+            let start = byte(item.column);
+            let end = match (end_column(item), item.end) {
+                (Some(column), _) => byte(column),
+                (None, Some((line_end, _))) if line_end > row => line.len(),
+                _ => line[start..]
+                    .find(|c: char| !(crate::text::is_ident(c) || c == '$'))
+                    .map_or(line.len(), |n| start + n),
+            };
+            start..end.max(start)
+        })
+        .collect()
+}
+
+impl Snapshot {
+    fn load(group: usize, items: &[Location]) -> Self {
+        let path = &items[0].path;
+        // Stamp first: a write during the read shows up as a change next time.
+        let stamp = stamp(path);
+        let Some(text) = read_source(path) else {
+            return Self {
+                group,
+                stamp,
+                ..Self::default()
+            };
+        };
+        let mut found = Vec::with_capacity(items.len());
+        let mut lines = text.split_inclusive('\n').enumerate();
+        let mut offset = 0;
+        // Locations are sorted by line, then column: one walk serves them all.
+        for same_line in items.chunk_by(|a, b| a.line == b.line) {
+            let row = same_line[0].line;
+            let line = loop {
+                match lines.next() {
+                    Some((n, line)) if n == row => break Some(line),
+                    Some((_, line)) => offset += line.len(),
+                    None => break None,
+                }
+            };
+            let Some(line) = line else {
+                found.extend(same_line.iter().map(|_| None));
+                continue;
+            };
+            let start = offset;
+            offset += line.len();
+            let line = line.trim_end_matches('\n').trim_end_matches('\r');
+            let range = start..start + line.len();
+            found.extend(
+                symbols(line, row, same_line)
+                    .into_iter()
+                    .map(|symbol| Some((range.clone(), symbol))),
+            );
+        }
+        Self {
+            group,
+            stamp,
+            text: Some(text.into()),
+            items: found,
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.text.as_ref().map_or(0, |t| t.len())
+    }
 }
 
 impl Peek {
@@ -140,8 +245,10 @@ impl Peek {
             hover: Hover::Unavailable,
             side,
             items,
-            lines: groups.iter().map(|_| OnceCell::new()).collect(),
             groups,
+            snapshots: RefCell::default(),
+            current: None,
+            budget: SNAPSHOT_BUDGET,
             index: 0,
             source: Document::default(),
             syntax: Syntax::default(),
@@ -156,17 +263,51 @@ impl Peek {
     }
     pub fn select(&mut self, index: usize) {
         let index = index.min(self.items.len() - 1);
-        let item = &self.items[index];
-        if !self.source.present || item.path != self.items[self.index].path {
-            let text: Option<std::sync::Arc<str>> = read_source(&item.path).map(Into::into);
+        let group = self.group_of(index);
+        if self.current.as_ref().is_none_or(|c| c.group != group) {
+            // Moving to another file rereads it if it changed since it was shown.
+            let snapshot = self.snapshot(group, true);
+            let text = snapshot.text.clone();
+            if let Some(previous) = self.current.replace(snapshot) {
+                self.park(previous);
+            }
             self.syntax = match &text {
-                Some(text) => Syntax::start(&item.path.to_string_lossy(), text.clone()),
+                Some(text) => {
+                    Syntax::start(&self.items[index].path.to_string_lossy(), text.clone())
+                }
                 None => Syntax::default(),
             };
             self.source = Document::new(text);
         }
         self.index = index;
+        let item = &self.items[index];
         self.source.jump(item.line, item.column);
+    }
+    /// The snapshot of `group`: the cached one, unless `fresh` finds its file changed.
+    fn snapshot(&self, group: usize, fresh: bool) -> Rc<Snapshot> {
+        let items = &self.items[self.groups[group].clone()];
+        let mut cache = self.snapshots.borrow_mut();
+        if let Some(i) = cache.iter().position(|s| s.group == group) {
+            let cached = cache.remove(i).unwrap();
+            if !fresh || cached.stamp == stamp(&items[0].path) {
+                cache.push_back(Rc::clone(&cached));
+                return cached;
+            }
+        }
+        Rc::new(Snapshot::load(group, items))
+    }
+    /// Keeps a snapshot for later, within the byte budget.
+    fn park(&self, snapshot: Rc<Snapshot>) {
+        let mut cache = self.snapshots.borrow_mut();
+        if cache.back().is_some_and(|s| Rc::ptr_eq(s, &snapshot)) {
+            return;
+        }
+        cache.retain(|s| s.group != snapshot.group);
+        cache.push_back(snapshot);
+        let mut total: usize = cache.iter().map(|s| s.size()).sum();
+        while total > self.budget && cache.len() > 1 {
+            total -= cache.pop_front().unwrap().size();
+        }
     }
     /// The group holding item `index`.
     pub fn group_of(&self, index: usize) -> usize {
@@ -185,35 +326,29 @@ impl Peek {
     pub fn row_of(&self, index: usize) -> usize {
         index + self.group_of(index) + 1
     }
-    /// The source line of item `index` and its symbol's byte range. Reads the
-    /// file once, and only when shown: a project-wide reference list never
-    /// loads every file up front.
-    pub fn reference(&self, index: usize) -> Option<(&str, Range<usize>)> {
-        let g = self.group_of(index);
-        let range = self.groups[g].clone();
-        let cache = self.lines[g].get_or_init(|| {
-            let text = read_source(&self.items[range.start].path);
-            let all: Vec<&str> = text
-                .as_deref()
-                .map_or_else(Vec::new, |t| t.lines().collect());
-            let mut lines: Vec<String> = Vec::new();
-            let mut last = None;
-            // Sorted by line, so repeated lines are adjacent.
-            let items = self.items[range.clone()]
-                .iter()
-                .map(|item| {
-                    let line = *all.get(item.line)?;
-                    if last != Some(item.line) {
-                        lines.push(line.to_owned());
-                        last = Some(item.line);
-                    }
-                    Some((lines.len() - 1, symbol_bytes(line, item)))
-                })
-                .collect();
-            GroupLines { lines, items }
-        });
-        let (slot, symbol) = cache.items[index - range.start].clone()?;
-        Some((&cache.lines[slot], symbol))
+    /// The source line of item `index` and its symbol's byte range. A file is
+    /// read when first shown, never for the whole list up front; the selected
+    /// file's rows use the preview's own snapshot.
+    pub fn reference(&self, index: usize) -> Option<Reference> {
+        let group = self.group_of(index);
+        let snapshot = if let Some(current) = &self.current
+            && current.group == group
+        {
+            Rc::clone(current)
+        } else {
+            let snapshot = self.snapshot(group, false);
+            self.park(Rc::clone(&snapshot));
+            snapshot
+        };
+        let (line, symbol) = snapshot
+            .items
+            .get(index - self.groups[group].start)?
+            .clone()?;
+        Some(Reference {
+            snapshot,
+            line,
+            symbol,
+        })
     }
 }
 
@@ -334,16 +469,63 @@ mod tests {
             dir.path().into(),
         );
         let symbol = |i: usize| {
-            let (line, range) = p.reference(i).unwrap();
-            &line[range]
+            let reference = p.reference(i).unwrap();
+            reference.line()[reference.symbol()].to_owned()
         };
         // Without a reported end, `$` counts as part of an identifier.
         assert_eq!(symbol(0), "$store");
+        assert_eq!(symbol(500), "$store");
         let ranged = p.items.iter().position(|l| l.end == Some((0, 16))).unwrap();
         assert_eq!(symbol(ranged), "get$value");
         assert_eq!(symbol(p.items.len() - 1), "get$value");
-        let cache = p.lines[0].get().unwrap();
-        assert_eq!(cache.lines.len(), 2, "each distinct line is stored once");
+        // Every location shares the preview's one read of the file.
+        let (a, b) = (p.reference(0).unwrap(), p.reference(1001).unwrap());
+        assert!(Rc::ptr_eq(&a.snapshot, &b.snapshot));
+        let text = p.source.text.clone();
+        assert!(Arc::ptr_eq(a.snapshot.text.as_ref().unwrap(), &text));
+    }
+
+    #[test]
+    fn list_and_preview_reread_a_changed_file_together_within_a_byte_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<_> = (0..4)
+            .map(|n| {
+                let path = dir.path().join(format!("{n}.rs"));
+                std::fs::write(&path, format!("old {n}\n{}\n", "x".repeat(100))).unwrap();
+                path
+            })
+            .collect();
+        let items = files
+            .iter()
+            .map(|path| Location {
+                path: path.clone(),
+                line: 0,
+                column: 0,
+                end: None,
+            })
+            .collect();
+        let mut p = Peek::new(
+            Request::Lookup(Lookup::References),
+            1,
+            items,
+            dir.path().into(),
+        );
+        // Room for two unselected files.
+        p.budget = 250;
+        for i in 1..4 {
+            assert!(p.reference(i).is_some());
+        }
+        let cached =
+            |p: &Peek| -> Vec<usize> { p.snapshots.borrow().iter().map(|s| s.group).collect() };
+        assert_eq!(cached(&p), [2, 3]);
+
+        // File 0 changes while another file is selected; returning to it
+        // rereads it once for both the list and the preview.
+        p.select(1);
+        std::fs::write(&files[0], format!("new 0\n{}\n", "y".repeat(200))).unwrap();
+        p.select(0);
+        assert_eq!(p.reference(0).unwrap().line(), "new 0");
+        assert_eq!(p.source.line(0), "new 0");
     }
 
     #[test]

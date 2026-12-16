@@ -20,6 +20,9 @@ pub(super) struct Location {
 pub(super) struct History {
     back: Vec<Location>,
     forward: Vec<Location>,
+    /// The tab last left for a list preview: where a navigation from the
+    /// preview starts.
+    left: Option<Location>,
 }
 
 fn push(stack: &mut Vec<Location>, location: Location) {
@@ -60,9 +63,21 @@ impl App {
         })
     }
 
+    /// Remembers the active tab's cursor as the origin of navigations from a preview.
+    pub(super) fn leave_tab(&mut self) {
+        if let Some(position) = self.position() {
+            self.history.left = Some(position);
+        }
+    }
+
+    /// Where a navigation starts: the active tab, else the tab left for a preview.
+    fn origin(&self) -> Option<Location> {
+        self.position().or_else(|| self.history.left.clone())
+    }
+
     /// Runs a navigation and records where it started, if it moved the cursor.
     pub(super) fn recorded<T>(&mut self, go: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let origin = self.position();
+        let origin = self.origin();
         let result = go(self)?;
         if let Some(origin) = origin
             && self.position().as_ref() != Some(&origin)
@@ -74,7 +89,7 @@ impl App {
     }
 
     pub(super) fn traverse(&mut self, forward: bool) -> Result<()> {
-        let start = self.position();
+        let start = self.origin();
         let h = &self.history;
         let stack = if forward { &h.forward } else { &h.back };
         let to = stack.last().context("No more navigation history")?.clone();
@@ -102,10 +117,19 @@ impl App {
 
     pub(super) fn open_location(&mut self, peek: &Peek) -> Result<()> {
         let item = &peek.items[peek.index];
-        let path = peek
+        let mut path = peek
             .relative(&item.path)
             .to_str()
             .context("Non-UTF-8 source path")?;
+        // Ignored files in the workspace (node_modules, .venv) aren't part of
+        // the comparison: open what the server read, read-only.
+        let file = File::resolve(&self.files, path, Some(peek.side))?;
+        if file.status == '='
+            && item.path.is_file()
+            && self.comparison(&self.mode.clone(), &file).is_err()
+        {
+            path = item.path.to_str().context("Non-UTF-8 source path")?;
+        }
         let (row, column) = if peek.expanded.is_some() {
             (peek.source.row, peek.source.utf16())
         } else {

@@ -12,6 +12,17 @@ pub(super) struct Session {
     view: Option<Action>,
 }
 
+/// Language servers of comparisons left most recently, kept warm for a return.
+const SUSPENDED_SERVERS: usize = 2;
+
+/// A comparison's language servers while another comparison is shown. Live
+/// comparisons keep the index stamp their snapshots were taken at.
+pub(super) struct Servers {
+    mode: Mode,
+    index: Option<watch::IndexStamp>,
+    servers: crate::semantic::Suspended,
+}
+
 /// Recently shown reviews keep their syntax colours. Content decides reuse,
 /// so live comparisons never show a stale review.
 const PARKED_REVIEWS: usize = 4;
@@ -78,7 +89,8 @@ impl App {
                 self.group = session.group;
                 self.group.active = self.group.recent();
                 header = view.or(session.view);
-                if view.is_none() || self.review_branch.is_none() {
+                // An explicit history choice keeps its own context, even none (HEAD).
+                if view.is_none() {
                     self.review_branch = session.branch;
                 }
             }
@@ -92,15 +104,51 @@ impl App {
             self.review_branch = None;
         }
         self.index = index;
+        self.switch_servers(&mode);
         self.mode = mode;
         self.files = files;
         self.branch = branch;
         self.watch = watch;
-        self.semantic.reset(&self.repo, &self.mode);
         self.group.reconcile(&self.files);
     }
 
-    fn comparison(&mut self, mode: &Mode, file: &File) -> Result<Comparison> {
+    /// Parks the current comparison's language servers and resumes the
+    /// target's while its snapshots are still valid; else starts afresh.
+    fn switch_servers(&mut self, mode: &Mode) {
+        let live = |mode: &Mode| matches!(mode, Mode::Working | Mode::Staged);
+        if &self.mode == mode {
+            // Refreshing a commit pair can't change its snapshots.
+            if !matches!(mode, Mode::Between(..)) || !self.semantic.ready() {
+                self.semantic.reset(&self.repo, mode);
+            }
+            return;
+        }
+        let index = live(&self.mode)
+            .then(|| watch::IndexStamp::new(&self.repo).ok())
+            .flatten();
+        let outgoing = Servers {
+            mode: self.mode.clone(),
+            index,
+            servers: self.semantic.suspend(),
+        };
+        self.servers.retain(|s| s.mode != outgoing.mode);
+        self.servers.push_back(outgoing);
+        let target = self
+            .servers
+            .iter()
+            .position(|s| &s.mode == mode)
+            .and_then(|i| self.servers.remove(i));
+        while self.servers.len() > SUSPENDED_SERVERS {
+            self.servers.pop_front();
+        }
+        // Index snapshots are only valid while the index is unchanged.
+        match target.filter(|s| s.index.as_ref().is_none_or(watch::IndexStamp::unchanged)) {
+            Some(s) => self.semantic.resume(s.servers),
+            None => self.semantic.reset(&self.repo, mode),
+        }
+    }
+
+    pub(super) fn comparison(&mut self, mode: &Mode, file: &File) -> Result<Comparison> {
         if !matches!(mode, Mode::Between(..)) || file.external_side().is_some() {
             return self.repo.load(mode, file);
         }
@@ -115,6 +163,11 @@ impl App {
     /// The review of `file`, reusing the shown or a parked one when its
     /// content is unchanged. True when it still needs syntax colours.
     pub(super) fn review_for(&mut self, mode: &Mode, file: &File) -> Result<(Review, bool)> {
+        if mode == &self.mode
+            && let Some(watch) = &self.watch
+        {
+            self.read_stamps = Some(watch.before_read(&self.repo, Some(file)));
+        }
         let c = self.comparison(mode, file)?;
         if self.loaded.as_ref() == Some(file)
             && &self.review_mode == mode
@@ -142,8 +195,16 @@ impl App {
         self.review_mode = self.mode.clone();
         self.loaded = file;
         // Servers stay warm across files until the snapshots they read change.
+        let read = self
+            .read_stamps
+            .take()
+            .filter(|stamps| stamps.file.as_ref() == self.loaded.as_ref());
         let changed = match &mut self.watch {
-            Some(w) => w.record(&self.repo, self.loaded.as_ref()),
+            Some(w) => {
+                let stamps =
+                    read.unwrap_or_else(|| w.before_read(&self.repo, self.loaded.as_ref()));
+                w.record(stamps)
+            }
             None => self
                 .index_stamp
                 .as_mut()
@@ -189,6 +250,7 @@ impl App {
     /// Either way the list keeps focus.
     pub(super) fn load(&mut self) {
         self.save_tab();
+        self.leave_tab();
         let focus = self.focus;
         self.group.active = None;
         if let Some(file) = self.files.get(self.index)

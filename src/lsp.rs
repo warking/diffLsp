@@ -137,8 +137,17 @@ struct Mailbox {
     stop: bool,
     /// The document to open next, relative to the workspace or absolute.
     document: Option<(PathBuf, Arc<str>)>,
-    /// The revision root and the project the server was chosen for.
-    project: Option<(PathBuf, Project)>,
+    /// What the server was chosen for, once it is.
+    served: Option<Served>,
+}
+
+struct Served {
+    /// The revision root.
+    repo: PathBuf,
+    project: Project,
+    /// The checkout bin directories the server was discovered in; None for a
+    /// custom command.
+    bins: Option<Vec<PathBuf>>,
 }
 
 impl Mailbox {
@@ -212,6 +221,8 @@ pub struct Client {
     reaper: Arc<Reaper>,
     /// The language ID of the documents this server reads.
     language: &'static str,
+    /// Where tools were discovered (see `Workspace::checkout`).
+    checkout: PathBuf,
 }
 
 impl Client {
@@ -235,6 +246,7 @@ impl Client {
         ensure!(inside(&path), "Expected a path inside the workspace");
         let custom = config.server.clone();
         let timeout = config.timeout;
+        let checkout = workspace.checkout().to_path_buf();
         let mut state = Mailbox::default();
         state.switch(path.clone(), text);
         let mailbox = Arc::new(Mutex::new(state));
@@ -244,7 +256,7 @@ impl Client {
         let worker = thread::Builder::new().name("lsp".into()).spawn(move || {
             let run = || -> Result<()> {
                 let stopped = || shared.lock().unwrap().stop;
-                let candidates = lang.discover(workspace.checkout(), &path, custom)?;
+                let (candidates, bins) = lang.discover(workspace.checkout(), &path, custom)?;
                 if stopped() {
                     return Ok(());
                 }
@@ -256,7 +268,11 @@ impl Client {
                 let root = &project.root;
                 let name = root.file_name().unwrap_or(root.as_os_str());
                 let folder = json!({"uri":file_uri(root)?, "name":name.to_string_lossy()});
-                shared.lock().unwrap().project = Some((repo.clone(), project));
+                shared.lock().unwrap().served = Some(Served {
+                    repo: repo.clone(),
+                    project,
+                    bins,
+                });
                 let protocol = match backend {
                     Backend::TsServer => Protocol::TsServer,
                     _ => Protocol::Lsp {
@@ -278,12 +294,14 @@ impl Client {
             worker: Some(worker),
             reaper: Arc::clone(reaper),
             language,
+            checkout,
         })
     }
 
     /// Whether `path` may be opened in this server: a document in the same
-    /// language and, inside the workspace, in the same project. A path
-    /// outside it (absolute) only needs the language.
+    /// language and, inside the workspace, in the same project with the same
+    /// tools (discovery would pick this server for it). A path outside the
+    /// workspace (absolute) only needs the language.
     pub fn accepts(&self, path: &Path) -> bool {
         let Ok(lang) = discovery::language(path) else {
             return false;
@@ -292,12 +310,21 @@ impl Client {
             return false;
         }
         let state = self.mailbox.lock().unwrap();
-        let Some((repo, project)) = &state.project else {
+        let Some(Served {
+            repo,
+            project,
+            bins,
+        }) = &state.served
+        else {
             return false;
         };
         state.failure.is_none()
             && (path.is_absolute()
-                || (inside(path) && lang.project(project.program, repo, path) == *project))
+                || (inside(path)
+                    && lang.project(project.program, repo, path) == *project
+                    && bins
+                        .as_ref()
+                        .is_none_or(|bins| *bins == discovery::bins(&self.checkout, path))))
     }
 
     /// Opens `path` (relative to the workspace, or absolute) in place of the
@@ -391,17 +418,23 @@ impl Client {
             worker: None,
             reaper: Arc::default(),
             language: "",
+            checkout: PathBuf::new(),
         }
     }
 
-    /// An idle client whose default server was chosen for `path` in `repo`.
+    /// An idle client whose default server was chosen for `path` in `repo`,
+    /// which is also the checkout.
     pub(crate) fn serving(repo: &Path, path: &str) -> Self {
         let path = Path::new(path);
         let lang = discovery::language(path).unwrap();
         let mut client = Self::idle();
         client.language = lang.id;
-        let project = lang.project(lang.default_program(), repo, path);
-        client.mailbox.lock().unwrap().project = Some((repo.into(), project));
+        client.checkout = repo.into();
+        client.mailbox.lock().unwrap().served = Some(Served {
+            repo: repo.into(),
+            project: lang.project(lang.default_program(), repo, path),
+            bins: Some(discovery::bins(repo, path)),
+        });
         client
     }
 
@@ -711,6 +744,7 @@ mod tests {
             })),
             reaper: Arc::clone(&reaper),
             language: "",
+            checkout: PathBuf::new(),
         };
         let mailbox = Arc::clone(&client.mailbox);
         // Joining here would deadlock: the worker waits for `release`.
@@ -775,8 +809,28 @@ mod tests {
         assert!(!client.accepts(Path::new("src/lib.rs")));
         // Before the worker has chosen a server.
         let starting = Client::serving(repo, "src/main.rs");
-        starting.mailbox.lock().unwrap().project = None;
+        starting.mailbox.lock().unwrap().served = None;
         assert!(!starting.accepts(Path::new("/elsewhere/lib.rs")));
+    }
+
+    #[test]
+    fn accepts_only_documents_whose_discovery_searches_the_same_bin_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        for dir in [".venv/bin", "pkg/.venv/bin", "lib"] {
+            std::fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        let client = Client::serving(repo, "main.py");
+        assert!(client.accepts(Path::new("lib/util.py")));
+        // A nested virtual environment may provide another server.
+        assert!(!client.accepts(Path::new("pkg/mod.py")));
+        assert!(!client.accepts(Path::new("pkg/sub/mod.py")));
+        let nested = Client::serving(repo, "pkg/mod.py");
+        assert!(nested.accepts(Path::new("pkg/sub/mod.py")));
+        assert!(!nested.accepts(Path::new("main.py")));
+        // A custom command serves every document of the project.
+        client.mailbox.lock().unwrap().served.as_mut().unwrap().bins = None;
+        assert!(client.accepts(Path::new("pkg/mod.py")));
     }
 
     #[test]

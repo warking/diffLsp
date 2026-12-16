@@ -33,6 +33,10 @@ impl IndexStamp {
         })
     }
 
+    pub(super) fn unchanged(&self) -> bool {
+        stamp(&self.path) == self.stamp
+    }
+
     pub(super) fn changed(&mut self) -> bool {
         let stamp = stamp(&self.path);
         let changed = stamp != self.stamp;
@@ -44,6 +48,14 @@ impl IndexStamp {
 struct Scan {
     files: Vec<File>,
     branch: String,
+}
+
+/// Index and file stamps taken before reading what is shown: a write during
+/// the read then still differs from them at the next poll.
+pub(super) struct ReadStamps {
+    pub(super) file: Option<File>,
+    index: Option<Stamp>,
+    disk: Option<Stamp>,
 }
 
 pub(super) struct Watch {
@@ -60,10 +72,12 @@ pub(super) struct Watch {
 impl Watch {
     pub(super) fn new(repo: &Repo, mode: Mode, interval: Duration) -> Result<Self> {
         let path = repo.run(&["rev-parse", "--git-path", "index"])?;
+        let index_path = repo.root.join(path.trim_end_matches('\n'));
         Ok(Self {
             mode,
-            index_path: repo.root.join(path.trim_end_matches('\n')),
-            index: None,
+            // The comparison was just listed from this index.
+            index: stamp(&index_path),
+            index_path,
             disk: None,
             interval,
             next: Instant::now() + interval,
@@ -71,12 +85,20 @@ impl Watch {
         })
     }
 
-    // A file switch may observe staging before the next poll.
-    pub(super) fn record(&mut self, repo: &Repo, file: Option<&File>) -> bool {
-        let index = stamp(&self.index_path);
-        let changed = self.index != index;
-        self.index = index;
-        self.disk = file.and_then(|f| stamp(&repo.root.join(&f.path)));
+    pub(super) fn before_read(&self, repo: &Repo, file: Option<&File>) -> ReadStamps {
+        ReadStamps {
+            file: file.cloned(),
+            index: stamp(&self.index_path),
+            disk: file.and_then(|f| stamp(&repo.root.join(&f.path))),
+        }
+    }
+
+    /// Remembers the stamps of what is now shown; true when the index changed
+    /// since the last read. A file switch may observe staging before the next poll.
+    pub(super) fn record(&mut self, stamps: ReadStamps) -> bool {
+        let changed = self.index != stamps.index;
+        self.index = stamps.index;
+        self.disk = stamps.disk;
         changed
     }
 
@@ -163,6 +185,8 @@ impl App {
         self.branch = scan.branch;
         self.files = scan.files;
         self.index = index;
+        // Open tabs keep the status their file has now, also behind a preview.
+        self.group.reconcile(&self.files);
         if !reload {
             self.loaded = self.files.get(index).cloned();
             return true;
@@ -203,6 +227,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     #[test]
     fn unrelated_worktree_changes_keep_the_open_tab_and_its_selection() -> Result<()> {
@@ -222,6 +247,102 @@ mod tests {
         assert_eq!(app.files.len(), 2);
         assert_eq!(app.review.mark, Some(1));
         assert!(std::sync::Arc::ptr_eq(&app.review.docs[1].text, &text));
+        Ok(())
+    }
+
+    fn rescan(app: &mut App) -> Result<bool> {
+        let files = app.repo.files(&Mode::Working)?;
+        let branch = app.repo.head_name()?;
+        Ok(app.apply_scan(Scan { files, branch }))
+    }
+
+    fn committed(dir: &Path, files: &[(&str, &str)]) -> Result<Repo> {
+        let repo = Repo::from_root(dir.to_owned());
+        repo.run(&["init", "-q"])?;
+        for (name, text) in files {
+            fs::write(dir.join(name), text)?;
+        }
+        repo.run(&["add", "-A"])?;
+        repo.run(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "base",
+        ])?;
+        Ok(repo)
+    }
+
+    #[test]
+    fn a_reload_that_moves_hunks_keeps_diff_and_source_on_the_same_line() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lines: Vec<String> = (1..=30).map(|n| n.to_string()).collect();
+        let text = |lines: &[String]| lines.join("\n") + "\n";
+        let repo = committed(dir.path(), &[("f", &text(&lines))])?;
+        let mut edited = lines.clone();
+        edited[19] = "twenty".into();
+        fs::write(dir.path().join("f"), text(&edited))?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        app.open_path("f")?;
+        let row = app
+            .review
+            .patch
+            .text
+            .lines()
+            .position(|l| l == "+twenty")
+            .unwrap();
+        app.focus = Focus::Diff;
+        app.review.goto_patch(row, 1);
+        assert_eq!(app.review.docs[1].row, 19);
+        // A new hunk above moves every patch row of the old one.
+        edited[4] = "five".into();
+        fs::write(dir.path().join("f"), text(&edited))?;
+        assert!(rescan(&mut app)?);
+        let r = &app.review;
+        assert_eq!(r.docs[1].row, 19);
+        assert_eq!(r.rows[r.patch.row].lines[1], Some(19));
+        Ok(())
+    }
+
+    #[test]
+    fn a_write_during_loading_is_noticed_at_the_next_poll() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = committed(dir.path(), &[("a", "one\n")])?;
+        fs::write(dir.path().join("a"), "two\n")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        app.open_path("a")?;
+        let file = app.current_file().cloned().unwrap();
+        let (review, fresh) = app.review_for(&Mode::Working, &file)?;
+        // Lands after the read, before the review is shown.
+        fs::write(dir.path().join("a"), "three, longer\n")?;
+        app.display(Some(file), review, fresh);
+        assert_eq!(app.review.docs[1].line(0), "two");
+        assert!(rescan(&mut app)?);
+        assert_eq!(app.review.docs[1].line(0), "three, longer");
+        Ok(())
+    }
+
+    #[test]
+    fn tabs_behind_a_preview_follow_their_file_status() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = committed(dir.path(), &[("a", "one\n"), ("b", "one\n")])?;
+        fs::write(dir.path().join("b"), "two\n")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        app.open_path("a")?;
+        assert_eq!(app.current_file().map(|f| f.status), Some('='));
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))?;
+        app.index = 0;
+        app.load();
+        assert_eq!((app.active_tab(), app.loaded_path()), (None, Some("b")));
+        fs::write(dir.path().join("a"), "edited\n")?;
+        assert!(rescan(&mut app)?);
+        assert_eq!(app.tabs()[0].file.status, 'M');
+        app.cycle_tab(true)?;
+        assert_eq!(app.loaded_path(), Some("a"));
+        assert!(!app.review.rows.is_empty());
         Ok(())
     }
 

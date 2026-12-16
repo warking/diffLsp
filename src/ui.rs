@@ -922,39 +922,57 @@ fn expanded_file(
 }
 
 /// A reference's line without its indentation, `symbol` (bytes) emphasized,
-/// clipped to about `width` chars around the symbol: work per frame stays
+/// clipped to `width` terminal cells around the symbol: work per frame stays
 /// proportional to the row, never to a minified line. The rest inherits the
 /// row's (selection) colours.
 fn reference_spans(line: &str, symbol: std::ops::Range<usize>, width: usize) -> [Span<'static>; 4] {
     let width = width.max(1);
-    let first = |text: &str, chars: usize| -> usize {
-        text.char_indices()
-            .nth(chars)
-            .map_or(text.len(), |(n, _)| n)
+    // The longest prefix of `text` within `cells`, and the cells it takes.
+    let fit = |text: &str, cells: usize| -> (usize, usize) {
+        let mut used = 0;
+        for (n, c) in text.char_indices() {
+            if used + text::width(c) > cells {
+                return (n, used);
+            }
+            used += text::width(c);
+        }
+        (text.len(), used)
     };
     let indent = line.len() - line.trim_start().len();
     let start = symbol.start.clamp(indent, line.len());
     let end = symbol.end.clamp(start, line.len());
     let before = &line[indent..start];
-    // Keep the symbol in view: on overflow, only the last third of the row precedes it.
-    let (ellipsis, before) = if line[indent..].chars().nth(width).is_some() {
-        match before.char_indices().rev().nth((width / 3).max(8) - 1) {
-            Some((n, _)) if n > 0 => ("…", &before[n..]),
-            _ => ("", before),
+    let (ellipsis, before) = if indent + fit(&line[indent..], width).0 < line.len() {
+        // Keep the symbol in view: on overflow, at most a third of the row precedes it.
+        let keep = (width / 3).max(8);
+        let mut used = 0;
+        let cut = before
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| {
+                used += text::width(c);
+                used > keep
+            })
+            .map(|(n, c)| n + c.len_utf8());
+        match cut {
+            Some(n) => ("…", &before[n..]),
+            None => ("", before),
         }
     } else {
         ("", before)
     };
+    let used = fit(before, width).1 + usize::from(!ellipsis.is_empty());
     let symbol = &line[start..end];
-    let symbol = &symbol[..first(symbol, width)];
+    let (symbol_end, symbol_cells) = fit(symbol, width.saturating_sub(used).max(1));
+    let symbol = &symbol[..symbol_end];
     let after = &line[end..];
-    let after = &after[..first(after, width)];
-    let text = |text: &str| text.replace('\t', "    ");
+    let after = &after[..fit(after, width.saturating_sub(used + symbol_cells)).0];
+    let expand = |s: &str| s.replace('\t', text::TAB);
     [
         ellipsis.fg(palette().dim),
-        Span::raw(text(before)),
-        text(symbol).fg(palette().warning).bold(),
-        Span::raw(text(after)),
+        Span::raw(expand(before)),
+        expand(symbol).fg(palette().warning).bold(),
+        Span::raw(expand(after)),
     ]
 }
 
@@ -1055,8 +1073,12 @@ fn peek(
                     format!("   {:>5}:{:<4} ", item.line + 1, item.column + 1)
                         .fg(palette().line_number),
                 ];
-                if let Some((line, symbol)) = p.reference(i) {
-                    spans.extend(reference_spans(line, symbol, text_width));
+                if let Some(reference) = p.reference(i) {
+                    spans.extend(reference_spans(
+                        reference.line(),
+                        reference.symbol(),
+                        text_width,
+                    ));
                 }
                 f.render_widget(
                     Paragraph::new(Line::from(spans)).style(selected(i == p.index)),
@@ -1886,8 +1908,8 @@ mod tests {
             .expect("preview row");
         let x = line[..line.find("let").unwrap()].chars().count() as u16;
         assert_ne!(frame.buffer[(x, y)].fg, palette().text);
-        let (line, symbol) = p.reference(1).unwrap();
-        let [_, _, symbol, rest] = reference_spans(line, symbol, 40);
+        let reference = p.reference(1).unwrap();
+        let [_, _, symbol, rest] = reference_spans(reference.line(), reference.symbol(), 40);
         assert_eq!(
             (symbol.content.as_ref(), rest.content.as_ref()),
             ("𐐀", "();")
@@ -1945,6 +1967,18 @@ mod tests {
         assert_eq!(spans[0].content, "…");
         let chars: usize = spans.iter().map(|s| s.content.chars().count()).sum();
         assert!(chars <= 3 * 60, "{chars}");
+
+        // Budgets are terminal cells: wide characters and tabs count fully.
+        let line = format!("{}\t{}x{}", "界".repeat(9), "界".repeat(3), "y".repeat(40));
+        let at = line.find('x').unwrap();
+        let spans = reference_spans(&line, at..at + 1, 17);
+        assert_eq!(spans[2].content, "x");
+        let cells: usize = spans
+            .iter()
+            .flat_map(|s| s.content.chars())
+            .map(text::width)
+            .sum();
+        assert!(cells <= 17, "{cells}");
         Ok(())
     }
 
