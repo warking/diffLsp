@@ -58,6 +58,18 @@ pub(super) struct ReadStamps {
     disk: Option<Stamp>,
 }
 
+impl ReadStamps {
+    /// Stamps for a comparison whose watcher doesn't exist yet.
+    pub(super) fn now(repo: &Repo, file: &File) -> Result<Self> {
+        let path = repo.run(&["rev-parse", "--git-path", "index"])?;
+        Ok(Self {
+            file: Some(file.clone()),
+            index: stamp(&repo.root.join(path.trim_end_matches('\n'))),
+            disk: stamp(&repo.root.join(&file.path)),
+        })
+    }
+}
+
 pub(super) struct Watch {
     /// The comparison to rescan: `Working` or `Base`.
     mode: Mode,
@@ -148,7 +160,7 @@ impl App {
         if let Some(file) = self.current_file().filter(|_| self.active_tab().is_some()) {
             // Only the shown file's own change, its contents or the index can
             // alter the open tab. Anything else keeps its cursor and selections.
-            let entry = File::resolve(&scan.files, &file.path, file.external_side()).ok();
+            let entry = file.refind(&scan.files).ok();
             let reload = entry.as_ref() != Some(file)
                 || watch.disk != stamp(&self.repo.root.join(&file.path))
                 || watch.index != stamp(&watch.index_path);
@@ -318,6 +330,28 @@ mod tests {
         let (review, fresh) = app.review_for(&Mode::Working, &file)?;
         // Lands after the read, before the review is shown.
         fs::write(dir.path().join("a"), "three, longer\n")?;
+        app.display(Some(file), review, fresh);
+        assert_eq!(app.review.docs[1].line(0), "two");
+        assert!(rescan(&mut app)?);
+        assert_eq!(app.review.docs[1].line(0), "three, longer");
+        Ok(())
+    }
+
+    #[test]
+    fn a_write_while_entering_the_worktree_is_noticed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = committed(dir.path(), &[("a", "one\n"), ("b", "one\n")])?;
+        fs::write(dir.path().join("a"), "two\n")?;
+        fs::write(dir.path().join("b"), "staged\n")?;
+        repo.run(&["add", "b"])?;
+        let mut app = App::new(repo, Mode::Staged, true, Some(false), Default::default())?;
+        // The steps of a jump into the worktree, with a write after the read.
+        let files = app.repo.files(&Mode::Working)?;
+        let file = File::resolve(&files, "a", None)?;
+        let (review, fresh) = app.review_for(&Mode::Working, &file)?;
+        fs::write(dir.path().join("a"), "three, longer\n")?;
+        app.prepare_comparison(Mode::Working, None, files)?;
+        app.group.activate(&file);
         app.display(Some(file), review, fresh);
         assert_eq!(app.review.docs[1].line(0), "two");
         assert!(rescan(&mut app)?);

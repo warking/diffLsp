@@ -1,5 +1,5 @@
 //! Back/forward navigation across files, revisions and comparisons.
-use super::tabs::Jump;
+use super::tabs::{Jump, Target};
 use super::*;
 
 const HISTORY_MAX: usize = 100;
@@ -9,6 +9,9 @@ const HISTORY_MAX: usize = 100;
 #[derive(Clone, PartialEq)]
 pub(super) struct Location {
     mode: Mode,
+    /// The comparison's header view and branch history, restored with it.
+    view: Option<Action>,
+    branch: Option<ReviewBranch>,
     path: String,
     side: Option<usize>,
     focus: Focus,
@@ -53,6 +56,8 @@ impl App {
         };
         doc.present.then(|| Location {
             mode: self.mode.clone(),
+            view: self.view,
+            branch: self.review_branch.clone(),
             path: side
                 .map_or(&file.path[..], |s| file.side_path(s))
                 .to_owned(),
@@ -75,6 +80,27 @@ impl App {
         self.position().or_else(|| self.history.left.clone())
     }
 
+    /// A left tab closed in `mode` may be gone: never start from it.
+    pub(super) fn forget_left(&mut self, mode: &Mode) {
+        if self.history.left.as_ref().is_some_and(|l| &l.mode == mode) {
+            self.history.left = None;
+        }
+    }
+
+    /// Records reaching another tab from the list as leaving the tab left for it.
+    pub(super) fn commit_left(&mut self) {
+        let Some(left) = self.history.left.take() else {
+            return;
+        };
+        if self
+            .position()
+            .is_some_and(|here| here.mode != left.mode || here.path != left.path)
+        {
+            push(&mut self.history.back, left);
+            self.history.forward.clear();
+        }
+    }
+
     /// Runs a navigation and records where it started, if it moved the cursor.
     pub(super) fn recorded<T>(&mut self, go: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let origin = self.origin();
@@ -84,6 +110,7 @@ impl App {
         {
             push(&mut self.history.back, origin);
             self.history.forward.clear();
+            self.history.left = None;
         }
         Ok(result)
     }
@@ -99,7 +126,26 @@ impl App {
             column: to.column,
             exact: false,
         };
-        let result = self.open_target(to.mode, &to.path, to.side, Some(jump));
+        let switches = to.mode != self.mode;
+        let mut result =
+            self.open_target(to.mode.clone(), Target::Path(&to.path, to.side), Some(jump));
+        // The remembered side may be gone (a file deleted from disk): the
+        // other side of the same path can still show it.
+        if result.is_err()
+            && let Some(side) = to.side
+        {
+            let other = Target::Path(&to.path, Some(1 - side));
+            result = self.open_target(to.mode.clone(), other, Some(jump));
+        }
+        // A comparison reopened without its tabs lost its header and branch.
+        if result.is_ok() && switches && matches!(to.mode, Mode::Between(..)) {
+            if self.view.is_none() {
+                self.view = to.view;
+            }
+            if self.review_branch.is_none() {
+                self.review_branch = to.branch.clone();
+            }
+        }
         let h = &mut self.history;
         let (from, other) = if forward {
             (&mut h.forward, &mut h.back)
@@ -141,6 +187,7 @@ impl App {
             column,
             exact: true,
         };
-        self.recorded(|app| app.open_target(app.mode.clone(), path, Some(peek.side), Some(jump)))
+        let target = Target::Path(path, Some(peek.side));
+        self.recorded(|app| app.open_target(app.mode.clone(), target, Some(jump)))
     }
 }

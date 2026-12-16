@@ -976,6 +976,26 @@ fn reference_spans(line: &str, symbol: std::ops::Range<usize>, width: usize) -> 
     ]
 }
 
+/// `text` within `cells` columns, clipped from the left behind `…` so its
+/// end (a file name, `:line`) stays visible.
+fn clip_left(text: &str, cells: usize) -> std::borrow::Cow<'_, str> {
+    if text.chars().map(width).sum::<usize>() <= cells {
+        return text.into();
+    }
+    let Some(mut free) = cells.checked_sub(1) else {
+        return "".into();
+    };
+    let mut start = text.len();
+    for (i, c) in text.char_indices().rev() {
+        let Some(rest) = free.checked_sub(width(c)) else {
+            break;
+        };
+        free = rest;
+        start = i;
+    }
+    format!("…{}", &text[start..]).into()
+}
+
 fn peek(
     f: &mut Frame,
     rect: Rect,
@@ -1028,10 +1048,17 @@ fn peek(
         Line::from(progress).right_aligned().fg(palette().accent),
         heading,
     );
+    let label = " Preview  ";
+    let location = format!("{}:{}", p.relative(&item.path).display(), item.line + 1);
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            " Preview  ".fg(palette().added).bold(),
-            format!("{}:{}", p.relative(&item.path).display(), item.line + 1).fg(palette().text),
+            label.fg(palette().added).bold(),
+            clip_left(
+                &location,
+                (divider.width as usize).saturating_sub(label.len()),
+            )
+            .into_owned()
+            .fg(palette().text),
         ]))
         .bg(palette().bar),
         divider,
@@ -1057,12 +1084,17 @@ fn peek(
         match result {
             ResultRow::File(g) => {
                 let range = &p.groups[g];
-                let path = p.relative(&p.items[range.start].path);
+                let path = p.relative(&p.items[range.start].path).to_string_lossy();
+                let count = format!("  {}", range.len());
+                let room = (row.width as usize).saturating_sub(1 + count.len());
                 f.render_widget(
                     Line::from(vec![
                         " ".into(),
-                        path.display().to_string().fg(palette().accent).bold(),
-                        format!("  {}", range.len()).fg(palette().dim),
+                        clip_left(&path, room)
+                            .into_owned()
+                            .fg(palette().accent)
+                            .bold(),
+                        count.fg(palette().dim),
                     ]),
                     row,
                 );
@@ -1498,11 +1530,13 @@ pub fn diff_max(body: u16) -> u16 {
     body.saturating_sub(6).max(DIFF_MIN)
 }
 
-/// Unified diff height under a `body`-tall review: the resized height, else a third.
+/// Unified diff height under a `body`-tall review, below the tab strip when
+/// tabs are open: the resized height, else a third.
 pub fn diff_height(a: &App, body: u16) -> u16 {
     if !a.show_diff {
         return 0;
     }
+    let body = body.saturating_sub(u16::from(!a.tabs().is_empty()));
     a.diff_height
         .map_or((body / 3).max(DIFF_MIN), |rows| rows.min(diff_max(body)))
         .min(body)
@@ -1557,7 +1591,7 @@ fn review_areas(a: &App, body: Rect) -> [Rect; 4] {
     let patch = if a.review.rows.is_empty() {
         0
     } else {
-        diff_height(a, main.height.saturating_sub(extra))
+        diff_height(a, main.height)
     };
     // Leave room for the source borders and at least one line of code.
     let header = path_rows(a.loaded_path().unwrap_or_default(), main.width)
@@ -1677,7 +1711,11 @@ fn draw_app(f: &mut Frame, a: &App) {
     }
     let path = if !a.tabs().is_empty() {
         let [row, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(path);
-        tabs::draw(f, row, a.tabs(), a.active_tab());
+        // No row left for the path: the strip names the previewed file.
+        let preview = a
+            .loaded_path()
+            .filter(|_| rest.height == 0 && a.active_tab().is_none());
+        tabs::draw(f, row, a.tabs(), a.active_tab(), preview);
         rest
     } else {
         path
@@ -2604,6 +2642,142 @@ mod tests {
             }
         }
         assert!(drawn, "the comments list never drew");
+        Ok(())
+    }
+
+    fn screen(frame: &ratatui::CompletedFrame) -> String {
+        let width = frame.area.width as usize;
+        frame
+            .buffer
+            .content
+            .chunks_exact(width)
+            .map(|row| row.iter().map(Cell::symbol).collect::<String>() + "\n")
+            .collect()
+    }
+
+    #[test]
+    fn long_result_paths_keep_the_file_name_and_line() -> anyhow::Result<()> {
+        use crate::{
+            lsp::{Location, Lookup},
+            navigation::{Peek, Request},
+        };
+        let dir = tempfile::tempdir()?;
+        let prefix = "src/application/modules/checkout/features/transactions/services";
+        std::fs::create_dir_all(dir.path().join(prefix))?;
+        let items = ["a.ts", "b.ts"]
+            .into_iter()
+            .map(|name| {
+                let path = dir.path().join(prefix).join(name);
+                std::fs::write(&path, "call();\n".repeat(40))?;
+                Ok(Location {
+                    path,
+                    line: 12,
+                    column: 0,
+                    end: Some((12, 4)),
+                })
+            })
+            .collect::<anyhow::Result<_>>()?;
+        let mut p = Peek::new(
+            Request::Lookup(Lookup::References),
+            1,
+            items,
+            dir.path().to_owned(),
+        );
+        let keys = crate::config::Keymap::default();
+        for (width, height) in [(42, 11), (80, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height))?;
+            let rect = shared_bounds(Rect::new(0, 0, width, height), Default::default());
+            for (i, name) in ["a.ts", "b.ts"].into_iter().enumerate() {
+                p.select(i);
+                let frame = terminal.draw(|f| peek(f, rect, &p, &keys, "Current · Worktree"))?;
+                let text = screen(&frame);
+                let divider = text.lines().find(|l| l.contains(" Preview  ")).unwrap();
+                assert!(divider.contains(&format!("/{name}:13")), "{divider}");
+                // The tiny list has room for the selected location only.
+                if height < 24 {
+                    continue;
+                }
+                let heading = text.lines().find(|l| l.contains(&format!("{name}  1")));
+                assert!(
+                    heading.is_some_and(|l| l.contains('…')),
+                    "{width}x{height}\n{text}"
+                );
+            }
+        }
+        assert_eq!(clip_left("目录/a.rs", 6), "…/a.rs");
+        assert_eq!(clip_left("目录/a.rs", 7), "…/a.rs");
+        assert_eq!(clip_left("目录/a.rs", 8), "…录/a.rs");
+        assert_eq!(clip_left("a.rs", 4), "a.rs");
+        Ok(())
+    }
+
+    #[test]
+    fn tiny_terminals_name_the_previewed_file_in_the_tab_strip() -> anyhow::Result<()> {
+        use crossterm::event::KeyCode::*;
+        let dir = tempfile::tempdir()?;
+        let repo = crate::git::Repo::from_root(dir.path().into());
+        repo.run(&["init", "-q"])?;
+        std::fs::create_dir_all(dir.path().join("common/directory"))?;
+        let commit = |text: &str| -> anyhow::Result<()> {
+            for name in ["a.txt", "b.txt"] {
+                std::fs::write(dir.path().join("common/directory").join(name), text)?;
+            }
+            repo.run(&["add", "-A"])?;
+            repo.run(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--no-gpg-sign",
+                "-qm",
+                text,
+            ])?;
+            Ok(())
+        };
+        commit("old")?;
+        repo.run(&["branch", "topic"])?;
+        commit("new")?;
+        let config = crate::config::Config::parse("[view]\npreview_delay_ms=0\n")?;
+        let mut a = App::new(repo, Mode::Working, true, Some(false), config)?;
+        a.key(Char('3').into())?;
+        a.paste("topic");
+        a.key(Enter.into())?;
+        a.key(Enter.into())?;
+        a.key(Esc.into())?;
+        a.key(Down.into())?;
+        a.tick();
+        assert_eq!(a.loaded_path(), Some("common/directory/b.txt"));
+        assert_eq!(a.active_tab(), None);
+        let mut terminal = Terminal::new(TestBackend::new(42, 11))?;
+        let frame = terminal.draw(|f| draw(f, &a))?;
+        let text = screen(&frame);
+        assert!(text.contains("b.txt"), "{text}");
+        // The strip doesn't present the open tab as the loaded file.
+        assert!(!text.contains("a.txt"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn resizing_the_diff_with_tabs_grows_it_by_one_step() -> anyhow::Result<()> {
+        use crossterm::event::KeyCode::*;
+        let dir = tempfile::tempdir()?;
+        let repo = crate::git::Repo::from_root(dir.path().into());
+        repo.run(&["init", "-q"])?;
+        std::fs::write(dir.path().join("a"), "line\n".repeat(20))?;
+        let mut a = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        a.key(Enter.into())?;
+        a.key(Tab.into())?;
+        assert_eq!(a.focus, Focus::Diff);
+        assert!(!a.tabs().is_empty());
+        let (width, height) = (120, 23);
+        let rows = |a: &App| review_areas(a, body(a, width, height))[3].height;
+        let before = rows(&a);
+        a.resize_pane(Action::GrowPane, width, height);
+        assert_eq!(rows(&a), before + 2);
+        assert_eq!(a.notice, format!("Diff {} rows", before + 2));
         Ok(())
     }
 

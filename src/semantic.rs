@@ -26,7 +26,8 @@ pub struct Semantic {
     /// could serve it. A failure is kept until the file closes, so it is
     /// neither retried nor re-reported.
     clients: [Option<Result<Client, String>>; 2],
-    /// Per side, most recently used first: healthy clients of closed files.
+    /// Per side, most recently used first: healthy clients of closed files,
+    /// all started in the current workspace of that side.
     parked: [Vec<Client>; 2],
     /// Workers of closed clients; joined when finished, the rest when this drops.
     reaper: Arc<Reaper>,
@@ -41,6 +42,13 @@ pub struct Semantic {
 pub struct Suspended {
     parked: [Vec<Client>; 2],
     workspaces: Option<[Workspace; 2]>,
+}
+
+impl Suspended {
+    /// The live servers held.
+    pub fn servers(&self) -> usize {
+        self.parked.iter().map(Vec::len).sum()
+    }
 }
 
 #[derive(Default)]
@@ -101,6 +109,25 @@ impl Semantic {
         self.parked = Default::default();
         self.workspaces = Some(Workspace::pair(repo, mode));
     }
+    /// Replaces the workspace of `side` only (both without workspaces) and
+    /// drops its clients; the other side keeps its workspace and servers.
+    pub fn reset_side(&mut self, repo: &Repo, mode: &Mode, side: usize) {
+        let [old, new] = Workspace::pair(repo, mode);
+        match &mut self.workspaces {
+            Some(workspaces) => workspaces[side] = if side == 0 { old } else { new },
+            None => self.workspaces = Some([old, new]),
+        }
+        self.clients[side] = None;
+        self.parked[side].clear();
+        if self.highlights.side() == Some(side) {
+            self.highlights = Highlights::default();
+        }
+    }
+    /// The live servers held: active and parked, without expanded readers.
+    pub fn servers(&self) -> usize {
+        let active = self.clients.iter().flatten().flatten().count();
+        active + self.parked.iter().map(Vec::len).sum::<usize>()
+    }
     /// Sets the workspaces and their servers aside, warm: active clients are
     /// parked first. Leaves no workspace until `resume` or `reset`.
     pub fn suspend(&mut self) -> Suspended {
@@ -120,23 +147,30 @@ impl Semantic {
     }
     /// Closes the current document; healthy clients are parked for reuse.
     pub fn close_file(&mut self) {
-        for (active, parked) in self.clients.iter_mut().zip(&mut self.parked) {
-            if let Some(Ok(client)) = active.take() {
-                Self::park(parked, client);
+        for side in 0..2 {
+            if let Some(Ok(client)) = self.clients[side].take() {
+                self.park(side, client);
             }
         }
         self.highlights = Highlights::default();
         self.hover = None;
     }
-    /// Keeps the server of a closed reader warm for side `side`.
+    /// Keeps the server of a closed reader warm for side `side`, unless the
+    /// workspace it was started in was replaced meanwhile.
     pub fn release_reader(&mut self, client: ReaderClient, side: usize) {
         if let ReaderClient::Dedicated(client) = client {
-            Self::park(&mut self.parked[side], client);
+            self.park(side, client);
         }
     }
-    /// Parks a healthy client as the most recently used one.
-    fn park(parked: &mut Vec<Client>, client: Client) {
-        if !client.failed() {
+    /// Parks a healthy client of the current workspace of `side` as the most
+    /// recently used one; others are dropped.
+    fn park(&mut self, side: usize, client: Client) {
+        let current = self
+            .workspaces
+            .as_ref()
+            .is_some_and(|workspaces| client.belongs(&workspaces[side]));
+        if current && !client.failed() {
+            let parked = &mut self.parked[side];
             parked.insert(0, client);
             parked.truncate(PARKED);
         }
@@ -231,9 +265,10 @@ impl Semantic {
             doc.present && item.line < doc.len(),
             "Source preview unavailable"
         );
-        let path = peek.relative(&item.path);
-        let name = path.to_string_lossy();
-        let client = if path == std::path::Path::new(file.side_path(peek.side)) {
+        // The loaded file may be absolute (external or ignored, read-only).
+        let loaded = peek.root.join(file.side_path(peek.side));
+        let name = peek.relative(&item.path).to_string_lossy();
+        let client = if item.path == loaded {
             ReaderClient::Review
         } else if self.trust == Some(true) && self.workspaces.is_some() {
             match self.acquire(&name, &doc.text, peek.side) {
@@ -535,6 +570,148 @@ fn on_symbols(
 mod tests {
     use super::*;
 
+    impl Semantic {
+        /// An idle client of the current workspace of `side`, chosen for `path`.
+        fn serving(&self, side: usize, path: &str) -> Client {
+            Client::serving(&self.workspaces.as_ref().unwrap()[side], path)
+        }
+    }
+
+    /// A semantic state of `repo` that trusts it, but never starts a server.
+    fn offline(repo: &Repo) -> Semantic {
+        let mut lsp = Lsp::default();
+        lsp.configure(&"enabled = false".parse().unwrap()).unwrap();
+        let mut state = Semantic {
+            trust: Some(true),
+            lsp,
+            ..Semantic::default()
+        };
+        state.reset(repo, &Mode::Working);
+        state
+    }
+
+    /// The client `expand` gives a reader of `path` on `side`, loaded `file`.
+    fn reader(
+        state: &mut Semantic,
+        file: &File,
+        side: usize,
+        root: &Path,
+        path: &Path,
+    ) -> ReaderClient {
+        let item = Location {
+            path: path.into(),
+            line: 0,
+            column: 3,
+            end: None,
+        };
+        let action = Request::Lookup(Lookup::References);
+        let mut peek = Peek::new(action, side, vec![item], root.into());
+        state.expand(&mut peek, file, &mut String::new()).unwrap();
+        peek.expanded.unwrap().client
+    }
+
+    #[test]
+    fn readers_of_replaced_workspaces_are_never_parked() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let repo = Repo::from_root(root.clone());
+        for name in ["main.rs", "lib.rs"] {
+            std::fs::write(root.join(name), "fn main() {}\n")?;
+        }
+        let file = File::resolve(&[], "main.rs", None)?;
+        let lib = root.join("lib.rs");
+        let mut state = offline(&repo);
+        let take = |state: &mut Semantic, side| {
+            let warm = state.serving(side, "main.rs");
+            state.parked[side].push(warm);
+            let reader = reader(state, &file, side, &root, &lib);
+            assert!(matches!(reader, ReaderClient::Dedicated(_)));
+            reader
+        };
+
+        // The index changed while the reader was open.
+        let reader = take(&mut state, 1);
+        state.reset(&repo, &Mode::Working);
+        state.release_reader(reader, 1);
+        assert_eq!(state.servers(), 0);
+
+        // Only the side that was reset drops its reader.
+        let (old, new) = (take(&mut state, 0), take(&mut state, 1));
+        state.reset_side(&repo, &Mode::Working, 0);
+        state.release_reader(old, 0);
+        state.release_reader(new, 1);
+        assert_eq!(state.parked.each_ref().map(Vec::len), [0, 1]);
+
+        // Readers return only to the comparison they were opened in.
+        let reader = take(&mut state, 1);
+        let suspended = state.suspend();
+        state.reset(&repo, &Mode::Staged);
+        state.release_reader(reader, 1);
+        assert_eq!(state.servers(), 0);
+        let other = take(&mut state, 1);
+        state.resume(suspended);
+        state.release_reader(other, 1);
+        assert_eq!(state.parked.each_ref().map(Vec::len), [0, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn resetting_one_side_keeps_the_servers_of_the_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Repo::from_root(tmp.path().into());
+        let mut state = offline(&repo);
+        for side in 0..2 {
+            let active = state.serving(side, "main.rs");
+            state.clients[side] = Some(Ok(active));
+            let warm = state.serving(side, "main.go");
+            state.parked[side].push(warm);
+        }
+        state.clients[0] = Some(Err("failed".into()));
+        assert_eq!(state.servers(), 3);
+        let ids = |state: &Semantic| {
+            state
+                .workspaces
+                .as_ref()
+                .unwrap()
+                .each_ref()
+                .map(Workspace::id)
+        };
+        let before = ids(&state);
+        state.highlights.position = Some((1, 0, 0));
+        state.highlights.active = Some(3);
+        state.reset_side(&repo, &Mode::Working, 1);
+        let after = ids(&state);
+        assert_eq!(after[0], before[0]);
+        assert_ne!(after[1], before[1]);
+        assert!(state.clients[0].is_some() && state.clients[1].is_none());
+        assert_eq!(state.parked.each_ref().map(Vec::len), [1, 0]);
+        assert_eq!(state.servers(), 1);
+        // Highlights asked of the dropped side are asked again.
+        assert_eq!(state.highlights.side(), None);
+        let doc = Document::new(Some("text".into()));
+        assert!(state.client("lib.go", &doc, 0).is_err());
+        state.close_file();
+        assert!(state.client("lib.go", &doc, 0).is_ok());
+        state.close_file();
+        let suspended = state.suspend();
+        assert_eq!((suspended.servers(), state.servers()), (1, 0));
+    }
+
+    #[test]
+    fn reader_on_an_absolute_loaded_file_uses_the_review_client() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let dependency = root.join("node_modules/dep/index.ts");
+        std::fs::create_dir_all(dependency.parent().unwrap())?;
+        std::fs::write(&dependency, "export const dep = 1;\n")?;
+        // An ignored file opened read-only keeps its absolute path.
+        let file = File::resolve(&[], dependency.to_str().unwrap(), Some(1))?;
+        let mut state = offline(&Repo::from_root(root.clone()));
+        let client = reader(&mut state, &file, 1, &root, &dependency);
+        assert!(matches!(client, ReaderClient::Review));
+        Ok(())
+    }
+
     #[test]
     fn configuration_never_grants_trust_or_prompts_when_disabled() {
         for trust in [None, Some(true)] {
@@ -767,7 +944,7 @@ mod tests {
         state.reset(&repo, &Mode::Working);
         let doc = Document::new(Some("text".into()));
         for path in ["main.rs", "main.go", "main.py"] {
-            state.clients[1] = Some(Ok(Client::serving(root, path)));
+            state.clients[1] = Some(Ok(state.serving(1, path)));
             state.close_file();
         }
         // Only the two most recently used stay warm.
@@ -812,8 +989,9 @@ mod tests {
         };
         state.reset(&repo, &Mode::Working);
         let doc = Document::new(Some("text".into()));
-        state.clients[1] = Some(Ok(Client::serving(root, "main.rs")));
-        state.parked[0].push(Client::serving(root, "main.go"));
+        state.clients[1] = Some(Ok(state.serving(1, "main.rs")));
+        let warm = state.serving(0, "main.go");
+        state.parked[0].push(warm);
         let suspended = state.suspend();
         assert!(state.workspaces.is_none());
         assert!(state.clients.iter().all(Option::is_none));
@@ -821,7 +999,7 @@ mod tests {
 
         // Another comparison and its server, all dropped on resume.
         state.reset(&repo, &Mode::Staged);
-        state.clients[1] = Some(Ok(Client::serving(root, "main.py")));
+        state.clients[1] = Some(Ok(state.serving(1, "main.py")));
         state.resume(suspended);
         assert!(state.workspaces.is_some());
         assert!(state.clients.iter().all(Option::is_none));
@@ -871,7 +1049,8 @@ mod tests {
         let ReaderClient::Unavailable = expand(&mut state, &other) else {
             panic!("started a server outside the workspace")
         };
-        state.parked[1].push(Client::serving(&root, "main.rs"));
+        let warm = state.serving(1, "main.rs");
+        state.parked[1].push(warm);
         let reader = expand(&mut state, &root.join("lib.rs"));
         let ReaderClient::Dedicated(client) = &reader else {
             panic!("no warm server")

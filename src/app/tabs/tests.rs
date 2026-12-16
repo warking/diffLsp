@@ -470,6 +470,190 @@ fn opening_from_a_preview_starts_from_the_left_tab_and_drops_forward_history() -
 }
 
 #[test]
+fn a_file_that_cannot_open_stays_selected_for_whole_file_staging() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    fs::write(repo.root.join("a"), "text\n")?;
+    fs::write(repo.root.join("b"), b"\0binary")?;
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.key(Char('/').into())?;
+    app.paste("b");
+    assert!(
+        app.key(Enter.into()).is_err(),
+        "binary files can't be shown"
+    );
+    app.key(Char(' ').into())?;
+    assert_eq!(app.repo.run(&["ls-files"])?, "b\n");
+    Ok(())
+}
+
+#[test]
+fn entries_sharing_a_path_open_and_refresh_as_themselves() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    fs::write(repo.root.join("a"), "old\n")?;
+    let base = commit(&repo)?;
+    repo.run(&["rm", "--cached", "-q", "a"])?;
+    fs::write(repo.root.join("a"), "new\n")?;
+    let mode = Mode::Base(base);
+    let mut app = App::new(repo, mode.clone(), true, Some(false), Default::default())?;
+    let added = app.files.iter().position(|f| f.status == '?').unwrap();
+    app.open_file(added)?;
+    assert_eq!((app.focus, app.review.docs[1].line(0)), (Focus::New, "new"));
+    app.refresh(mode, None)?;
+    assert_eq!(app.current_file().map(|f| f.status), Some('?'));
+    let deleted = app.files.iter().position(|f| f.status == 'D').unwrap();
+    app.open_file(deleted)?;
+    assert_eq!((app.tabs().len(), app.focus), (2, Focus::Old));
+    Ok(())
+}
+
+#[test]
+fn enter_opens_what_the_list_highlights_after_staging_the_left_file() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for name in ["a", "b"] {
+        fs::write(repo.root.join(name), "one\n")?;
+    }
+    commit(&repo)?;
+    for name in ["a", "b"] {
+        fs::write(repo.root.join(name), "two\n")?;
+    }
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.open_file(0)?;
+    app.key(Esc.into())?;
+    app.key(Char(' ').into())?;
+    app.key(Enter.into())?;
+    assert_eq!(app.loaded_path(), Some("b"));
+    Ok(())
+}
+
+#[test]
+fn source_comments_follow_their_side_across_a_reused_name() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    fs::write(repo.root.join("old"), "original\n")?;
+    fs::write(repo.root.join("other"), "x\n")?;
+    let base = commit(&repo)?;
+    fs::write(repo.root.join("other"), "y\n")?;
+    let mode = Mode::Base(base);
+    let mut app = App::new(repo, mode.clone(), true, Some(false), Default::default())?;
+    app.open_path("old")?;
+    app.focus = Focus::Old;
+    app.key(Char('a').into())?;
+    app.paste("keep");
+    app.key(Enter.into())?;
+    app.repo.run(&["mv", "old", "new"])?;
+    fs::write(app.repo.root.join("old"), "unrelated\n")?;
+    app.refresh(mode, None)?;
+    app.key(Char('C').into())?;
+    app.key(Enter.into())?;
+    assert_eq!(
+        (
+            app.loaded_path(),
+            app.focus,
+            app.review.docs[0].cursor_line()
+        ),
+        (Some("new"), Focus::Old, "original")
+    );
+    assert!(app.notice.is_empty(), "{}", app.notice);
+    Ok(())
+}
+
+#[test]
+fn back_to_a_deleted_side_shows_the_surviving_one() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for name in ["a", "b"] {
+        fs::write(repo.root.join(name), "one\n")?;
+    }
+    commit(&repo)?;
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.open_path("a")?;
+    app.focus = Focus::New;
+    app.open_path("b")?;
+    fs::remove_file(app.repo.root.join("a"))?;
+    app.refresh(Mode::Working, None)?;
+    app.key(KeyEvent::new(Char('o'), Mod::CONTROL))?;
+    assert_eq!((app.loaded_path(), app.focus), (Some("a"), Focus::Old));
+    Ok(())
+}
+
+#[test]
+fn returning_to_a_tab_through_the_list_is_recorded() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for name in ["a", "b"] {
+        fs::write(repo.root.join(name), "one\n")?;
+    }
+    commit(&repo)?;
+    for name in ["a", "b"] {
+        fs::write(repo.root.join(name), "two\n")?;
+    }
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    for key in [Enter, Esc, Down, Enter, Esc, Up, Enter] {
+        app.key(key.into())?;
+    }
+    assert_eq!(app.loaded_path(), Some("a"));
+    app.key(KeyEvent::new(Char('o'), Mod::CONTROL))?;
+    assert_eq!(app.loaded_path(), Some("b"));
+    Ok(())
+}
+
+#[test]
+fn open_file_sees_files_created_since_the_last_scan() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    fs::write(repo.root.join("a"), "one\n")?;
+    commit(&repo)?;
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    fs::write(app.repo.root.join("new"), "fresh\n")?;
+    app.key(KeyEvent::new(Char('p'), Mod::CONTROL))?;
+    app.paste("new");
+    app.key(Enter.into())?;
+    assert_eq!(app.current_file().map(|f| f.status), Some('?'));
+    assert_eq!(app.review.docs[1].line(0), "fresh");
+    Ok(())
+}
+
+#[test]
+fn closing_filtered_tabs_keeps_the_exact_filter() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for name in ["foo.rs", "foo bar", "foo baz"] {
+        fs::write(repo.root.join(name), "x\n")?;
+    }
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    for name in ["foo.rs", "foo bar", "foo baz"] {
+        app.open_path(name)?;
+    }
+    app.key(KeyEvent::new(Char('e'), Mod::CONTROL))?;
+    for c in "foo ".chars() {
+        app.key(Char(c).into())?;
+    }
+    for _ in 0..2 {
+        app.key(KeyEvent::new(Char('w'), Mod::CONTROL))?;
+    }
+    let left: Vec<_> = app.tabs().iter().map(|t| t.file.path.as_str()).collect();
+    assert_eq!(left, ["foo.rs"]);
+    Ok(())
+}
+
+#[test]
+fn open_files_picker_waits_for_a_pending_preview() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for name in ["a", "b"] {
+        fs::write(repo.root.join(name), "x\n")?;
+    }
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.open_file(0)?;
+    app.open_file(1)?;
+    app.key(Esc.into())?;
+    app.key(Up.into())?;
+    assert!(app.preview_pending());
+    app.key(KeyEvent::new(Char('e'), Mod::CONTROL))?;
+    assert_eq!(app.active_tab(), Some(0));
+    let Some(Modal::Pick(p)) = &app.modal else {
+        panic!("open files")
+    };
+    let (label, _) = &p.items[p.selected];
+    assert!(label.starts_with('*') && label.ends_with(" a"), "{label}");
+    Ok(())
+}
+
+#[test]
 fn stale_hunk_rejected_and_final_stage_keeps_unchanged_tab() -> Result<()> {
     let (_dir, repo) = fixture()?;
     let path = repo.root.join("a");

@@ -283,6 +283,12 @@ impl Picker {
         self.items[self.matching().nth(self.selected)?].1.commit()
     }
 
+    /// Replaces the filter, caret included, exactly as given.
+    pub(super) fn set_query(&mut self, query: Input) {
+        self.query = query;
+        self.refilter();
+    }
+
     pub(super) fn paste(&mut self, text: &str) {
         self.query.paste(text.trim_end());
         self.refilter();

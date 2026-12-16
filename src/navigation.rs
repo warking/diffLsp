@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 #[derive(Clone, Copy)]
@@ -80,10 +80,10 @@ pub struct Peek {
     /// Item ranges that share a file, in list order.
     pub groups: Vec<Range<usize>>,
     /// Recently shown files other than the selected one, least recent first.
-    snapshots: RefCell<VecDeque<Rc<Snapshot>>>,
+    snapshots: RefCell<VecDeque<Parked>>,
     /// The selected file: the preview, the reader and its list rows all show it.
     current: Option<Rc<Snapshot>>,
-    /// Bytes of text `snapshots` may keep.
+    /// Bytes of text and colours `snapshots` may keep.
     budget: usize,
     pub index: usize,
     pub source: Document,
@@ -95,6 +95,11 @@ pub struct Peek {
 
 /// Text kept for files that aren't selected, across all of them.
 const SNAPSHOT_BUDGET: usize = 64 << 20;
+/// Parked files that keep their preview colours. An unfinished highlighter
+/// waits on its channel, so this also bounds idle highlighting threads.
+const PARKED_COLOURS: usize = 16;
+/// How often list rows of unselected files look for edits.
+const RECHECK: Duration = Duration::from_secs(1);
 
 type Stamp = (SystemTime, u64);
 
@@ -107,6 +112,42 @@ struct Snapshot {
     text: Option<Arc<str>>,
     /// Per location in the group: its line's and its symbol's byte ranges.
     items: Vec<Option<(Range<usize>, Range<usize>)>>,
+}
+
+/// A file that was shown and isn't selected.
+struct Parked {
+    snapshot: Rc<Snapshot>,
+    /// The preview's colours, when the file was selected before.
+    syntax: Option<Syntax>,
+    /// When `snapshot.stamp` was last compared with the file.
+    checked: Instant,
+    /// Bytes charged against the budget.
+    size: usize,
+}
+
+impl Parked {
+    fn new(snapshot: Rc<Snapshot>, syntax: Option<Syntax>) -> Self {
+        let mut parked = Self {
+            snapshot,
+            syntax,
+            checked: Instant::now(),
+            size: 0,
+        };
+        parked.measure();
+        parked
+    }
+    /// The text plus, for kept colours, the token lists received so far.
+    fn measure(&mut self) {
+        let text = self.snapshot.text.as_deref().unwrap_or_default();
+        let colours = self.syntax.as_ref().map_or(0, |syntax| {
+            (0..text.split_inclusive('\n').count())
+                .map(|row| syntax.tokens(row))
+                .filter(|tokens| !tokens.is_empty())
+                .map(|tokens| size_of::<Vec<crate::highlight::Token>>() + size_of_val(tokens))
+                .sum()
+        });
+        self.size = text.len() + colours;
+    }
 }
 
 /// A location's source line and its symbol's byte range within that line.
@@ -224,10 +265,6 @@ impl Snapshot {
             items: found,
         }
     }
-
-    fn size(&self) -> usize {
-        self.text.as_ref().map_or(0, |t| t.len())
-    }
 }
 
 impl Peek {
@@ -264,49 +301,93 @@ impl Peek {
     pub fn select(&mut self, index: usize) {
         let index = index.min(self.items.len() - 1);
         let group = self.group_of(index);
-        if self.current.as_ref().is_none_or(|c| c.group != group) {
-            // Moving to another file rereads it if it changed since it was shown.
-            let snapshot = self.snapshot(group, true);
-            let text = snapshot.text.clone();
-            if let Some(previous) = self.current.replace(snapshot) {
-                self.park(previous);
-            }
-            self.syntax = match &text {
-                Some(text) => {
-                    Syntax::start(&self.items[index].path.to_string_lossy(), text.clone())
+        // An unreadable file is retried on every selection: it may be back.
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|c| c.group != group || c.text.is_none())
+        {
+            let items = &self.items[self.groups[group].clone()];
+            let path = &items[0].path;
+            // Moving to another file rereads it if it changed since it was
+            // shown, else reuses its colours too.
+            let (snapshot, syntax) = match self.unpark(group) {
+                Some(parked)
+                    if parked.snapshot.text.is_some() && parked.snapshot.stamp == stamp(path) =>
+                {
+                    (parked.snapshot, parked.syntax)
                 }
-                None => Syntax::default(),
+                _ => (Rc::new(Snapshot::load(group, items)), None),
             };
-            self.source = Document::new(text);
+            let syntax = syntax.unwrap_or_else(|| match &snapshot.text {
+                Some(text) => Syntax::start(&path.to_string_lossy(), text.clone()),
+                None => Syntax::default(),
+            });
+            let syntax = std::mem::replace(&mut self.syntax, syntax);
+            self.source = Document::new(snapshot.text.clone());
+            if let Some(previous) = self.current.replace(snapshot)
+                && previous.group != group
+            {
+                let syntax = previous.text.is_some().then_some(syntax);
+                self.park(Parked::new(previous, syntax));
+            }
         }
         self.index = index;
         let item = &self.items[index];
         self.source.jump(item.line, item.column);
     }
-    /// The snapshot of `group`: the cached one, unless `fresh` finds its file changed.
-    fn snapshot(&self, group: usize, fresh: bool) -> Rc<Snapshot> {
+    /// Takes `group` out of the cache: the selected file isn't parked.
+    fn unpark(&self, group: usize) -> Option<Parked> {
+        let mut cache = self.snapshots.borrow_mut();
+        let i = cache.iter().position(|p| p.snapshot.group == group)?;
+        cache.remove(i)
+    }
+    /// The snapshot of unselected `group` for its list rows: the cached one,
+    /// rechecked against the file at most every `RECHECK`.
+    fn listed(&self, group: usize) -> Rc<Snapshot> {
         let items = &self.items[self.groups[group].clone()];
         let mut cache = self.snapshots.borrow_mut();
-        if let Some(i) = cache.iter().position(|s| s.group == group) {
-            let cached = cache.remove(i).unwrap();
-            if !fresh || cached.stamp == stamp(&items[0].path) {
-                cache.push_back(Rc::clone(&cached));
-                return cached;
+        if let Some(i) = cache.iter().position(|p| p.snapshot.group == group) {
+            let now = Instant::now();
+            let entry = &mut cache[i];
+            let fresh = now.duration_since(entry.checked) < RECHECK || {
+                entry.checked = now;
+                entry.snapshot.stamp == stamp(&items[0].path)
+            };
+            if fresh {
+                let snapshot = Rc::clone(&entry.snapshot);
+                if i + 1 != cache.len() {
+                    let entry = cache.remove(i).unwrap();
+                    cache.push_back(entry);
+                }
+                return snapshot;
             }
+            // Changed: its colours are stale too.
+            cache.remove(i);
         }
-        Rc::new(Snapshot::load(group, items))
+        drop(cache);
+        let snapshot = Rc::new(Snapshot::load(group, items));
+        self.park(Parked::new(Rc::clone(&snapshot), None));
+        snapshot
     }
-    /// Keeps a snapshot for later, within the byte budget.
-    fn park(&self, snapshot: Rc<Snapshot>) {
+    /// Keeps a file for later, within the byte budget.
+    fn park(&self, parked: Parked) {
         let mut cache = self.snapshots.borrow_mut();
-        if cache.back().is_some_and(|s| Rc::ptr_eq(s, &snapshot)) {
-            return;
+        cache.retain(|p| p.snapshot.group != parked.snapshot.group);
+        cache.push_back(parked);
+        // Only the most recent files keep their colours.
+        for entry in cache
+            .iter_mut()
+            .rev()
+            .filter(|p| p.syntax.is_some())
+            .skip(PARKED_COLOURS)
+        {
+            entry.syntax = None;
+            entry.measure();
         }
-        cache.retain(|s| s.group != snapshot.group);
-        cache.push_back(snapshot);
-        let mut total: usize = cache.iter().map(|s| s.size()).sum();
+        let mut total: usize = cache.iter().map(|p| p.size).sum();
         while total > self.budget && cache.len() > 1 {
-            total -= cache.pop_front().unwrap().size();
+            total -= cache.pop_front().unwrap().size;
         }
     }
     /// The group holding item `index`.
@@ -331,14 +412,9 @@ impl Peek {
     /// file's rows use the preview's own snapshot.
     pub fn reference(&self, index: usize) -> Option<Reference> {
         let group = self.group_of(index);
-        let snapshot = if let Some(current) = &self.current
-            && current.group == group
-        {
-            Rc::clone(current)
-        } else {
-            let snapshot = self.snapshot(group, false);
-            self.park(Rc::clone(&snapshot));
-            snapshot
+        let snapshot = match &self.current {
+            Some(current) if current.group == group => Rc::clone(current),
+            _ => self.listed(group),
         };
         let (line, symbol) = snapshot
             .items
@@ -515,8 +591,13 @@ mod tests {
         for i in 1..4 {
             assert!(p.reference(i).is_some());
         }
-        let cached =
-            |p: &Peek| -> Vec<usize> { p.snapshots.borrow().iter().map(|s| s.group).collect() };
+        let cached = |p: &Peek| -> Vec<usize> {
+            p.snapshots
+                .borrow()
+                .iter()
+                .map(|s| s.snapshot.group)
+                .collect()
+        };
         assert_eq!(cached(&p), [2, 3]);
 
         // File 0 changes while another file is selected; returning to it
@@ -526,6 +607,125 @@ mod tests {
         p.select(0);
         assert_eq!(p.reference(0).unwrap().line(), "new 0");
         assert_eq!(p.source.line(0), "new 0");
+    }
+
+    /// A peek at line 1 of each file `0{extension}`, `1{extension}`, ….
+    fn peek_files(dir: &Path, extension: &str, texts: &[&[u8]]) -> Peek {
+        let items = texts
+            .iter()
+            .enumerate()
+            .map(|(n, text)| {
+                let path = dir.join(format!("{n}{extension}"));
+                std::fs::write(&path, text).unwrap();
+                Location {
+                    path,
+                    line: 0,
+                    column: 0,
+                    end: None,
+                }
+            })
+            .collect();
+        Peek::new(Request::Lookup(Lookup::References), 1, items, dir.into())
+    }
+
+    #[test]
+    fn unreadable_files_are_retried_when_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        // Two locations in a file that is missing when the results arrive.
+        let path = dir.path().join("generated.rs");
+        let items = (0..2)
+            .map(|line| Location {
+                path: path.clone(),
+                line,
+                column: 0,
+                end: None,
+            })
+            .collect();
+        let mut p = Peek::new(
+            Request::Lookup(Lookup::References),
+            1,
+            items,
+            dir.path().into(),
+        );
+        assert!(!p.source.present);
+        std::fs::write(&path, "a\nb\n").unwrap();
+        p.select(1);
+        assert_eq!(p.source.line(1), "b");
+        assert_eq!(p.reference(0).unwrap().line(), "a");
+
+        // A cached unreadable file whose stamp is unchanged once it's readable.
+        let mut p = peek_files(dir.path(), "", &[b"a\n".as_slice(), &[0xff, b'\n']]);
+        assert!(p.reference(1).is_none());
+        let modified = std::fs::metadata(&p.items[1].path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::fs::write(&p.items[1].path, "b\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p.items[1].path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        p.select(1);
+        assert_eq!(p.source.line(0), "b");
+    }
+
+    #[test]
+    fn the_selected_file_is_not_charged_against_parked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = peek_files(dir.path(), "", &[b"f\n".as_slice(); 3]);
+        // Room for two unselected files.
+        p.budget = 4;
+        let b = p.reference(1).unwrap();
+        p.reference(2).unwrap();
+        p.select(2);
+        // File 2 left the cache when selected; parking file 0 keeps file 1.
+        let groups: Vec<_> = p
+            .snapshots
+            .borrow()
+            .iter()
+            .map(|s| s.snapshot.group)
+            .collect();
+        assert_eq!(groups, [1, 0]);
+        assert!(Rc::ptr_eq(&b.snapshot, &p.reference(1).unwrap().snapshot));
+    }
+
+    #[test]
+    fn unselected_rows_follow_edits_after_a_recheck_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = peek_files(dir.path(), "", &[b"a\n".as_slice(), b"old\n"]);
+        assert_eq!(p.reference(1).unwrap().line(), "old");
+        std::fs::write(&p.items[1].path, "newer\n").unwrap();
+        // Within the interval rows don't stat the file.
+        assert_eq!(p.reference(1).unwrap().line(), "old");
+        p.snapshots.borrow_mut()[0].checked -= RECHECK;
+        assert_eq!(p.reference(1).unwrap().line(), "newer");
+    }
+
+    #[test]
+    fn returning_to_a_file_reuses_its_colours() {
+        let dir = tempfile::tempdir().unwrap();
+        let texts = [b"fn a() {}\n".as_slice(), b"fn b() {}\n"];
+        let mut p = peek_files(dir.path(), ".rs", &texts);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p.syntax.tokens(0).is_empty() && Instant::now() < deadline {
+            p.syntax.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let colours = p.syntax.tokens(0).len();
+        assert!(colours > 0);
+        p.select(1);
+        p.select(0);
+        // Coloured at once, without restarting the highlighter.
+        assert_eq!(p.syntax.tokens(0).len(), colours);
+
+        // Colours are dropped with a changed file.
+        p.select(1);
+        std::fs::write(&p.items[0].path, "fn changed() {}\n").unwrap();
+        p.select(0);
+        assert_eq!(p.source.line(0), "fn changed() {}");
+        assert!(p.syntax.tokens(0).is_empty());
     }
 
     #[test]

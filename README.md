@@ -72,7 +72,7 @@ These are the defaults; see [Configuration](#configuration) to change them. `Esc
 | `3` / `4` / `5` | Compare a branch to `HEAD` / review a commit / review a stash |
 | `/` | Find a changed file |
 | `r` | Refresh |
-| `Enter` | Open the selected file in a tab, or return to the tab left with `Esc` |
+| `Enter` | Open the highlighted file in a tab, or return to the tab left with `Esc` while the list still highlights the same file |
 | `Ctrl+P` | Open a repository file from either side, including unchanged files |
 | `Ctrl+E` | Browse open tabs across comparisons |
 | `{` / `}` | Previous / next tab in this comparison |
@@ -126,7 +126,7 @@ Commit pairs stay pinned to their object IDs. Worktree and staged tabs follow li
 
 Lookup jumps stay on the originating revision. Previous and Current results for a renamed file open the same tab on different sides. In the diff, removed lines use Previous; added and context lines use Current. Unchanged files still have both language-server contexts. External files, such as dependency sources, open read-only and can't be staged; lookups there use that side's language server for the same language. So do ignored files inside the repository, such as `node_modules` or `.venv` sources.
 
-Language servers stay running while you move between files of the same language, project and tools, so following references doesn't restart them. Reading another file in a lookup popup reuses them too. The servers of the two comparisons you left most recently stay warm for a return; worktree and staged ones restart if the index changed meanwhile.
+Language servers stay running while you move between files of the same language, project and tools, so following references doesn't restart them. Reading another file in a lookup popup reuses them too. The servers of the two comparisons you left most recently stay warm for a return, up to six server processes in all; worktree and staged ones restart if the index (or, for staged, HEAD) changed since they started. Staging restarts only the side read from the index.
 
 Symbols start in File order (line, then column). Name sorts alphabetically. Type groups classes, structs, interfaces and enums first, then functions, constructors, methods, operators and local functions. Each group follows file order. The symbol order and branch filter are remembered independently until you quit.
 

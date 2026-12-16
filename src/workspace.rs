@@ -4,7 +4,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tempfile::TempDir;
 
@@ -12,6 +15,8 @@ use tempfile::TempDir;
 // directory alive for the entire lifetime of the language server.
 #[derive(Clone)]
 pub struct Workspace {
+    /// Unique per `pair` call and side; clones share it.
+    id: u64,
     repo: PathBuf,
     source: Source,
     snapshot: Arc<OnceLock<Snapshot>>,
@@ -121,7 +126,13 @@ impl Workspace {
     pub fn checkout(&self) -> &Path {
         &self.repo
     }
+    /// Identifies this workspace among all created by `pair`: a server
+    /// started in it serves no other one.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
     pub fn pair(repo: &Repo, mode: &Mode) -> [Self; 2] {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         use Source::*;
         let sources = match mode {
             Mode::Working => [Index, Disk],
@@ -130,6 +141,7 @@ impl Workspace {
             Mode::Between(a, b) => [Tree(a.clone()), Tree(b.clone())],
         };
         sources.map(|source| Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             repo: repo.root.clone(),
             source,
             snapshot: Arc::default(),

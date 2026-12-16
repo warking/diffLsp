@@ -145,9 +145,9 @@ struct Served {
     /// The revision root.
     repo: PathBuf,
     project: Project,
-    /// The checkout bin directories the server was discovered in; None for a
-    /// custom command.
-    bins: Option<Vec<PathBuf>>,
+    /// The checkout tool directories the server was discovered in (see
+    /// `Language::tools`); None for a custom command.
+    tools: Option<Vec<PathBuf>>,
 }
 
 impl Mailbox {
@@ -223,6 +223,8 @@ pub struct Client {
     language: &'static str,
     /// Where tools were discovered (see `Workspace::checkout`).
     checkout: PathBuf,
+    /// The workspace the server was started in (see `Workspace::id`).
+    workspace: u64,
 }
 
 impl Client {
@@ -247,6 +249,7 @@ impl Client {
         let custom = config.server.clone();
         let timeout = config.timeout;
         let checkout = workspace.checkout().to_path_buf();
+        let id = workspace.id();
         let mut state = Mailbox::default();
         state.switch(path.clone(), text);
         let mailbox = Arc::new(Mutex::new(state));
@@ -256,7 +259,7 @@ impl Client {
         let worker = thread::Builder::new().name("lsp".into()).spawn(move || {
             let run = || -> Result<()> {
                 let stopped = || shared.lock().unwrap().stop;
-                let (candidates, bins) = lang.discover(workspace.checkout(), &path, custom)?;
+                let (candidates, tools) = lang.discover(workspace.checkout(), &path, custom)?;
                 if stopped() {
                     return Ok(());
                 }
@@ -271,7 +274,7 @@ impl Client {
                 shared.lock().unwrap().served = Some(Served {
                     repo: repo.clone(),
                     project,
-                    bins,
+                    tools,
                 });
                 let protocol = match backend {
                     Backend::TsServer => Protocol::TsServer,
@@ -295,7 +298,13 @@ impl Client {
             reaper: Arc::clone(reaper),
             language,
             checkout,
+            workspace: id,
         })
+    }
+
+    /// Whether the server was started in `workspace`; it serves no other one.
+    pub fn belongs(&self, workspace: &Workspace) -> bool {
+        self.workspace == workspace.id()
     }
 
     /// Whether `path` may be opened in this server: a document in the same
@@ -313,7 +322,7 @@ impl Client {
         let Some(Served {
             repo,
             project,
-            bins,
+            tools,
         }) = &state.served
         else {
             return false;
@@ -322,9 +331,9 @@ impl Client {
             && (path.is_absolute()
                 || (inside(path)
                     && lang.project(project.program, repo, path) == *project
-                    && bins
+                    && tools
                         .as_ref()
-                        .is_none_or(|bins| *bins == discovery::bins(&self.checkout, path))))
+                        .is_none_or(|tools| *tools == lang.tools(&self.checkout, path))))
     }
 
     /// Opens `path` (relative to the workspace, or absolute) in place of the
@@ -419,21 +428,24 @@ impl Client {
             reaper: Arc::default(),
             language: "",
             checkout: PathBuf::new(),
+            workspace: 0,
         }
     }
 
-    /// An idle client whose default server was chosen for `path` in `repo`,
-    /// which is also the checkout.
-    pub(crate) fn serving(repo: &Path, path: &str) -> Self {
+    /// An idle client of `workspace` whose default server was chosen for
+    /// `path` in its checkout.
+    pub(crate) fn serving(workspace: &Workspace, path: &str) -> Self {
+        let repo = workspace.checkout();
         let path = Path::new(path);
         let lang = discovery::language(path).unwrap();
         let mut client = Self::idle();
         client.language = lang.id;
         client.checkout = repo.into();
+        client.workspace = workspace.id();
         client.mailbox.lock().unwrap().served = Some(Served {
             repo: repo.into(),
             project: lang.project(lang.default_program(), repo, path),
-            bins: Some(discovery::bins(repo, path)),
+            tools: Some(lang.tools(repo, path)),
         });
         client
     }
@@ -461,9 +473,12 @@ struct Pending {
 
 /// How the worker talks about the open document once the server is ready.
 enum Dialect {
-    /// `references`: highlights are answered by textDocument/references.
+    /// `references`: highlights of this document are answered by
+    /// textDocument/references; `initial`: what initialization decided for
+    /// every document.
     Lsp {
         uri: String,
+        initial: bool,
         references: bool,
     },
     TsServer {
@@ -487,10 +502,15 @@ impl Dialect {
         }
         let uri = file_uri(&file)?;
         server.send(protocol::did_open(&uri, language, text))?;
-        Ok(Self::Lsp { uri, references })
+        Ok(Self::Lsp {
+            uri,
+            initial: references,
+            references,
+        })
     }
 
     /// Closes the document and opens `file`; `seq` is the next free wire ID.
+    /// A highlight fallback of the closed document does not carry over.
     fn switch(
         &mut self,
         server: &Server,
@@ -500,11 +520,16 @@ impl Dialect {
         seq: &mut u64,
     ) -> Result<()> {
         match self {
-            Self::Lsp { uri, .. } => {
+            Self::Lsp {
+                uri,
+                initial,
+                references,
+            } => {
                 let next = file_uri(&file)?;
                 server.send(protocol::did_close(uri))?;
                 server.send(protocol::did_open(&next, language, text))?;
                 *uri = next;
+                *references = *initial;
             }
             Self::TsServer { file: current } => {
                 server.send(tsserver::close(*seq, current))?;
@@ -518,7 +543,9 @@ impl Dialect {
 
     fn query(&self, id: u64, query: Query) -> Value {
         match self {
-            Self::Lsp { uri, references } => protocol::query(id, query, uri, *references),
+            Self::Lsp {
+                uri, references, ..
+            } => protocol::query(id, query, uri, *references),
             Self::TsServer { file } => tsserver::query(id, query, file),
         }
     }
@@ -542,7 +569,9 @@ impl Dialect {
     /// None when the request must be reissued (with a fresh wire ID) as references.
     fn reply(&mut self, request: Request, message: &Value) -> Option<Reply> {
         match self {
-            Self::Lsp { uri, references } => {
+            Self::Lsp {
+                uri, references, ..
+            } => {
                 let reply = protocol::reply(request, message, uri, *references);
                 *references |= reply.is_none();
                 reply
@@ -676,6 +705,179 @@ fn run_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::{Mode, Repo};
+    use std::time::Duration;
+
+    /// A workspace whose checkout is `repo`.
+    fn workspace(repo: &Path) -> Workspace {
+        let [_, current] = Workspace::pair(&Repo::from_root(repo.into()), &Mode::Working);
+        current
+    }
+
+    /// A scripted language server, run in the project root. It logs each
+    /// message as `method file-name` to `wire.log` there and answers:
+    /// documentHighlight in `a.rs` never (until asked in `b.rs`, which first
+    /// answers it on line 9, then on line 0); in `c.rs` as unsupported;
+    /// references on line 5. None when python3 is unavailable.
+    #[cfg(unix)]
+    fn scripted(root: &Path) -> Option<Lsp> {
+        use std::os::unix::fs::PermissionsExt;
+        let python = std::process::Command::new("python3")
+            .arg("--version")
+            .output();
+        if !python.is_ok_and(|output| output.status.success()) {
+            eprintln!("skipped: python3 is unavailable");
+            return None;
+        }
+        let script = root.join("server");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import sys, json
+stdin = sys.stdin.buffer
+def send(msg):
+    out = json.dumps(dict(msg, jsonrpc='2.0')).encode()
+    sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n' % len(out) + out)
+    sys.stdout.buffer.flush()
+def hits(line, uri=None):
+    hit = {'range': {'start': {'line': line, 'character': 0}, 'end': {'line': line, 'character': 1}}}
+    if uri: hit['uri'] = uri
+    return [hit]
+held = None
+while True:
+    head = stdin.readline()
+    if not head: break
+    size = int(head.split(b':')[1]); stdin.readline()
+    msg = json.loads(stdin.read(size))
+    method = msg.get('method')
+    uri = ((msg.get('params') or {}).get('textDocument') or {}).get('uri', '')
+    name = uri.rsplit('/', 1)[-1]
+    with open('wire.log', 'a') as log: print(method, name, file=log)
+    if 'id' not in msg: continue
+    reply = {'id': msg['id'], 'result': None}
+    if method == 'initialize':
+        reply['result'] = {'capabilities': {'documentHighlightProvider': True, 'referencesProvider': True}}
+    elif method == 'textDocument/documentHighlight' and name == 'a.rs':
+        held = msg['id']
+        continue
+    elif method == 'textDocument/documentHighlight' and name == 'b.rs':
+        if held is not None:
+            send({'id': held, 'result': hits(9)})
+            held = None
+        reply['result'] = hits(0)
+    elif method == 'textDocument/documentHighlight':
+        reply = {'id': msg['id'], 'error': {'code': -32601, 'message': 'Method not found'}}
+    elif method == 'textDocument/references':
+        reply['result'] = hits(5, uri)
+    send(reply)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Some(Lsp {
+            server: Some((script.as_os_str().into(), "test")),
+            ..Lsp::default()
+        })
+    }
+
+    /// Waits for the next reply of a running server.
+    fn receive(client: &Client) -> Reply {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(reply) = client.poll() {
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "the server never replied");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The messages the scripted server received so far, once `line` is among them.
+    fn wire_until(root: &Path, line: &str) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = std::fs::read_to_string(root.join("wire.log")).unwrap_or_default();
+            let lines: Vec<String> = log.lines().map(str::to_owned).collect();
+            if lines.iter().any(|l| l == line) {
+                return lines;
+            }
+            assert!(Instant::now() < deadline, "server never got {line:?}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Whether `expected` occur in `lines` in this order.
+    fn in_order(lines: &[String], expected: &[&str]) -> bool {
+        let mut rest = lines.iter();
+        expected.iter().all(|e| rest.any(|l| l == e))
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn switched_server_queries_the_new_document_and_ignores_late_replies_about_the_old() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let Some(lsp) = scripted(&root) else {
+            return;
+        };
+        let reaper = Arc::default();
+        let client =
+            Client::start(workspace(&root), "a.rs", "fn a() {}".into(), &reaper, &lsp).unwrap();
+        client.highlight(1, 0, 3);
+        wire_until(&root, "textDocument/documentHighlight a.rs");
+        assert!(client.accepts(Path::new("b.rs")));
+        client.open(Path::new("b.rs"), "fn b() {}".into());
+        client.highlight(2, 0, 3);
+        // The held reply about a.rs (line 9) arrives first and is dropped.
+        let Reply::Highlights(2, Ok(hits)) = receive(&client) else {
+            panic!("no highlights for b.rs")
+        };
+        assert_eq!(hits.iter().map(|h| h.start).collect::<Vec<_>>(), [(0, 0)]);
+        let wire = wire_until(&root, "textDocument/documentHighlight b.rs");
+        assert!(
+            in_order(
+                &wire,
+                &[
+                    "initialize ",
+                    "initialized ",
+                    "textDocument/didOpen a.rs",
+                    "textDocument/documentHighlight a.rs",
+                    "$/cancelRequest ",
+                    "textDocument/didClose a.rs",
+                    "textDocument/didOpen b.rs",
+                    "textDocument/documentHighlight b.rs",
+                ]
+            ),
+            "{wire:#?}"
+        );
+        assert!(client.poll().is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn highlight_fallback_to_references_ends_with_the_document() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let Some(lsp) = scripted(&root) else {
+            return;
+        };
+        let reaper = Arc::default();
+        let client =
+            Client::start(workspace(&root), "c.rs", "fn c() {}".into(), &reaper, &lsp).unwrap();
+        client.highlight(1, 0, 3);
+        let Reply::Highlights(1, Ok(hits)) = receive(&client) else {
+            panic!("no fallback highlights for c.rs")
+        };
+        assert_eq!(hits.iter().map(|h| h.start).collect::<Vec<_>>(), [(5, 0)]);
+        client.open(Path::new("b.rs"), "fn b() {}".into());
+        client.highlight(2, 0, 3);
+        let Reply::Highlights(2, Ok(hits)) = receive(&client) else {
+            panic!("no highlights for b.rs")
+        };
+        assert_eq!(hits.iter().map(|h| h.start).collect::<Vec<_>>(), [(0, 0)]);
+        let wire = wire_until(&root, "textDocument/documentHighlight b.rs");
+        assert!(!wire.iter().any(|l| l == "textDocument/references b.rs"));
+    }
 
     #[test]
     fn lookup_replaces_symbols_and_preserves_highlights_on_failure() {
@@ -745,6 +947,7 @@ mod tests {
             reaper: Arc::clone(&reaper),
             language: "",
             checkout: PathBuf::new(),
+            workspace: 0,
         };
         let mailbox = Arc::clone(&client.mailbox);
         // Joining here would deadlock: the worker waits for `release`.
@@ -797,7 +1000,8 @@ mod tests {
         let repo = tmp.path();
         std::fs::create_dir(repo.join("tool")).unwrap();
         std::fs::write(repo.join("tool/Cargo.toml"), "").unwrap();
-        let client = Client::serving(repo, "src/main.rs");
+        let workspace = workspace(repo);
+        let client = Client::serving(&workspace, "src/main.rs");
         assert!(client.accepts(Path::new("src/lib.rs")));
         assert!(client.accepts(Path::new("/elsewhere/lib.rs")));
         // Another language, or the same one in a nested project.
@@ -808,7 +1012,7 @@ mod tests {
         client.mailbox.lock().unwrap().failure = Some("crashed".into());
         assert!(!client.accepts(Path::new("src/lib.rs")));
         // Before the worker has chosen a server.
-        let starting = Client::serving(repo, "src/main.rs");
+        let starting = Client::serving(&workspace, "src/main.rs");
         starting.mailbox.lock().unwrap().served = None;
         assert!(!starting.accepts(Path::new("/elsewhere/lib.rs")));
     }
@@ -820,17 +1024,58 @@ mod tests {
         for dir in [".venv/bin", "pkg/.venv/bin", "lib"] {
             std::fs::create_dir_all(repo.join(dir)).unwrap();
         }
-        let client = Client::serving(repo, "main.py");
+        let workspace = workspace(repo);
+        let client = Client::serving(&workspace, "main.py");
         assert!(client.accepts(Path::new("lib/util.py")));
         // A nested virtual environment may provide another server.
         assert!(!client.accepts(Path::new("pkg/mod.py")));
         assert!(!client.accepts(Path::new("pkg/sub/mod.py")));
-        let nested = Client::serving(repo, "pkg/mod.py");
+        let nested = Client::serving(&workspace, "pkg/mod.py");
         assert!(nested.accepts(Path::new("pkg/sub/mod.py")));
         assert!(!nested.accepts(Path::new("main.py")));
         // A custom command serves every document of the project.
-        client.mailbox.lock().unwrap().served.as_mut().unwrap().bins = None;
+        client
+            .mailbox
+            .lock()
+            .unwrap()
+            .served
+            .as_mut()
+            .unwrap()
+            .tools = None;
         assert!(client.accepts(Path::new("pkg/mod.py")));
+    }
+
+    #[test]
+    fn a_nested_typescript_sdk_without_bin_directory_needs_another_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        for dir in ["lib", "pkg/node_modules/typescript/lib", "pkg/sub"] {
+            std::fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        let workspace = workspace(repo);
+        let client = Client::serving(&workspace, "main.ts");
+        assert!(client.accepts(Path::new("lib/util.ts")));
+        assert!(!client.accepts(Path::new("pkg/app.ts")));
+        assert!(!client.accepts(Path::new("pkg/sub/app.ts")));
+        let nested = Client::serving(&workspace, "pkg/app.ts");
+        assert!(nested.accepts(Path::new("pkg/sub/app.ts")));
+        assert!(!nested.accepts(Path::new("main.ts")));
+        // Only JavaScript servers come from the SDK.
+        let python = Client::serving(&workspace, "main.py");
+        assert!(python.accepts(Path::new("pkg/mod.py")));
+    }
+
+    #[test]
+    fn clients_belong_only_to_the_workspace_they_started_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Repo::from_root(tmp.path().into());
+        let [old, new] = Workspace::pair(&repo, &Mode::Working);
+        let client = Client::serving(&new, "main.rs");
+        assert!(client.belongs(&new.clone()));
+        assert!(!client.belongs(&old));
+        // The same sources, refreshed: a server of the previous pair is stale.
+        let [_, refreshed] = Workspace::pair(&repo, &Mode::Working);
+        assert!(!client.belongs(&refreshed));
     }
 
     #[test]

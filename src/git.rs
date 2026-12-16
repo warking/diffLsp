@@ -238,6 +238,21 @@ impl File {
         }))
     }
 
+    /// This entry in a newer listing of the same comparison. Two entries can
+    /// share a path (a deletion and a new file), so the side this one has
+    /// content on decides; a status change (deleted, staged) still finds it.
+    pub fn refind(&self, files: &[File]) -> Result<Self> {
+        if self.external_side().is_some() {
+            return Ok(self.clone());
+        }
+        let side = usize::from(self.status != 'D');
+        let found = Self::resolve(files, self.side_path(side), Some(side))?;
+        if found.status != '=' {
+            return Ok(found);
+        }
+        Self::resolve(files, &self.path, None)
+    }
+
     pub fn external_side(&self) -> Option<usize> {
         (self.status == 'E').then_some(usize::from(self.old_path.is_empty()))
     }

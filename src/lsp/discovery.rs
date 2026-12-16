@@ -107,14 +107,20 @@ fn nearest(repo: &Path, relative: &Path, names: &[&str]) -> Option<PathBuf> {
 }
 
 const BIN_DIRS: [&str; 4] = ["node_modules/.bin", ".venv/bin", "vendor/bin", "bin"];
+/// A TypeScript SDK package, found even without `node_modules/.bin`.
+const SDK_DIR: &str = "node_modules/typescript";
+const JS_TOOL_DIRS: [&str; 5] = [BIN_DIRS[0], BIN_DIRS[1], BIN_DIRS[2], BIN_DIRS[3], SDK_DIR];
 
 /// The repository bin directories searched for the tools of `relative`,
-/// nearest first. Only stats: documents with the same directories get the
-/// same tools.
-pub(super) fn bins(checkout: &Path, relative: &Path) -> Vec<PathBuf> {
+/// nearest first.
+fn bins(checkout: &Path, relative: &Path) -> Vec<PathBuf> {
+    existing(checkout, relative, &BIN_DIRS)
+}
+
+fn existing(checkout: &Path, relative: &Path, suffixes: &[&str]) -> Vec<PathBuf> {
     dirs(checkout, relative)
-        .flat_map(|base| BIN_DIRS.map(|suffix| base.join(suffix)))
-        .filter(|bin| bin.is_dir())
+        .flat_map(|base| suffixes.iter().map(move |suffix| base.join(suffix)))
+        .filter(|dir| dir.is_dir())
         .collect()
 }
 
@@ -246,8 +252,20 @@ pub(super) struct Candidates {
 }
 
 impl Language {
-    /// The candidates and the repository bin directories they were searched
-    /// in (see `bins`); None for a custom command, which ignores them.
+    /// The repository directories that provide the tools of `relative`,
+    /// nearest first: bin directories and, for JavaScript, TypeScript SDK
+    /// packages. Only stats: documents with the same directories get the
+    /// same tools.
+    pub fn tools(&self, checkout: &Path, relative: &Path) -> Vec<PathBuf> {
+        if self.commands == JS {
+            existing(checkout, relative, &JS_TOOL_DIRS)
+        } else {
+            bins(checkout, relative)
+        }
+    }
+
+    /// The candidates and the repository directories they were found in
+    /// (see `tools`); None for a custom command, which ignores them.
     pub fn discover(
         &self,
         checkout: &Path,
@@ -270,7 +288,7 @@ impl Language {
         };
         let bins = bins(checkout, relative);
         let candidates = self.find_tools(checkout, &bins, sdk, env::var_os("PATH").as_deref())?;
-        Ok((candidates, Some(bins)))
+        Ok((candidates, Some(self.tools(checkout, relative))))
     }
 
     fn find_tools(

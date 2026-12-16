@@ -20,7 +20,15 @@ fn label(tabs: &[Tab], index: usize) -> &str {
     path
 }
 
-pub(super) fn draw(f: &mut Frame, mut row: Rect, tabs: &[Tab], active: Option<usize>) {
+/// The strip for `tabs`. A `preview` (a file outside the tabs, when no other
+/// row shows its path) replaces the tab names, which would read as current.
+pub(super) fn draw(
+    f: &mut Frame,
+    mut row: Rect,
+    tabs: &[Tab],
+    active: Option<usize>,
+    preview: Option<&str>,
+) {
     let anchor = active.unwrap_or(0);
     let position = match active {
         Some(i) => format!(" {}/{} ", i + 1, tabs.len()),
@@ -30,6 +38,11 @@ pub(super) fn draw(f: &mut Frame, mut row: Rect, tabs: &[Tab], active: Option<us
     let width = (counter.width() as u16).min(row.width);
     row.width -= width;
     f.render_widget(counter, Rect::new(row.right(), row.y, width, 1));
+    if let Some(path) = preview {
+        let name = clip_left(path, row.width as usize).into_owned();
+        f.render_widget(name.fg(palette().accent).bold(), row);
+        return;
+    }
 
     // Only measure neighbours as far as the viewport can reach. Grow the
     // window backwards first, so stepping past the right edge scrolls by one tab.

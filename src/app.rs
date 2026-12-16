@@ -82,7 +82,7 @@ pub enum Modal {
 }
 
 /// Keep history anchored at the selected tip even when browsing older commits.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct ReviewBranch {
     reference: String,
     tip: String,
@@ -110,10 +110,15 @@ pub struct App {
     history: history::History,
     /// Open-file names of the last commit pair.
     paths: Option<(Mode, Vec<String>)>,
+    /// The list's highlighted path when the active tab was left for the list:
+    /// Enter returns to the tab only while the list still highlights it.
+    list_mark: Option<String>,
     /// Watch stamps taken before reading the review about to be shown.
     read_stamps: Option<watch::ReadStamps>,
     /// Language servers of recently left comparisons, oldest first.
     servers: VecDeque<session::Servers>,
+    /// What the shown comparison's server snapshots were taken from.
+    basis: session::Basis,
     /// When a deferred file-list selection should be loaded.
     load_due: Option<Instant>,
     cache: ComparisonCache,
@@ -165,8 +170,10 @@ impl App {
             suspended: Vec::new(),
             history: Default::default(),
             paths: None,
+            list_mark: None,
             read_stamps: None,
             servers: VecDeque::new(),
+            basis: Default::default(),
             load_due: None,
             cache: ComparisonCache::default(),
             watch: None,
@@ -790,7 +797,6 @@ impl App {
                 Action::PrevTab
                     | Action::NextTab
                     | Action::CloseTab
-                    | Action::OpenTabs
                     | Action::HistoryBack
                     | Action::HistoryForward
             )
@@ -802,6 +808,7 @@ impl App {
                 if self.comments.mark.take().is_none() && self.review.mark.take().is_none() {
                     self.save_tab();
                     self.focus = Focus::Files;
+                    self.list_mark = self.files.get(self.index).map(|f| f.path.clone());
                 }
                 if self.active_tab().is_none() {
                     self.search.clear();
@@ -925,7 +932,10 @@ impl App {
                     && self.focus == Focus::Files
                     && self.review.docs.iter().any(|d| d.present)
                 {
-                    self.enter_from_files()?;
+                    match self.active_tab() {
+                        Some(i) => self.restore_tab(i),
+                        None => self.enter_from_files()?,
+                    }
                 }
             }
             Action::GrowPane | Action::ShrinkPane | Action::ResetPanes => {
@@ -1374,6 +1384,41 @@ mod tests {
         assert_eq!(app.tabs().len(), 1, "the comparison's tab returns");
         assert_eq!(app.review_branch(), None);
         assert_eq!(app.picker(Action::Commits)?.commit().unwrap().id, base);
+        Ok(())
+    }
+
+    #[test]
+    fn back_to_a_closed_branch_review_restores_its_branch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q", "-b", "develop"])?;
+        let commit = |text: &str, parent: Option<&str>| -> Result<String> {
+            std::fs::write(dir.path().join("f"), text)?;
+            repo.run(&["add", "f"])?;
+            let tree = repo.run(&["write-tree"])?;
+            let mut args = vec!["commit-tree", tree.trim(), "-m", text];
+            if let Some(parent) = parent {
+                args.extend(["-p", parent]);
+            }
+            Ok(repo.run(&args)?.trim().to_owned())
+        };
+        let base = commit("base\n", None)?;
+        let tip = commit("tip\n", Some(&base))?;
+        repo.run(&["update-ref", "HEAD", &base])?;
+        repo.run(&["reset", "-q", "--hard"])?;
+        repo.run(&["update-ref", "refs/remotes/origin/topic", &tip])?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        app.choose(Choice::Branch("refs/remotes/origin/topic".into()))?;
+        app.open_file(0)?;
+        app.run(Action::Worktree)?;
+        // Close the branch review's only tab from the open-files picker.
+        app.key(KeyEvent::new(Char('e'), Mod::CONTROL))?;
+        app.key(KeyEvent::new(Char('w'), Mod::CONTROL))?;
+        assert!(app.suspended.is_empty());
+        app.traverse(false)?;
+        assert!(matches!(app.mode, Mode::Between(..)));
+        assert_eq!(app.review_branch(), Some("origin/topic"));
+        assert_eq!(app.view, Some(Action::Branches));
         Ok(())
     }
 

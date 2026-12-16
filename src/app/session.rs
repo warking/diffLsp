@@ -14,12 +14,50 @@ pub(super) struct Session {
 
 /// Language servers of comparisons left most recently, kept warm for a return.
 const SUSPENDED_SERVERS: usize = 2;
+/// Server processes kept across the shown and the suspended comparisons.
+const WARM_SERVERS: usize = 6;
 
-/// A comparison's language servers while another comparison is shown. Live
-/// comparisons keep the index stamp their snapshots were taken at.
+/// What a comparison's snapshots were taken from, recorded when its servers
+/// were (re)started: the index (Worktree, Staged) and HEAD (Staged). They
+/// resume only while both are unchanged.
+#[derive(Default)]
+pub(super) struct Basis {
+    index: Option<watch::IndexStamp>,
+    head: Option<String>,
+}
+
+impl Basis {
+    fn now(repo: &Repo, mode: &Mode) -> Self {
+        Self {
+            index: index_side(mode).and_then(|_| watch::IndexStamp::new(repo).ok()),
+            head: matches!(mode, Mode::Staged)
+                .then(|| repo.resolve("HEAD", "commit").ok())
+                .flatten(),
+        }
+    }
+
+    fn valid(&self, repo: &Repo) -> bool {
+        self.index.as_ref().is_none_or(watch::IndexStamp::unchanged)
+            && self
+                .head
+                .as_ref()
+                .is_none_or(|head| repo.resolve("HEAD", "commit").ok().as_ref() == Some(head))
+    }
+}
+
+/// The side whose snapshot is the index: only it goes stale when staging.
+fn index_side(mode: &Mode) -> Option<usize> {
+    match mode {
+        Mode::Working => Some(0),
+        Mode::Staged => Some(1),
+        Mode::Base(_) | Mode::Between(..) => None,
+    }
+}
+
+/// A comparison's language servers while another comparison is shown.
 pub(super) struct Servers {
     mode: Mode,
-    index: Option<watch::IndexStamp>,
+    basis: Basis,
     servers: crate::semantic::Suspended,
 }
 
@@ -115,37 +153,54 @@ impl App {
     /// Parks the current comparison's language servers and resumes the
     /// target's while its snapshots are still valid; else starts afresh.
     fn switch_servers(&mut self, mode: &Mode) {
-        let live = |mode: &Mode| matches!(mode, Mode::Working | Mode::Staged);
         if &self.mode == mode {
             // Refreshing a commit pair can't change its snapshots.
             if !matches!(mode, Mode::Between(..)) || !self.semantic.ready() {
-                self.semantic.reset(&self.repo, mode);
+                self.restart_servers(mode);
             }
             return;
         }
-        let index = live(&self.mode)
-            .then(|| watch::IndexStamp::new(&self.repo).ok())
-            .flatten();
         let outgoing = Servers {
             mode: self.mode.clone(),
-            index,
+            basis: mem::take(&mut self.basis),
             servers: self.semantic.suspend(),
         };
         self.servers.retain(|s| s.mode != outgoing.mode);
-        self.servers.push_back(outgoing);
+        // Without servers, only snapshot copies would be kept: not worth the disk.
+        if outgoing.servers.servers() > 0 {
+            self.servers.push_back(outgoing);
+        }
         let target = self
             .servers
             .iter()
             .position(|s| &s.mode == mode)
             .and_then(|i| self.servers.remove(i));
-        while self.servers.len() > SUSPENDED_SERVERS {
+        match target.filter(|s| s.basis.valid(&self.repo)) {
+            Some(s) => {
+                self.semantic.resume(s.servers);
+                self.basis = s.basis;
+            }
+            None => self.restart_servers(mode),
+        }
+        // Bound processes (and their snapshot copies) across comparisons.
+        let current = self.semantic.servers();
+        while self.servers.len() > SUSPENDED_SERVERS
+            || current
+                + self
+                    .servers
+                    .iter()
+                    .map(|s| s.servers.servers())
+                    .sum::<usize>()
+                > WARM_SERVERS
+                && !self.servers.is_empty()
+        {
             self.servers.pop_front();
         }
-        // Index snapshots are only valid while the index is unchanged.
-        match target.filter(|s| s.index.as_ref().is_none_or(watch::IndexStamp::unchanged)) {
-            Some(s) => self.semantic.resume(s.servers),
-            None => self.semantic.reset(&self.repo, mode),
-        }
+    }
+
+    fn restart_servers(&mut self, mode: &Mode) {
+        self.semantic.reset(&self.repo, mode);
+        self.basis = Basis::now(&self.repo, mode);
     }
 
     pub(super) fn comparison(&mut self, mode: &Mode, file: &File) -> Result<Comparison> {
@@ -167,6 +222,9 @@ impl App {
             && let Some(watch) = &self.watch
         {
             self.read_stamps = Some(watch.before_read(&self.repo, Some(file)));
+        } else if mode != &self.mode && matches!(mode, Mode::Working | Mode::Base(_)) {
+            // The destination's watcher starts after this read: hand it these.
+            self.read_stamps = watch::ReadStamps::now(&self.repo, file).ok();
         }
         let c = self.comparison(mode, file)?;
         if self.loaded.as_ref() == Some(file)
@@ -210,10 +268,19 @@ impl App {
                 .as_mut()
                 .is_some_and(watch::IndexStamp::changed),
         };
-        if changed {
-            self.semantic.reset(&self.repo, &self.mode);
-        } else {
-            self.semantic.close_file();
+        self.semantic.close_file();
+        if changed && let Some(side) = index_side(&self.mode) {
+            // Staging leaves the worktree side's servers warm; a moved HEAD
+            // (Staged's other side) restarts both.
+            if self.basis.head.is_some()
+                && self.repo.resolve("HEAD", "commit").ok() != self.basis.head
+            {
+                let mode = self.mode.clone();
+                self.restart_servers(&mode);
+            } else {
+                self.semantic.reset_side(&self.repo, &self.mode, side);
+                self.basis.index = watch::IndexStamp::new(&self.repo).ok();
+            }
         }
         if fresh
             && let Some(f) = &self.loaded
@@ -257,6 +324,8 @@ impl App {
             && self.group.find(file).is_some()
         {
             self.group.activate(file);
+            // Enter returns to this tab while the list highlights its file.
+            self.list_mark = Some(file.path.clone());
         }
         self.restore_view();
         if focus == Focus::Files {

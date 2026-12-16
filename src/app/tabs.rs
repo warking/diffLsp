@@ -40,6 +40,13 @@ pub(super) struct Group {
     clock: u64,
 }
 
+/// What to open: an entry of a comparison's list, or a path seen on a side.
+pub(super) enum Target<'a> {
+    /// Refound in the target comparison's current list, keeping its side.
+    Entry(File),
+    Path(&'a str, Option<usize>),
+}
+
 /// Where to put the cursor after opening a file.
 #[derive(Clone, Copy)]
 pub(super) struct Jump {
@@ -82,9 +89,13 @@ impl Jump {
 }
 
 impl Group {
+    /// The tab of `file`. A deletion and a new file may share a path; they
+    /// are different tabs.
     pub(super) fn find(&self, file: &File) -> Option<usize> {
         self.tabs.iter().position(|t| {
-            t.file.path == file.path && t.file.external_side() == file.external_side()
+            t.file.path == file.path
+                && t.file.external_side() == file.external_side()
+                && (t.file.status == 'D') == (file.status == 'D')
         })
     }
 
@@ -114,9 +125,7 @@ impl Group {
     // Staging may leave a file unchanged or remove one side.
     pub(super) fn reconcile(&mut self, files: &[File]) {
         for tab in &mut self.tabs {
-            if tab.file.external_side().is_none()
-                && let Ok(file) = File::resolve(files, &tab.file.path, None)
-            {
+            if let Ok(file) = tab.file.refind(files) {
                 tab.file = file;
             }
         }
@@ -240,25 +249,50 @@ impl App {
         self.restore_tab(i);
     }
 
-    /// Enter in the file list: back to the tab left with Esc, else open the selection.
+    /// Enter in the file list: back to the tab left with Esc while the list
+    /// still highlights what it did then, else open the highlighted file.
     pub(super) fn enter_from_files(&mut self) -> Result<()> {
+        let highlighted = self.files.get(self.index).map(|f| &f.path);
         match self.group.active {
-            Some(i) => {
+            Some(i) if self.files.is_empty() || highlighted == self.list_mark.as_ref() => {
+                // Reaching an existing tab through the list is a navigation too.
+                self.commit_left();
                 self.restore_tab(i);
                 Ok(())
             }
-            None if !self.files.is_empty() => self.open_file(self.index),
-            None => Ok(()),
+            _ if !self.files.is_empty() => self.open_file(self.index),
+            _ => Ok(()),
         }
     }
 
+    /// Opens list entry `i`, which stays selected even if it can't be shown
+    /// (whole-file staging then still acts on it).
     pub(super) fn open_file(&mut self, i: usize) -> Result<()> {
-        let path = self.files[i].path.clone();
-        self.recorded(|app| app.open_target(app.mode.clone(), &path, None, None))
+        self.index = i;
+        self.load_due = None;
+        let file = self.files[i].clone();
+        self.recorded(|app| app.open_target(app.mode.clone(), Target::Entry(file), None))
     }
 
+    /// Opens a repository path, resolved in the live comparison's current
+    /// state: the path list may know a file the change list doesn't yet.
     pub(super) fn open_path(&mut self, path: &str) -> Result<()> {
-        self.recorded(|app| app.open_target(app.mode.clone(), path, None, None))
+        self.sync_files()?;
+        self.recorded(|app| app.open_target(app.mode.clone(), Target::Path(path, None), None))
+    }
+
+    /// Relists a live comparison's changes now, without waiting for the watcher.
+    fn sync_files(&mut self) -> Result<()> {
+        if matches!(self.mode, Mode::Between(..)) {
+            return Ok(());
+        }
+        let files = self.repo.files(&self.mode)?;
+        if files != self.files {
+            self.index = self.selection_in(&files);
+            self.files = files;
+            self.group.reconcile(&self.files);
+        }
+        Ok(())
     }
 
     /// Opens `path` as seen on `side` of `mode` in a tab. Everything that can
@@ -266,15 +300,18 @@ impl App {
     pub(super) fn open_target(
         &mut self,
         mode: Mode,
-        path: &str,
-        side: Option<usize>,
+        target: Target<'_>,
         jump: Option<Jump>,
     ) -> Result<()> {
         let files = (self.mode != mode)
             .then(|| self.repo.files(&mode))
             .transpose()?;
         // Always resolve in the current list: a remembered status may be stale.
-        let file = File::resolve(files.as_deref().unwrap_or(&self.files), path, side)?;
+        let list = files.as_deref().unwrap_or(&self.files);
+        let file = match target {
+            Target::Entry(file) => file.refind(list)?,
+            Target::Path(path, side) => File::resolve(list, path, side)?,
+        };
         let reuse = self.mode == mode
             && self.current_file() == Some(&file)
             && self.review.docs.iter().any(|d| d.present);
@@ -329,7 +366,7 @@ impl App {
         self.recorded(|app| {
             if mode != app.mode {
                 let files = app.repo.files(&mode)?;
-                let file = File::resolve(&files, &file.path, file.external_side())?;
+                let file = file.refind(&files)?;
                 app.prepare_comparison(mode, None, files)?;
                 app.group.activate(&file);
             } else {
@@ -359,6 +396,7 @@ impl App {
     }
 
     fn close_tab(&mut self, mode: &Mode, i: usize, action: Action) {
+        self.forget_left(mode);
         if mode == &self.mode {
             if self.group.close(i, action) {
                 self.focus = Focus::Files;
@@ -419,9 +457,9 @@ impl App {
         };
         let (mode, i) = (mode.clone(), *i);
         if action == Action::TabHere {
-            let file = &self.group_for(&mode).tabs[i].file;
-            let (path, side) = (file.path.clone(), file.external_side());
-            let result = self.recorded(|app| app.open_target(app.mode.clone(), &path, side, None));
+            let file = self.group_for(&mode).tabs[i].file.clone();
+            let result =
+                self.recorded(|app| app.open_target(app.mode.clone(), Target::Entry(file), None));
             if result.is_err() {
                 self.modal = Some(Modal::Pick(p));
             }
@@ -432,7 +470,8 @@ impl App {
         if next.items.is_empty() {
             return Ok(());
         }
-        next.paste(&p.query().text);
+        // The exact filter and caret: trimming could widen what the next close hits.
+        next.set_query(p.query().clone());
         let count = next.matching().len();
         next.selected = p.selected.min(count.saturating_sub(1));
         self.modal = Some(Modal::Pick(next));

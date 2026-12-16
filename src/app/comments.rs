@@ -198,7 +198,17 @@ impl App {
         }
         self.comments.items.push(Comment {
             mode: self.mode.clone(),
-            file: self.current_file().unwrap().path.clone(),
+            // The path on the commented side: a later file at the old name of
+            // a rename must not take the comment over.
+            file: {
+                let file = self.current_file().unwrap();
+                match self.focus {
+                    Focus::Old => file.side_path(0),
+                    Focus::New => file.side_path(1),
+                    _ => &file.path,
+                }
+                .to_owned()
+            },
             side: self.focus,
             start,
             end,
@@ -218,12 +228,14 @@ impl App {
     }
     fn show_comment(&mut self, i: usize) -> Result<()> {
         let n = &self.comments.items[i];
-        // Comments name the file by its current path; only external files need a side.
-        let side = std::path::Path::new(&n.file)
-            .is_absolute()
-            .then_some(usize::from(n.side != Focus::Old));
+        // Source comments name the file as seen on their side.
+        let side = match n.side {
+            Focus::Old => Some(0),
+            Focus::New => Some(1),
+            _ => None,
+        };
         let (mode, path) = (n.mode.clone(), n.file.clone());
-        self.open_target(mode, &path, side, None)?;
+        self.open_target(mode, super::tabs::Target::Path(&path, side), None)?;
         self.clear_marks();
         let n = &self.comments.items[i];
         let r = &mut self.review;
