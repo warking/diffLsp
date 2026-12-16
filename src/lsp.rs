@@ -1,10 +1,11 @@
-//! A single immutable document, owned by a single workspace. Only the worker
-//! touches the process; the UI replaces outstanding requests, never waits for I/O.
+//! One server per workspace project, one open document at a time; the UI may
+//! switch it. Only the worker touches the process; the UI replaces outstanding
+//! requests, never waits for I/O.
 mod discovery;
 mod protocol;
 mod transport;
 mod tsserver;
-use discovery::Backend;
+use discovery::{Backend, Project};
 
 use std::{
     path::{Component, Path, PathBuf},
@@ -132,9 +133,21 @@ struct Mailbox {
     ready: [Option<Reply>; SLOTS],
     failure: Option<String>,
     stop: bool,
+    /// The document to open next, relative to the workspace or absolute.
+    document: Option<(PathBuf, Arc<str>)>,
+    /// The revision root and the project the server was chosen for.
+    project: Option<(PathBuf, Project)>,
 }
 
 impl Mailbox {
+    /// Replaces the document; requests and replies about the old one are dropped.
+    fn switch(&mut self, path: PathBuf, text: Arc<str>) {
+        self.generation += 1;
+        self.wanted = [None; SLOTS];
+        self.ready = Default::default();
+        self.document = Some((path, text));
+    }
+
     fn finish(&mut self, request: Request, reply: Reply) {
         let slot = request.query.slot();
         if self.wanted[slot].is_some_and(|r| r.generation == request.generation) {
@@ -178,14 +191,30 @@ impl Drop for Reaper {
     }
 }
 
+fn inside(path: &Path) -> bool {
+    path.components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+fn file_uri(path: &Path) -> Result<String> {
+    Url::from_file_path(path)
+        .ok()
+        .context("Invalid file path")
+        .map(String::from)
+}
+
 pub struct Client {
     mailbox: Arc<Mutex<Mailbox>>,
     wake: SyncSender<Event>,
     worker: Option<JoinHandle<()>>,
     reaper: Arc<Reaper>,
+    /// The language ID of the documents this server reads.
+    language: &'static str,
 }
 
 impl Client {
+    /// Starts a server for `path`, relative to the workspace. Files outside
+    /// it can only be opened in a running server (see `accepts`).
     pub fn start(
         workspace: Workspace,
         path: &str,
@@ -195,15 +224,18 @@ impl Client {
     ) -> Result<Self> {
         ensure!(config.enabled, "Language servers disabled");
         let path = Path::new(path).to_path_buf();
-        ensure!(
-            path.components()
-                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
-            "Expected a path inside the workspace"
-        );
         let lang = discovery::language(&path)?;
+        let language = lang.id;
+        ensure!(
+            !path.is_absolute(),
+            "Open a repository file in this language first"
+        );
+        ensure!(inside(&path), "Expected a path inside the workspace");
         let custom = config.server.clone();
         let timeout = config.timeout;
-        let mailbox = Arc::new(Mutex::new(Mailbox::default()));
+        let mut state = Mailbox::default();
+        state.switch(path.clone(), text);
+        let mailbox = Arc::new(Mutex::new(state));
         let shared = Arc::clone(&mailbox);
         let (wake, events) = mpsc::sync_channel(16);
         let tx = wake.clone();
@@ -218,26 +250,19 @@ impl Client {
                 if stopped() {
                     return Ok(());
                 }
-                let (command, root, backend) = lang.select(candidates, &repo, &path)?;
-                let uri = |path: &Path| {
-                    Url::from_file_path(path)
-                        .ok()
-                        .context("Invalid file path")
-                        .map(String::from)
-                };
-                let document = uri(&repo.join(path))?;
+                let (command, project, backend) = lang.select(candidates, &repo, &path)?;
+                let root = &project.root;
                 let name = root.file_name().unwrap_or(root.as_os_str());
-                let folder = json!({"uri":uri(&root)?, "name":name.to_string_lossy()});
+                let folder = json!({"uri":file_uri(root)?, "name":name.to_string_lossy()});
+                shared.lock().unwrap().project = Some((repo.clone(), project));
                 let protocol = match backend {
-                    Backend::TsServer(_) => Protocol::TsServer,
+                    Backend::TsServer => Protocol::TsServer,
                     _ => Protocol::Lsp {
                         folder: folder.clone(),
                     },
                 };
                 let server = Server::spawn(command, protocol, tx, events, timeout)?;
-                run_server(
-                    &server, &shared, &folder, &document, lang.id, text, &backend,
-                )
+                run_server(&server, &shared, &folder, &repo, lang.id, &backend)
             };
             if let Err(err) = run() {
                 shared.lock().unwrap().failure = Some(format!("{err:#}"));
@@ -250,7 +275,37 @@ impl Client {
             wake,
             worker: Some(worker),
             reaper: Arc::clone(reaper),
+            language,
         })
+    }
+
+    /// Whether `path` may be opened in this server: a document in the same
+    /// language and, inside the workspace, in the same project. A path
+    /// outside it (absolute) only needs the language.
+    pub fn accepts(&self, path: &Path) -> bool {
+        let Ok(lang) = discovery::language(path) else {
+            return false;
+        };
+        if lang.id != self.language {
+            return false;
+        }
+        let state = self.mailbox.lock().unwrap();
+        let Some((repo, project)) = &state.project else {
+            return false;
+        };
+        state.failure.is_none()
+            && (path.is_absolute()
+                || (inside(path) && lang.project(project.program, repo, path) == *project))
+    }
+
+    /// Opens `path` (relative to the workspace, or absolute) in place of the
+    /// current document. Outstanding requests and unread replies are dropped.
+    pub fn open(&self, path: &Path, text: Arc<str>) {
+        self.mailbox
+            .lock()
+            .unwrap()
+            .switch(path.to_path_buf(), text);
+        let _ = self.wake.try_send(Event::Wake);
     }
 
     fn request(&self, id: u64, query: Query) {
@@ -333,7 +388,25 @@ impl Client {
             wake,
             worker: None,
             reaper: Arc::default(),
+            language: "",
         }
+    }
+
+    /// An idle client whose default server was chosen for `path` in `repo`.
+    pub(crate) fn serving(repo: &Path, path: &str) -> Self {
+        let path = Path::new(path);
+        let lang = discovery::language(path).unwrap();
+        let mut client = Self::idle();
+        client.language = lang.id;
+        let project = lang.project(lang.default_program(), repo, path);
+        client.mailbox.lock().unwrap().project = Some((repo.into(), project));
+        client
+    }
+
+    /// The document the worker opens next.
+    pub(crate) fn queued(&self) -> Option<PathBuf> {
+        let state = self.mailbox.lock().unwrap();
+        state.document.as_ref().map(|(path, _)| path.clone())
     }
 
     /// Answers the pending highlight request and returns its ID.
@@ -352,18 +425,62 @@ struct Pending {
 }
 
 /// How the worker talks about the open document once the server is ready.
-enum Dialect<'a> {
+enum Dialect {
     /// `references`: highlights are answered by textDocument/references.
     Lsp {
-        uri: &'a str,
+        uri: String,
         references: bool,
     },
     TsServer {
-        file: &'a Path,
+        file: PathBuf,
     },
 }
 
-impl Dialect<'_> {
+impl Dialect {
+    fn open(
+        server: &Server,
+        references: bool,
+        backend: &Backend,
+        file: PathBuf,
+        language: &str,
+        text: &str,
+    ) -> Result<Self> {
+        if let Backend::TsServer = backend {
+            // Queries use wire IDs from 2 on.
+            server.send(tsserver::open(1, &file, text))?;
+            return Ok(Self::TsServer { file });
+        }
+        let uri = file_uri(&file)?;
+        server.send(protocol::did_open(&uri, language, text))?;
+        Ok(Self::Lsp { uri, references })
+    }
+
+    /// Closes the document and opens `file`; `seq` is the next free wire ID.
+    fn switch(
+        &mut self,
+        server: &Server,
+        file: PathBuf,
+        language: &str,
+        text: &str,
+        seq: &mut u64,
+    ) -> Result<()> {
+        match self {
+            Self::Lsp { uri, .. } => {
+                let next = file_uri(&file)?;
+                server.send(protocol::did_close(uri))?;
+                server.send(protocol::did_open(&next, language, text))?;
+                *uri = next;
+            }
+            Self::TsServer { file: current } => {
+                server.send(tsserver::close(*seq, current))?;
+                server.send(tsserver::open(*seq + 1, &file, text))?;
+                *seq += 2;
+                *current = file;
+            }
+        }
+        Ok(())
+    }
+
     fn query(&self, id: u64, query: Query) -> Value {
         match self {
             Self::Lsp { uri, references } => protocol::query(id, query, uri, *references),
@@ -400,19 +517,16 @@ impl Dialect<'_> {
     }
 }
 
-/// Opens the document; None when the client closed during initialization.
-fn open<'a>(
+/// Whether highlights must use references (never for tsserver, which needs no
+/// handshake); None when the client closed during initialization.
+fn initialize(
     server: &Server,
     mailbox: &Mutex<Mailbox>,
     folder: &Value,
-    uri: &'a str,
-    language: &str,
-    text: &str,
-    backend: &'a Backend,
-) -> Result<Option<Dialect<'a>>> {
-    if let Backend::TsServer(file) = backend {
-        server.send(tsserver::open(file, text))?;
-        return Ok(Some(Dialect::TsServer { file }));
+    backend: &Backend,
+) -> Result<Option<bool>> {
+    if let Backend::TsServer = backend {
+        return Ok(Some(false));
     }
     let mut init = protocol::initialize(folder, matches!(backend, Backend::Deno));
     if let Backend::TypeScript(path) = backend {
@@ -433,35 +547,50 @@ fn open<'a>(
         }
     };
     server.send(protocol::initialized())?;
-    server.send(protocol::did_open(uri, language, text))?;
-    Ok(Some(Dialect::Lsp { uri, references }))
+    Ok(Some(references))
 }
 
+/// Serves documents of `repo` (or absolute paths) until the client closes.
 fn run_server(
     server: &Server,
     mailbox: &Mutex<Mailbox>,
     folder: &Value,
-    uri: &str,
+    repo: &Path,
     language: &str,
-    text: Arc<str>,
     backend: &Backend,
 ) -> Result<()> {
-    let Some(mut dialect) = open(server, mailbox, folder, uri, language, &text, backend)? else {
+    let Some(references) = initialize(server, mailbox, folder, backend)? else {
         return Ok(());
     };
+    // Client::start queued the first document; a later switch replaced it.
+    let (path, text) = mailbox.lock().unwrap().document.take().unwrap();
+    let mut dialect = Dialect::open(
+        server,
+        references,
+        backend,
+        repo.join(path),
+        language,
+        &text,
+    )?;
     drop(text);
     let timeout = server.timeout;
 
     let mut pending: [Option<Pending>; SLOTS] = Default::default();
     let mut next_id = 2;
     loop {
-        let wanted = {
-            let state = mailbox.lock().unwrap();
+        let (wanted, document) = {
+            let mut state = mailbox.lock().unwrap();
             if state.stop {
                 break;
             }
-            state.wanted
+            (state.wanted, state.document.take())
         };
+        if let Some((path, text)) = document {
+            for active in pending.iter_mut().filter_map(Option::take) {
+                dialect.cancel(server, active.wire_id)?;
+            }
+            dialect.switch(server, repo.join(path), language, &text, &mut next_id)?;
+        }
         let mut deadline = Instant::now() + timeout;
         for (active, request) in pending.iter_mut().zip(wanted) {
             let Some(request) = request else {
@@ -515,13 +644,7 @@ mod tests {
 
     #[test]
     fn lookup_replaces_symbols_and_preserves_highlights_on_failure() {
-        let (wake, _events) = mpsc::sync_channel(1);
-        let client = Client {
-            mailbox: Arc::default(),
-            wake,
-            worker: None,
-            reaper: Arc::default(),
-        };
+        let client = Client::idle();
         client.highlight(1, 0, 0);
         client.symbols(2);
         let [Some(highlight), Some(symbols), None] = client.mailbox.lock().unwrap().wanted else {
@@ -541,13 +664,7 @@ mod tests {
 
     #[test]
     fn hover_and_lookup_never_replace_each_other() {
-        let (wake, _events) = mpsc::sync_channel(1);
-        let client = Client {
-            mailbox: Arc::default(),
-            wake,
-            worker: None,
-            reaper: Arc::default(),
-        };
+        let client = Client::idle();
         client.lookup(1, Lookup::Definition, 0, 0);
         client.hover(2, 0, 0);
         let [None, Some(lookup), Some(hover)] = client.mailbox.lock().unwrap().wanted else {
@@ -591,6 +708,7 @@ mod tests {
                 finished.store(true, Ordering::SeqCst);
             })),
             reaper: Arc::clone(&reaper),
+            language: "",
         };
         let mailbox = Arc::clone(&client.mailbox);
         // Joining here would deadlock: the worker waits for `release`.
@@ -610,14 +728,58 @@ mod tests {
     }
 
     #[test]
-    fn cursor_change_discards_queued_and_late_replies_only_for_highlights() {
-        let (wake, _events) = mpsc::sync_channel(1);
-        let client = Client {
-            mailbox: Arc::default(),
-            wake,
-            worker: None,
-            reaper: Arc::default(),
+    fn switching_documents_drops_requests_and_replies_about_the_old_one() {
+        let client = Client::idle();
+        client.highlight(1, 0, 0);
+        client.symbols(2);
+        let [Some(highlight), Some(symbols), None] = client.mailbox.lock().unwrap().wanted else {
+            panic!()
         };
+        client
+            .mailbox
+            .lock()
+            .unwrap()
+            .finish(highlight, Reply::Highlights(1, Ok(vec![])));
+        client.open(Path::new("b.rs"), "fn b() {}".into());
+        assert_eq!(client.queued().as_deref(), Some(Path::new("b.rs")));
+        // The unread highlight reply and the pending symbols are gone.
+        assert!(client.poll().is_none());
+        client.symbols(3);
+        {
+            let mut state = client.mailbox.lock().unwrap();
+            assert!(state.wanted[0].is_none());
+            // A late reply about the old document cannot answer the new request.
+            state.finish(symbols, Reply::Symbols(2, Ok(vec![])));
+            assert!(state.wanted[1].is_some_and(|r| r.id == 3));
+        }
+        assert!(client.poll().is_none());
+    }
+
+    #[test]
+    fn accepts_documents_of_the_same_language_and_project_or_outside_the_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        std::fs::create_dir(repo.join("tool")).unwrap();
+        std::fs::write(repo.join("tool/Cargo.toml"), "").unwrap();
+        let client = Client::serving(repo, "src/main.rs");
+        assert!(client.accepts(Path::new("src/lib.rs")));
+        assert!(client.accepts(Path::new("/elsewhere/lib.rs")));
+        // Another language, or the same one in a nested project.
+        assert!(!client.accepts(Path::new("src/main.go")));
+        assert!(!client.accepts(Path::new("/elsewhere/main.go")));
+        assert!(!client.accepts(Path::new("tool/main.rs")));
+        assert!(!client.accepts(Path::new("../main.rs")));
+        client.mailbox.lock().unwrap().failure = Some("crashed".into());
+        assert!(!client.accepts(Path::new("src/lib.rs")));
+        // Before the worker has chosen a server.
+        let starting = Client::serving(repo, "src/main.rs");
+        starting.mailbox.lock().unwrap().project = None;
+        assert!(!starting.accepts(Path::new("/elsewhere/lib.rs")));
+    }
+
+    #[test]
+    fn cursor_change_discards_queued_and_late_replies_only_for_highlights() {
+        let client = Client::idle();
         client.symbols(3);
         client.highlight(8, 0, 1);
         let [Some(old), Some(symbols), None] = client.mailbox.lock().unwrap().wanted else {

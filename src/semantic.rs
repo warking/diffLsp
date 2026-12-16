@@ -9,18 +9,25 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
+
+/// Warm servers kept per side for files opened later.
+const PARKED: usize = 2;
 
 #[derive(Default)]
 pub struct Semantic {
     pub trust: Option<bool>,
     lsp: Lsp,
     workspaces: Option<[Workspace; 2]>,
-    /// Per side: not started, running, or why it failed to start. A failure is
-    /// kept until the file closes, so it is neither retried nor re-reported.
+    /// Per side, for the open file: no client yet, its client, or why none
+    /// could serve it. A failure is kept until the file closes, so it is
+    /// neither retried nor re-reported.
     clients: [Option<Result<Client, String>>; 2],
+    /// Per side, most recently used first: healthy clients of closed files.
+    parked: [Vec<Client>; 2],
     /// Workers of closed clients; joined when finished, the rest when this drops.
     reaper: Arc<Reaper>,
     next: u64,
@@ -77,24 +84,53 @@ impl Semantic {
             ..Self::default()
         }
     }
+    /// Drops every client: the workspaces change.
     pub fn reset(&mut self, repo: &Repo, mode: &Mode) {
         self.close_file();
+        self.parked = Default::default();
         self.workspaces = Some(Workspace::pair(repo, mode));
     }
+    /// Closes the current document; healthy clients are parked for reuse.
     pub fn close_file(&mut self) {
-        self.clients = [None, None];
+        for (active, parked) in self.clients.iter_mut().zip(&mut self.parked) {
+            if let Some(Ok(client)) = active.take()
+                && !client.failed()
+            {
+                parked.insert(0, client);
+                parked.truncate(PARKED);
+            }
+        }
         self.highlights = Highlights::default();
         self.hover = None;
     }
+    /// The client for `path` on side `s`: a parked one that accepts it, or a
+    /// new one. Paths outside the workspace (absolute) are never started.
     fn client(&mut self, path: &str, doc: &Document, s: usize) -> Result<&Client> {
         ensure!(doc.present, "No source on this side");
-        let workspace = &self.workspaces.as_ref().unwrap()[s];
-        let reaper = &self.reaper;
+        if self.clients[s].is_none() {
+            let parked = &mut self.parked[s];
+            parked.retain(|client| !client.failed());
+            let file = Path::new(path);
+            let client = if let Some(i) = parked.iter().position(|c| c.accepts(file)) {
+                let client = parked.remove(i);
+                client.open(file, doc.text.clone());
+                Ok(client)
+            } else {
+                let workspace = &self.workspaces.as_ref().unwrap()[s];
+                Client::start(
+                    workspace.clone(),
+                    path,
+                    doc.text.clone(),
+                    &self.reaper,
+                    &self.lsp,
+                )
+                .map_err(|e| format!("{e:#}"))
+            };
+            self.clients[s] = Some(client);
+        }
         self.clients[s]
-            .get_or_insert_with(|| {
-                Client::start(workspace.clone(), path, doc.text.clone(), reaper, &self.lsp)
-                    .map_err(|e| format!("{e:#}"))
-            })
+            .as_ref()
+            .unwrap()
             .as_ref()
             .map_err(|reason| anyhow!("{reason}"))
     }
@@ -676,6 +712,52 @@ mod tests {
             hits.occurrence(&mut doc, 1, true).unwrap(),
             Occurrence::Last(1)
         );
+    }
+
+    #[test]
+    fn closed_files_park_warm_clients_for_later_and_outside_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let repo = Repo::from_root(root.into());
+        let mut lsp = Lsp::default();
+        // Every start attempt fails at once: a served file proves reuse.
+        lsp.configure(&"enabled = false".parse().unwrap()).unwrap();
+        let mut state = Semantic {
+            lsp,
+            ..Semantic::default()
+        };
+        state.reset(&repo, &Mode::Working);
+        let doc = Document::new(Some("text".into()));
+        for path in ["main.rs", "main.go", "main.py"] {
+            state.clients[1] = Some(Ok(Client::serving(root, path)));
+            state.close_file();
+        }
+        // Only the two most recently used stay warm.
+        assert!(state.client("lib.rs", &doc, 1).is_err());
+        state.close_file();
+        let client = state.client("/outside/lib.go", &doc, 1).unwrap();
+        assert_eq!(
+            client.queued().as_deref(),
+            Some(Path::new("/outside/lib.go"))
+        );
+        state.close_file();
+        let client = state.client("util.py", &doc, 1).unwrap();
+        assert_eq!(client.queued().as_deref(), Some(Path::new("util.py")));
+        assert!(state.client("util.py", &doc, 0).is_err());
+        state.close_file();
+        assert_eq!(state.parked.each_ref().map(Vec::len), [0, 2]);
+
+        // Outside the workspace, nothing is started without a warm server.
+        state.lsp = Lsp::default();
+        let Err(error) = state.client("/outside/lib.rs", &doc, 1) else {
+            panic!("started a server outside the workspace")
+        };
+        assert_eq!(
+            error.to_string(),
+            "Open a repository file in this language first"
+        );
+        state.reset(&repo, &Mode::Working);
+        assert!(state.parked.iter().all(Vec::is_empty));
     }
 
     #[test]

@@ -269,16 +269,19 @@ pub enum Context {
     CommentEditor,
     Popup,
     Picker,
+    /// The open-files picker: its commands sit on top of picker keys.
     Tabs,
+    /// Definition and reference popups, on top of popup keys.
+    Peek,
 }
 
 impl Context {
     fn overlaps(self, other: Self) -> bool {
+        let pair = |a, b| (self, other) == (a, b) || (self, other) == (b, a);
         self == other
-            || matches!(
-                (self, other),
-                (Self::Comments, Self::Popup) | (Self::Popup, Self::Comments)
-            )
+            || pair(Self::Comments, Self::Popup)
+            || pair(Self::Tabs, Self::Picker)
+            || pair(Self::Peek, Self::Popup)
     }
 }
 
@@ -315,12 +318,13 @@ actions! {
     WorktreeBase "worktree_base" Normal ["B"];
     FindFile "find_file" Normal ["/"];
     OpenFile "open_file" Normal ["ctrl+p"];
-    OpenTabs "open_tabs" Normal ["ctrl+o"];
+    OpenTabs "open_tabs" Normal ["ctrl+e"];
     CloseTab "close_tab" Normal ["ctrl+w"];
     NextTab "next_tab" Normal ["}"];
     PrevTab "prev_tab" Normal ["{"];
-    HistoryBack "history_back" Normal ["alt+left"];
-    HistoryForward "history_forward" Normal ["alt+right"];
+    // Terminals may send Option+arrows as Alt+b/f.
+    HistoryBack "history_back" Normal ["ctrl+o", "alt+left", "alt+b"];
+    HistoryForward "history_forward" Normal ["alt+right", "alt+f"];
     Refresh "refresh" Normal ["r", "R"];
     Commit "commit" Normal ["c"];
     Help "help" Normal ["?"];
@@ -358,7 +362,7 @@ actions! {
     PrevOccurrence "prev_occurrence" Normal ["alt+shift+g"];
     PeekDefinition "peek_definition" Normal ["F11"];
     References "references" Normal ["F12"];
-    OpenLocation "open_location" Normal ["o"];
+    OpenLocation "open_location" Peek ["o"];
     Stage "stage" Normal ["space"];
     Select "select" Normal ["v"];
     Comment "comment" Normal ["a"];
@@ -381,11 +385,10 @@ actions! {
     PickerPageDown "picker_page_down" Picker ["pagedown"];
     PickerFirst "picker_first" Picker ["home"];
     PickerLast "picker_last" Picker ["end"];
-    TabFilter "tab_filter" Tabs ["/"];
-    TabHere "tab_here" Tabs ["o"];
-    TabClose "tab_close" Tabs ["x"];
-    TabCloseOthers "tab_close_others" Tabs ["X"];
-    TabCloseGroup "tab_close_group" Tabs ["D"];
+    TabHere "tab_here" Tabs ["ctrl+t"];
+    TabClose "tab_close" Tabs ["ctrl+w"];
+    TabCloseOthers "tab_close_others" Tabs ["ctrl+k"];
+    TabCloseGroup "tab_close_group" Tabs ["ctrl+x"];
 }
 
 /// A normalized key: `Char` never carries SHIFT (it is folded into the
@@ -504,13 +507,21 @@ impl Key {
     }
 
     fn conflicts_with_input(self, action: Action) -> bool {
-        if !matches!(action.context(), Context::Picker | Context::CommentEditor)
-            || !self.mods.is_empty()
+        if !matches!(
+            action.context(),
+            Context::Picker | Context::CommentEditor | Context::Tabs
+        ) || !self.mods.is_empty()
         {
             return false;
         }
         match self.code {
             KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete => true,
+            // Open-files commands never take over caret movement in the filter.
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
+                if action.context() == Context::Tabs =>
+            {
+                true
+            }
             // These picker shortcuts yield to caret movement while editing the query.
             KeyCode::Left => action != Action::PickerList,
             KeyCode::Right => action != Action::PickerDetails,
@@ -906,24 +917,37 @@ mod tests {
 
     #[test]
     fn tab_commands_and_lookup_shortcuts_remain_scoped() {
-        let keys = Config::parse(
-            "[keys]\nopen_location = ['alt+left', 'z']\ntab_here = 'z'\ntab_close = 'shift+z'",
-        )
-        .unwrap()
-        .keys;
-        let command = |c, mods| keys.action(Context::Tabs, &event(KeyCode::Char(c), mods));
-        assert_eq!(command('z', NONE), Some(Action::TabHere));
-        assert_eq!(command('z', SHIFT), Some(Action::TabClose));
+        let keys = Config::parse("[keys]\nopen_location = 'z'\ntab_here = 'alt+z'\nquit = 'o'")
+            .unwrap()
+            .keys;
         assert_eq!(
-            normal(&keys, KeyCode::Char('z'), NONE),
+            keys.action(Context::Tabs, &event(KeyCode::Char('z'), ALT)),
+            Some(Action::TabHere)
+        );
+        assert_eq!(
+            keys.action(Context::Peek, &event(KeyCode::Char('z'), NONE)),
             Some(Action::OpenLocation)
         );
-        assert!(keys.list_labels(Action::OpenLocation, false).eq(["z"]));
+        // Peek commands no longer reserve a normal key.
+        assert_eq!(normal(&keys, KeyCode::Char('o'), NONE), Some(Action::Quit));
         assert_eq!(
-            keys.action(Context::Popup, &event(KeyCode::Left, ALT)),
-            Some(Action::PopupNarrower)
+            normal(&keys, KeyCode::Char('o'), KeyModifiers::CONTROL),
+            Some(Action::HistoryBack)
         );
-        assert!(error("[keys]\ntab_close = 'x'\ntab_filter = 'x'").contains("both bound"));
+        // The picker filter keeps typing and caret keys; its commands share the picker's keys.
+        for binding in [
+            "tab_close = 'x'",
+            "tab_here = 'left'",
+            "tab_close_group = 'home'",
+        ] {
+            assert!(error(&format!("[keys]\n{binding}")).contains("reserved"));
+        }
+        assert!(
+            error("[keys]\ntab_close = 'ctrl+y'\npicker_down = 'ctrl+y'").contains("both bound")
+        );
+        assert!(
+            error("[keys]\nopen_location = 'alt+z'\npopup_taller = 'alt+z'").contains("both bound")
+        );
     }
 
     #[test]

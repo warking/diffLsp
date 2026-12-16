@@ -69,72 +69,33 @@ pub(super) fn draw(f: &mut Frame, mut row: Rect, tabs: &[Tab], active: Option<us
     f.render_widget(Line::from(spans), row);
 }
 
-/// Commands and text entry share a picker. Keep its list stationary when `/`
-/// starts editing and when Esc returns to commands with the filter intact.
-pub(super) fn picker(
-    f: &mut Frame,
-    area: Rect,
-    keys: &Keymap,
-    typing: bool,
-    query: &Input,
-) -> Rect {
-    let [header, list, first, second] = Layout::vertical([
+/// Typing always filters; commands use modified keys and are listed below.
+pub(super) fn picker(f: &mut Frame, area: Rect, keys: &Keymap, query: &Input) -> Rect {
+    let [mut header, list, hints] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(1),
         Constraint::Length(1),
     ])
     .areas(area);
-    let prefix = if !typing && let Some(key) = keys.labels(Action::TabFilter).first() {
-        format!(" {key} Filter: ")
-    } else {
-        " Filter: ".into()
-    };
-    let prefix = Span::raw(prefix).fg(palette().accent);
-    let [label, input] = Layout::horizontal([
-        Constraint::Length(prefix.width() as u16),
-        Constraint::Min(1),
-    ])
-    .areas(header);
-    f.render_widget(prefix, label);
-    let (primary, secondary) = if typing {
-        field(f, input, query);
-        (
-            hint_bar(keys, &[(None, "Enter switch"), (None, "Esc end filter")]),
-            hint_bar(
-                keys,
-                &[
-                    (Some(Action::PickerUp), "up"),
-                    (Some(Action::PickerDown), "down"),
-                ],
-            ),
-        )
-    } else {
-        f.render_widget(query.text.as_str().fg(palette().text), input);
-        (
-            hint_bar(
-                keys,
-                &[
-                    (None, "Enter switch"),
-                    (Some(Action::TabHere), "here"),
-                    (Some(Action::TabClose), "close"),
-                ],
-            ),
-            hint_bar(
-                keys,
-                &[
-                    (Some(Action::TabCloseOthers), "others"),
-                    (Some(Action::TabCloseGroup), "group"),
-                    (None, "Esc cancel"),
-                ],
-            ),
-        )
-    };
-    for (hint, row) in [(primary, first), (secondary, second)] {
-        f.render_widget(
-            Paragraph::new(hint).fg(palette().accent).bg(palette().bar),
-            row,
-        );
-    }
+    f.render_widget(" / ".fg(palette().accent), header);
+    f.buffer_mut()
+        .set_style(header, Style::new().fg(palette().accent));
+    header.x += 3.min(header.width);
+    header.width = header.width.saturating_sub(3);
+    field(f, header, query);
+    let hint = hint_bar(
+        keys,
+        &[
+            (None, "Enter switch"),
+            (Some(Action::TabHere), "here"),
+            (Some(Action::TabClose), "close"),
+            (Some(Action::TabCloseOthers), "others"),
+            (Some(Action::TabCloseGroup), "group"),
+        ],
+    );
+    f.render_widget(
+        Paragraph::new(hint).fg(palette().accent).bg(palette().bar),
+        hints,
+    );
     list
 }

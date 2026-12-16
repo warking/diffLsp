@@ -113,7 +113,8 @@ pub struct Picker {
     pub title: &'static str,
     pub items: Vec<(String, Choice)>,
     pub branch_filter: Option<BranchFilter>,
-    pub(super) tab_filter: Option<bool>,
+    /// The open-files picker: commands from `Context::Tabs` apply on top.
+    pub(super) open_files: bool,
     symbols: Option<SymbolList>,
     pub details: Details,
     query: Input,
@@ -145,7 +146,7 @@ impl Picker {
                 .collect(),
             items,
             branch_filter: None,
-            tab_filter: None,
+            open_files: false,
             symbols: None,
             details: Details::default(),
             query: Input::default(),
@@ -224,8 +225,8 @@ impl Picker {
         Self::new(title, items)
     }
 
-    pub fn tab_filter(&self) -> Option<bool> {
-        self.tab_filter
+    pub fn is_open_files(&self) -> bool {
+        self.open_files
     }
 
     pub fn query(&self) -> &Input {
@@ -283,9 +284,6 @@ impl Picker {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
-        if let Some(typing) = &mut self.tab_filter {
-            *typing = true;
-        }
         self.query.paste(text.trim_end());
         self.refilter();
     }
@@ -327,7 +325,6 @@ impl Picker {
             Some(Action::PickerDown) if self.selected + 1 < self.matching().len() => {
                 self.selected += 1
             }
-            _ if self.tab_filter == Some(false) => {}
             _ => {
                 let len = self.query.text.len();
                 if self.query.key(event) && self.query.text.len() != len {

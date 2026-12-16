@@ -124,10 +124,13 @@ fn comparison_groups_keep_independent_search_and_closed_comment_locations() -> R
         assert_eq!(app.review.docs[1].cursor_line(), "third");
         assert!(app.search.is_empty());
     }
-    app.key(KeyEvent::new(Char('o'), Mod::CONTROL))?;
-    app.key(Char('/').into())?;
-    app.paste("app.rs");
-    app.key(Esc.into())?;
+    // The open-files picker filters as soon as you type and lists the
+    // comparison left most recently first.
+    app.key(KeyEvent::new(Char('e'), Mod::CONTROL))?;
+    for c in "app".chars() {
+        app.key(Char(c).into())?;
+    }
+    app.key(Down.into())?;
     app.key(Down.into())?;
     app.key(Enter.into())?;
     assert_eq!(app.mode, ab);
@@ -254,21 +257,140 @@ fn open_any_file_in_clean_comparison_and_manage_groups() -> Result<()> {
         assert_eq!(app.loaded_path(), Some(name));
     }
     app.key(Char('2').into())?;
-    app.key(ctrl('o'))?;
-    app.key(Char('o').into())?;
+    app.key(ctrl('e'))?;
+    app.key(ctrl('t'))?;
     assert_eq!(app.mode, Mode::Staged);
     assert_eq!(app.loaded_path(), Some("a"));
-    app.key(ctrl('o'))?;
+    app.key(ctrl('e'))?;
     app.key(Down.into())?;
-    app.key(Char('X').into())?;
+    app.key(ctrl('k'))?;
     app.key(Esc.into())?;
     app.key(Char('1').into())?;
     assert_eq!(app.tabs().len(), 1);
     assert_eq!(app.loaded_path(), Some("a"));
+    // Back to the Staged tab across the comparison switch.
     app.key(ctrl('o'))?;
-    app.key(Char('D').into())?;
-    app.key(Char('x').into())?;
+    assert_eq!(
+        (app.mode.clone(), app.loaded_path()),
+        (Mode::Staged, Some("a"))
+    );
+    app.key(Char('1').into())?;
+    app.key(ctrl('e'))?;
+    app.key(ctrl('x'))?;
+    app.key(ctrl('w'))?;
     assert!(app.tabs().is_empty() && app.suspended.is_empty() && app.modal.is_none());
+    Ok(())
+}
+
+#[test]
+fn history_resolves_current_status_and_skips_or_clamps_stale_locations() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    let lines: String = (1..=10).map(|n| format!("{n}\n")).collect();
+    fs::write(repo.root.join("a"), &lines)?;
+    fs::write(repo.root.join("d"), "keep\n")?;
+    fs::write(repo.root.join("b"), "x\n")?;
+    commit(&repo)?;
+    fs::write(repo.root.join("a"), lines.replace("10", "ten"))?;
+    fs::remove_file(repo.root.join("d"))?;
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+
+    // A remembered deleted file that is back on disk opens as it is now.
+    app.open_path("d")?;
+    app.focus = Focus::Old;
+    lookup(&mut app, 0, "b", 0, 0)?;
+    app.close_current()?;
+    app.repo.run(&["checkout", "--", "d"])?;
+    app.refresh(Mode::Working, None)?;
+    app.traverse(false)?;
+    assert_eq!(app.current_file().map(|f| f.status), Some('='));
+    assert!(app.review.docs.iter().all(|d| d.present));
+
+    // A line that no longer exists clamps to the end of the file.
+    app.open_path("a")?;
+    app.focus = Focus::New;
+    app.review.docs[1].set(8, 0);
+    lookup(&mut app, 1, "b", 0, 0)?;
+    fs::write(app.repo.root.join("a"), "short\n")?;
+    app.refresh(Mode::Working, None)?;
+    app.traverse(false)?;
+    assert_eq!(
+        (app.loaded_path(), app.focus, app.review.docs[1].row),
+        (Some("a"), Focus::New, 0)
+    );
+
+    // A location in a file that cannot open any more is dropped, not retried.
+    let outside = tempfile::tempdir()?;
+    let external = outside.path().join("lib.rs");
+    fs::write(&external, "fn f() {}\n")?;
+    lookup(&mut app, 1, external.to_str().unwrap(), 0, 0)?;
+    assert_eq!(app.current_file().and_then(File::external_side), Some(1));
+    lookup(&mut app, 1, "b", 0, 0)?;
+    fs::remove_file(&external)?;
+    assert!(app.traverse(false).is_err());
+    app.traverse(false)?;
+    assert_eq!(app.loaded_path(), Some("a"));
+    Ok(())
+}
+
+#[test]
+fn list_preview_of_an_open_file_shows_its_tab_and_enter_returns_to_it() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for name in ["a", "b"] {
+        fs::write(repo.root.join(name), "one\ntwo\n")?;
+    }
+    fs::write(repo.root.join("same"), "one\ntwo\n")?;
+    commit(&repo)?;
+    for name in ["a", "b"] {
+        fs::write(repo.root.join(name), "one\nchanged\n")?;
+    }
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.open_file(0)?;
+    app.review.docs[1].set(1, 2);
+    app.open_file(1)?;
+    app.key(Esc.into())?;
+    app.key(Up.into())?;
+    app.load();
+    assert_eq!((app.active_tab(), app.focus), (Some(0), Focus::Files));
+    assert_eq!((app.review.docs[1].row, app.review.docs[1].col), (1, 2));
+    app.key(Enter.into())?;
+    assert_eq!((app.loaded_path(), app.focus), (Some("a"), Focus::New));
+
+    // An unchanged file is not in the list; Enter still returns to it.
+    app.open_path("same")?;
+    app.review.docs[0].set(1, 0);
+    app.focus = Focus::Old;
+    app.key(Esc.into())?;
+    app.key(Enter.into())?;
+    assert_eq!(
+        (app.loaded_path(), app.focus, app.review.docs[0].row),
+        (Some("same"), Focus::Old, 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn switching_tabs_keeps_unchanged_reviews_and_records_navigation() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for name in ["a", "b"] {
+        fs::write(repo.root.join(name), "one\n")?;
+    }
+    commit(&repo)?;
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.open_path("a")?;
+    let text = app.review.docs[1].text.clone();
+    app.open_path("b")?;
+    app.key(Char('{').into())?;
+    // Same content: the review and its syntax colours are reused.
+    assert!(std::sync::Arc::ptr_eq(&app.review.docs[1].text, &text));
+    fs::write(app.repo.root.join("a"), "two\n")?;
+    app.key(Char('}').into())?;
+    app.key(Char('{').into())?;
+    assert_eq!(app.review.docs[1].cursor_line(), "two");
+    // Open file and tab switches are both navigation.
+    app.key(KeyEvent::new(Char('o'), Mod::CONTROL))?;
+    assert_eq!(app.loaded_path(), Some("b"));
+    app.key(KeyEvent::new(Char('o'), Mod::CONTROL))?;
+    assert_eq!(app.loaded_path(), Some("a"));
     Ok(())
 }
 #[test]

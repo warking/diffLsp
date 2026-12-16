@@ -2,7 +2,6 @@ use crate::text::{self, width};
 use crate::{
     app::{App, Input, Modal},
     config::Action,
-    git::Mode,
     lsp::Range,
     review::{Focus, Review},
     theme::{CurrentLine, LineStyle, SymbolHighlight, active as active_theme, palette},
@@ -1291,8 +1290,8 @@ fn picker(f: &mut Frame, p: &crate::app::Picker, keys: &crate::config::Keymap) {
         f.render_widget(Line::from(spans).bg(palette().bar), tabs);
         inner = rest;
     }
-    let list = if let Some(typing) = p.tab_filter() {
-        tabs::picker(f, inner, keys, typing, p.query())
+    let list = if p.is_open_files() {
+        tabs::picker(f, inner, keys, p.query())
     } else {
         let [mut row, list] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
@@ -1356,7 +1355,7 @@ fn modal(f: &mut Frame, a: &App, m: &Modal) {
         Modal::Peek(p) => {
             let bounds = shared_bounds(f.area(), a.popup);
             let side = crate::review::SIDE_NAMES[p.side];
-            let revision = format!("{side} · {}", revision_names(&a.mode)[p.side]);
+            let revision = format!("{side} · {}", a.mode.sides()[p.side]);
             if let Some(reader) = &p.expanded {
                 expanded_file(f, bounds, p, reader, &a.keys, &revision);
             } else {
@@ -1545,15 +1544,6 @@ pub fn draw(f: &mut Frame, a: &App) {
     }
 }
 
-fn revision_names(mode: &Mode) -> [&str; 2] {
-    match mode {
-        Mode::Working => ["Index", "Disk"],
-        Mode::Staged => ["HEAD", "Index"],
-        Mode::Base(base) => [crate::git::short(base), "Disk"],
-        Mode::Between(x, y) => [crate::git::short(x), crate::git::short(y)],
-    }
-}
-
 fn draw_app(f: &mut Frame, a: &App) {
     let area = f.area();
     if area.width < 42 || area.height < 11 {
@@ -1563,7 +1553,7 @@ fn draw_app(f: &mut Frame, a: &App) {
         return;
     }
     let [header, body, footer] = page_areas(a, area);
-    let [old, new] = revision_names(&a.mode);
+    let [old, new] = a.mode.sides();
     let mut title = vec![
         " difflsp "
             .fg(palette().contrast)
@@ -1743,7 +1733,14 @@ fn hints(a: &App) -> String {
             &[
                 (Some(Action::Help), "keys"),
                 (Some(Action::Comments), "comments"),
-                (None, "Enter open"),
+                (
+                    None,
+                    if a.active_tab().is_some() {
+                        "Enter return"
+                    } else {
+                        "Enter open"
+                    },
+                ),
                 (Some(Action::OpenFile), "files"),
                 (Some(Action::OpenTabs), "tabs"),
                 (Some(Action::FindFile), "find"),
@@ -1773,6 +1770,7 @@ fn hints(a: &App) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::Mode;
     use ratatui::{backend::TestBackend, buffer::Cell};
 
     #[test]
@@ -2265,7 +2263,7 @@ mod tests {
             let mut p = Peek::new(Request::Lookup(lookup), 1, items, dir.path().to_owned());
             let keys = crate::config::Keymap::default();
             let mut capture = |p: &Peek| -> anyhow::Result<_> {
-                let frame = terminal.draw(|f| peek(f, rect, p, &keys, "Current · Disk"))?;
+                let frame = terminal.draw(|f| peek(f, rect, p, &keys, "Current · Worktree"))?;
                 let text: String = frame.buffer.content.iter().map(Cell::symbol).collect();
                 let thumb = (rect.y..rect.bottom())
                     .find(|&y| frame.buffer[(rect.right() - 1, y)].symbol() == "█");

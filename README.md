@@ -72,12 +72,12 @@ These are the defaults; see [Configuration](#configuration) to change them. `Esc
 | `3` / `4` / `5` | Compare a branch to `HEAD` / review a commit / review a stash |
 | `/` | Find a changed file |
 | `r` | Refresh |
-| `Enter` | Open the selected file in a tab |
+| `Enter` | Open the selected file in a tab, or return to the tab left with `Esc` |
 | `Ctrl+P` | Open a repository file from either side, including unchanged files |
-| `Ctrl+O` | Browse open tabs across comparisons |
+| `Ctrl+E` | Browse open tabs across comparisons |
 | `{` / `}` | Previous / next tab in this comparison |
 | `Ctrl+W` | Close the active tab |
-| `Alt+←` / `Alt+→` | Jump back / forward outside popups |
+| `Ctrl+O` or `Alt+←` / `Alt+→` | Jump back / forward outside popups (`Alt+B` / `Alt+F` also work) |
 | `Tab` / `Shift+Tab` | Next / previous pane |
 | `D` | Toggle the unified diff |
 | `Cmd+B` | Show / hide the file list |
@@ -89,11 +89,13 @@ Worktree (`1`, or `B` with a commit) watches for changes automatically, includin
 
 ### Open files
 
-Moving through the changed-file list previews files without opening tabs. Each comparison keeps its own tabs, cursor positions, focused panes and searches for the session. Returning to a comparison restores its tabs. Closing a tab returns to the most recently used tab or the list preview. Comments survive closing a tab.
+Moving through the changed-file list previews files without opening tabs; a file that already has a tab shows that tab where you left it. Each comparison keeps its own tabs, cursor positions, focused panes and searches for the session. Returning to a comparison restores its tabs. Closing a tab returns to the most recently used tab or the list preview. Comments survive closing a tab.
 
-In `Ctrl+O`, use the arrows and `Enter` to switch to a tab and its comparison, or `o` to open that path in the current comparison. Press `/` to filter and `Esc` to return to commands. Use `x` to close the selected tab, `X` to close the others in its comparison, or `D` to close that entire group.
+In `Ctrl+E`, type to filter, then use the arrows and `Enter` to switch to a tab and its comparison. The current comparison is listed first, then the others, most recently left first. `Ctrl+T` opens the selected path in the current comparison. `Ctrl+W` closes the selected tab, `Ctrl+K` the others in its comparison and `Ctrl+X` that entire group.
 
-Commit pairs stay pinned to their object IDs. Worktree and staged tabs follow live files when refreshed. Staging the last hunk leaves the file open without a diff. If a file disappears entirely, its tab remains available to retry with `r` or close.
+Back and forward cover lookups, comment, symbol and line jumps, opened files, tab switches and comparison changes. A location whose line no longer exists moves to the nearest line; one whose file can no longer open is skipped.
+
+Commit pairs stay pinned to their object IDs. Worktree and staged tabs follow live files when refreshed; edits to other files leave the open tab, its cursor and selection alone. Staging the last hunk leaves the file open without a diff. If a file disappears entirely, its tab remains available to retry with `r` or close. Recently shown files keep their syntax colours while their content is unchanged.
 
 ### Movement and search
 
@@ -122,7 +124,9 @@ Commit pairs stay pinned to their object IDs. Worktree and staged tabs follow li
 | `F12` | All references |
 | `o` in either lookup | Open the selected location or expanded reader cursor in a full tab |
 
-Lookup jumps stay on the originating revision. Previous and Current results for a renamed file open the same tab on different sides. In the diff, removed lines use Previous; added and context lines use Current. Unchanged files still have both language-server contexts. External files open as read-only source outside the repository workspace, without staging or language-server commands.
+Lookup jumps stay on the originating revision. Previous and Current results for a renamed file open the same tab on different sides. In the diff, removed lines use Previous; added and context lines use Current. Unchanged files still have both language-server contexts. External files, such as dependency sources, open read-only and can't be staged; lookups there use that side's language server for the same language.
+
+Language servers stay running while you move between files of the same language and project, so following references doesn't restart them.
 
 Symbols start in File order (line, then column). Name sorts alphabetically. Type groups classes, structs, interfaces and enums first, then functions, constructors, methods, operators and local functions. Each group follows file order. The symbol order and branch filter are remembered independently until you quit.
 
@@ -256,7 +260,7 @@ A key is a character (`"G"` and `"g"` differ) or a named key (`tab`, `space`, `b
 | Movement | `down` `up` `left` `right` `half_page_down` `half_page_up` `page_down` `page_up` `next_word` `prev_word` `first_line` `last_line` `line_start` `line_end` `match_bracket` `next_hunk` `prev_hunk` |
 | Search | `search` `search_next` `search_prev` `goto_line` |
 | Open files | `open_file` `open_tabs` `close_tab` `next_tab` `prev_tab` `history_back` `history_forward` |
-| Open files picker | `tab_filter` `tab_here` `tab_close` `tab_close_others` `tab_close_group` |
+| Open files picker | `tab_here` `tab_close` `tab_close_others` `tab_close_group` |
 | Code intelligence | `symbols` `next_occurrence` `prev_occurrence` `peek_definition` `references` `open_location` |
 | Staging and comments | `stage` `select` `comment` `comments` |
 | Comments list | `comment_edit` `comment_delete` `comment_copy` |

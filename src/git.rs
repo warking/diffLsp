@@ -160,6 +160,24 @@ pub enum Mode {
     Between(String, String),
 }
 
+impl Mode {
+    /// Names of the Previous and Current revisions.
+    pub fn sides(&self) -> [&str; 2] {
+        match self {
+            Self::Working => ["Index", "Worktree"],
+            Self::Staged => ["HEAD", "Index"],
+            Self::Base(base) => [short(base), "Worktree"],
+            Self::Between(a, b) => [short(a), short(b)],
+        }
+    }
+
+    /// `Previous → Current`, as shown in comments and the open-files picker.
+    pub fn label(&self) -> String {
+        let [old, new] = self.sides();
+        format!("{old} → {new}")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct File {
     pub path: String,

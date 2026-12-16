@@ -1,5 +1,5 @@
 use super::*;
-use crate::{git::short, review::SIDE_NAMES};
+use crate::review::SIDE_NAMES;
 use std::{
     fmt::Write as _,
     io::Write as _,
@@ -48,16 +48,7 @@ fn lines(start: usize, end: usize) -> String {
 
 impl Comment {
     pub fn comparison(&self) -> String {
-        comparison_label(&self.mode)
-    }
-}
-
-pub(super) fn comparison_label(mode: &Mode) -> String {
-    match mode {
-        Mode::Working => "Index → Worktree".into(),
-        Mode::Staged => "HEAD → Index".into(),
-        Mode::Base(base) => format!("{} → Worktree", short(base)),
-        Mode::Between(a, b) => format!("{} → {}", short(a), short(b)),
+        self.mode.label()
     }
 }
 
@@ -223,8 +214,16 @@ impl App {
         );
     }
     fn jump_comment(&mut self, i: usize) -> Result<()> {
+        self.recorded(|app| app.show_comment(i))
+    }
+    fn show_comment(&mut self, i: usize) -> Result<()> {
         let n = &self.comments.items[i];
-        self.open_comment_file(n.mode.clone(), &n.file.clone(), n.side)?;
+        // Comments name the file by its current path; only external files need a side.
+        let side = std::path::Path::new(&n.file)
+            .is_absolute()
+            .then_some(usize::from(n.side != Focus::Old));
+        let (mode, path) = (n.mode.clone(), n.file.clone());
+        self.open_target(mode, &path, side, None)?;
         self.clear_marks();
         let n = &self.comments.items[i];
         let r = &mut self.review;

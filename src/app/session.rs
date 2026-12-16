@@ -1,0 +1,225 @@
+//! Comparison sessions: every comparison keeps its tabs while another one is
+//! shown. The one live Review belongs to the active tab or the list preview.
+use super::tabs::Group;
+use super::*;
+use std::mem;
+
+pub(super) struct Session {
+    pub(super) mode: Mode,
+    pub(super) group: Group,
+    selection: Option<String>,
+    branch: Option<ReviewBranch>,
+    view: Option<Action>,
+}
+
+/// Recently shown reviews keep their syntax colours. Content decides reuse,
+/// so live comparisons never show a stale review.
+const PARKED_REVIEWS: usize = 4;
+
+#[derive(Default)]
+pub(super) struct Parked(VecDeque<(Mode, File, Review)>);
+
+impl Parked {
+    fn park(&mut self, mode: Mode, file: File, review: Review) {
+        if self.0.len() == PARKED_REVIEWS {
+            self.0.pop_front();
+        }
+        self.0.push_back((mode, file, review));
+    }
+
+    fn take(&mut self, mode: &Mode, file: &File, c: &Comparison) -> Option<Review> {
+        let i = self.0.iter().position(|(m, f, _)| m == mode && f == file)?;
+        let (.., review) = self.0.remove(i)?;
+        review.matches(c).then_some(review)
+    }
+}
+
+impl App {
+    pub(super) fn install_comparison(
+        &mut self,
+        mode: Mode,
+        view: Option<Action>,
+        files: Vec<File>,
+        branch: String,
+        watch: Option<watch::Watch>,
+    ) {
+        self.save_tab();
+        self.load_due = None;
+        let mut index = self.selection_in(&files);
+        let mut header = view;
+        if self.mode != mode {
+            let previous = self
+                .suspended
+                .iter()
+                .position(|s| s.mode == mode)
+                .map(|i| self.suspended.remove(i));
+            let next_branch = if view == Some(Action::Commits) {
+                self.review_branch.clone()
+            } else {
+                None
+            };
+            // Suspended sessions stay in most-recently-left order.
+            if !self.group.tabs.is_empty() {
+                self.suspended.push(Session {
+                    mode: self.mode.clone(),
+                    group: mem::take(&mut self.group),
+                    selection: self.files.get(self.index).map(|f| f.path.clone()),
+                    branch: self.review_branch.take(),
+                    view: self.view,
+                });
+            }
+            self.review_branch = next_branch;
+            self.focus = Focus::Files;
+            if let Some(session) = previous {
+                index = files
+                    .iter()
+                    .position(|f| Some(&f.path) == session.selection.as_ref())
+                    .unwrap_or(index);
+                self.group = session.group;
+                self.group.active = self.group.recent();
+                header = view.or(session.view);
+                if view.is_none() || self.review_branch.is_none() {
+                    self.review_branch = session.branch;
+                }
+            }
+        }
+        self.view = match &mode {
+            Mode::Working | Mode::Base(_) => Some(Action::Worktree),
+            Mode::Staged => Some(Action::Staged),
+            Mode::Between(..) => header,
+        };
+        if !matches!(self.view, Some(Action::Branches | Action::Commits)) {
+            self.review_branch = None;
+        }
+        self.index = index;
+        self.mode = mode;
+        self.files = files;
+        self.branch = branch;
+        self.watch = watch;
+        self.semantic.reset(&self.repo, &self.mode);
+        self.group.reconcile(&self.files);
+    }
+
+    fn comparison(&mut self, mode: &Mode, file: &File) -> Result<Comparison> {
+        if !matches!(mode, Mode::Between(..)) || file.external_side().is_some() {
+            return self.repo.load(mode, file);
+        }
+        if let Some(c) = self.cache.get(mode, file) {
+            return Ok(c);
+        }
+        let c = self.repo.load(mode, file)?;
+        self.cache.insert(mode, file, &c);
+        Ok(c)
+    }
+
+    /// The review of `file`, reusing the shown or a parked one when its
+    /// content is unchanged. True when it still needs syntax colours.
+    pub(super) fn review_for(&mut self, mode: &Mode, file: &File) -> Result<(Review, bool)> {
+        let c = self.comparison(mode, file)?;
+        if self.loaded.as_ref() == Some(file)
+            && &self.review_mode == mode
+            && self.review.matches(&c)
+        {
+            return Ok((mem::take(&mut self.review), false));
+        }
+        Ok(match self.parked.take(mode, file, &c) {
+            Some(review) => (review, false),
+            None => (Review::new(c), true),
+        })
+    }
+
+    pub(super) fn display(&mut self, file: Option<File>, mut review: Review, fresh: bool) {
+        self.load_due = None;
+        self.comments.mark = None;
+        self.search.clear();
+        review.mark = None;
+        let shown = mem::replace(&mut self.review, review);
+        if let Some(previous) = self.loaded.take()
+            && shown.docs.iter().any(|d| d.present)
+        {
+            self.parked.park(self.review_mode.clone(), previous, shown);
+        }
+        self.review_mode = self.mode.clone();
+        self.loaded = file;
+        // Servers stay warm across files until the snapshots they read change.
+        let changed = match &mut self.watch {
+            Some(w) => w.record(&self.repo, self.loaded.as_ref()),
+            None => self
+                .index_stamp
+                .as_mut()
+                .is_some_and(watch::IndexStamp::changed),
+        };
+        if changed {
+            self.semantic.reset(&self.repo, &self.mode);
+        } else {
+            self.semantic.close_file();
+        }
+        if fresh
+            && let Some(f) = &self.loaded
+            && self.review.docs.iter().any(|d| d.present)
+        {
+            self.review.highlight(&f.old_path, &f.path);
+        }
+    }
+
+    pub(super) fn restore_view(&mut self) {
+        let file = match self.group.active {
+            Some(i) => Some(self.group.tabs[i].file.clone()),
+            None => self.files.get(self.index).cloned(),
+        };
+        let (review, fresh) = file
+            .as_ref()
+            .and_then(|f| match self.review_for(&self.mode.clone(), f) {
+                Ok(review) => Some(review),
+                Err(e) => {
+                    self.notice = format!("{e:#}");
+                    None
+                }
+            })
+            .unwrap_or_default();
+        self.display(file, review, fresh);
+        if let Some(i) = self.group.active {
+            self.restore_tab(i);
+        } else if !self.review.docs.iter().any(|d| d.present) {
+            self.focus = Focus::Files;
+        }
+    }
+
+    /// Shows the file-list selection: its tab when it has one, else a preview.
+    /// Either way the list keeps focus.
+    pub(super) fn load(&mut self) {
+        self.save_tab();
+        let focus = self.focus;
+        self.group.active = None;
+        if let Some(file) = self.files.get(self.index)
+            && self.group.find(file).is_some()
+        {
+            self.group.activate(file);
+        }
+        self.restore_view();
+        if focus == Focus::Files {
+            self.focus = Focus::Files;
+        }
+    }
+
+    pub(super) fn reload_tabs(&mut self) {
+        self.save_tab();
+        self.group.reconcile(&self.files);
+        self.restore_view();
+    }
+
+    /// Repository paths for Open file. Commit pairs never change, so their
+    /// list is kept until the comparison changes.
+    pub(super) fn repository_paths(&mut self) -> Result<Vec<String>> {
+        if let Some((mode, paths)) = &self.paths
+            && *mode == self.mode
+        {
+            return Ok(paths.clone());
+        }
+        let paths = self.repo.paths(&self.mode, &self.files)?;
+        if matches!(self.mode, Mode::Between(..)) {
+            self.paths = Some((self.mode.clone(), paths.clone()));
+        }
+        Ok(paths)
+    }
+}

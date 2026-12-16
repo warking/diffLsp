@@ -46,7 +46,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
     (
         "File tabs & history",
         &[
-            (&[Fixed("Enter")], "Open selected file"),
+            (&[Fixed("Enter")], "Open file / back to tab"),
             (&[Bound(Action::OpenFile)], "Open repository file"),
             (&[Bound(Action::OpenTabs)], "All open files"),
             (&[Bound(Action::CloseTab)], "Close active tab"),
@@ -61,9 +61,8 @@ const GROUPS: &[(&str, &[Entry])] = &[
     (
         "In open files",
         &[
+            (&[Fixed("Type")], "Filter tabs"),
             (&[Fixed("Enter")], "Switch to selected tab"),
-            (&[Bound(Action::TabFilter)], "Filter tabs"),
-            (&[Fixed("Esc")], "End filter or close"),
             (&[Bound(Action::TabHere)], "Open in this comparison"),
             (&[Bound(Action::TabClose)], "Close selected tab"),
             (&[Bound(Action::TabCloseOthers)], "Close other tabs"),
@@ -206,7 +205,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
                 &[Results(Action::Up), Results(Action::Down)],
                 "Select a result",
             ),
-            (&[Results(Action::OpenLocation)], "Open peek target in tab"),
+            (&[Bound(Action::OpenLocation)], "Open peek target in tab"),
             (&[Bound(Action::PopupWider)], "Wider popup"),
             (&[Bound(Action::PopupNarrower)], "Narrower popup"),
             (&[Bound(Action::PopupTaller)], "Taller popup"),

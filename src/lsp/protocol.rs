@@ -52,6 +52,12 @@ pub(super) fn did_open(uri: &str, language: &str, text: &str) -> Value {
     }})
 }
 
+pub(super) fn did_close(uri: &str) -> Value {
+    json!({"jsonrpc":"2.0", "method":"textDocument/didClose", "params":{
+        "textDocument":{"uri":uri}
+    }})
+}
+
 pub(super) fn cancel(id: u64) -> Value {
     json!({"jsonrpc":"2.0", "method":"$/cancelRequest", "params":{"id":id}})
 }

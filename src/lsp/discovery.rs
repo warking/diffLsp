@@ -97,6 +97,15 @@ fn has_any(dir: &Path, names: &[&str]) -> bool {
     names.iter().any(|name| dir.join(name).exists())
 }
 
+/// The directories of the revision that contain `relative`, nearest first.
+fn dirs<'a>(repo: &'a Path, relative: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
+    relative.ancestors().skip(1).map(|dir| repo.join(dir))
+}
+
+fn nearest(repo: &Path, relative: &Path, names: &[&str]) -> Option<PathBuf> {
+    dirs(repo, relative).find(|dir| has_any(dir, names))
+}
+
 fn check(file: PathBuf) -> Option<PathBuf> {
     let meta = file.metadata().ok()?;
     #[cfg(unix)]
@@ -158,7 +167,15 @@ pub(super) enum Backend {
     Lsp,
     Deno,
     TypeScript(PathBuf), // typescript-language-server with a project SDK
-    TsServer(PathBuf),   // native protocol; absolute document path in the revision
+    TsServer,            // native protocol
+}
+
+/// What a server was chosen for. Documents of the same project share a server.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Project {
+    pub program: &'static str,
+    pub deno: bool,
+    pub root: PathBuf,
 }
 
 enum Sdk {
@@ -314,19 +331,16 @@ impl Language {
         })
     }
 
-    pub fn select(
-        &self,
-        candidates: Candidates,
-        repo: &Path,
-        relative: &Path,
-    ) -> Result<(Command, PathBuf, Backend)> {
-        let dirs = || relative.ancestors().skip(1).map(|dir| repo.join(dir));
-        let nearest = |names: &[&str]| dirs().find(|dir| has_any(dir, names));
-        // Server choice uses flat markers, not root tiers. A Deno marker
-        // beats package.json in the same directory, never in a parent.
-        let js = self.commands == JS;
-        let deno = js
-            && dirs()
+    /// The program a custom server command stands in for.
+    pub fn default_program(&self) -> &'static str {
+        self.commands[0].split_ascii_whitespace().next().unwrap()
+    }
+
+    /// Server choice uses flat markers, not root tiers. A Deno marker
+    /// beats package.json in the same directory, never in a parent.
+    fn deno(&self, repo: &Path, relative: &Path) -> bool {
+        self.commands == JS
+            && dirs(repo, relative)
                 .find_map(|dir| {
                     if has_any(&dir, DENO) {
                         Some(true)
@@ -336,12 +350,42 @@ impl Language {
                         None
                     }
                 })
-                .unwrap_or(false);
+                .unwrap_or(false)
+    }
+
+    fn root(&self, program: &str, deno: bool, repo: &Path, relative: &Path) -> PathBuf {
+        let nearest = |names: &[&str]| nearest(repo, relative, names);
+        if deno {
+            nearest(DENO)
+        } else if self.commands == JS {
+            nearest(CONFIG)
+                .or_else(|| nearest(LOCKS))
+                .or_else(|| nearest(&["package.json"]))
+        } else {
+            nearest(markers(program))
+        }
+        .unwrap_or_else(|| repo.to_owned())
+    }
+
+    /// The project `program` would serve `relative` (inside `repo`) in.
+    pub fn project(&self, program: &'static str, repo: &Path, relative: &Path) -> Project {
+        let deno = self.deno(repo, relative);
+        Project {
+            program,
+            deno,
+            root: self.root(program, deno, repo, relative),
+        }
+    }
+
+    pub fn select(
+        &self,
+        candidates: Candidates,
+        repo: &Path,
+        relative: &Path,
+    ) -> Result<(Command, Project, Backend)> {
+        let deno = self.deno(repo, relative);
         let (program, mut command) = if let Some(custom) = candidates.custom {
-            (
-                self.commands[0].split_ascii_whitespace().next().unwrap(),
-                custom,
-            )
+            (self.default_program(), custom)
         } else {
             candidates
                 .installed
@@ -353,24 +397,20 @@ impl Language {
                     "No tsgo, typescript-language-server or local TypeScript SDK found"
                 })?
         };
-        let root = if deno {
-            nearest(DENO)
-        } else if js {
-            nearest(CONFIG)
-                .or_else(|| nearest(LOCKS))
-                .or_else(|| nearest(&["package.json"]))
-        } else {
-            nearest(markers(program))
-        }
-        .unwrap_or_else(|| repo.to_owned());
+        let root = self.root(program, deno, repo, relative);
         command.current_dir(&root);
         let backend = match (program, candidates.sdk) {
             _ if deno => Backend::Deno,
             ("typescript-language-server", Some(path)) => Backend::TypeScript(path),
-            ("tsserver", _) => Backend::TsServer(repo.join(relative)),
+            ("tsserver", _) => Backend::TsServer,
             _ => Backend::Lsp,
         };
-        Ok((command, root, backend))
+        let project = Project {
+            program,
+            deno,
+            root,
+        };
+        Ok((command, project, backend))
     }
 }
 
@@ -413,7 +453,7 @@ mod tests {
         };
         let (native, _, kind) = select(None);
         assert_eq!(native.get_args().next().unwrap(), sdk.as_os_str());
-        assert!(matches!(kind,Backend::TsServer(p) if p==snapshot.join(file)));
+        assert!(matches!(kind, Backend::TsServer));
         let name = "typescript-language-server";
         let shims = checkout.join("shims");
         std::fs::create_dir(&shims).unwrap();
@@ -427,7 +467,7 @@ mod tests {
         std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o755)).unwrap();
         symlink("../mise", shims.join(name)).unwrap();
         let (_, _, kind) = select(Some(shims.as_os_str()));
-        assert!(matches!(kind, Backend::TsServer(p) if p == snapshot.join(file)));
+        assert!(matches!(kind, Backend::TsServer));
 
         symlink(std::env::current_exe().unwrap(), bin.join(name)).unwrap();
         let (local, _, kind) = select(Some(shims.as_os_str()));
@@ -480,6 +520,25 @@ mod tests {
         assert!(matches!(backend, Backend::Lsp));
     }
     #[test]
+    fn project_matches_the_selected_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        std::fs::create_dir_all(repo.join("web/src")).unwrap();
+        std::fs::write(repo.join("web/package.json"), "{}").unwrap();
+        let file = Path::new("web/src/a.ts");
+        let lang = language(file).unwrap();
+        let candidates = Candidates {
+            installed: vec![("tsgo", Command::new("tsgo"))],
+            sdk: None,
+            custom: None,
+        };
+        let (_, project, _) = lang.select(candidates, repo, file).unwrap();
+        assert_eq!(lang.project("tsgo", repo, file), project);
+        assert_eq!(project.root, repo.join("web"));
+        assert_ne!(lang.project("tsgo", repo, Path::new("b.ts")), project);
+    }
+
+    #[test]
     fn deno_exclusivity_is_local_but_tsconfig_beats_nearer_package() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path();
@@ -505,7 +564,7 @@ mod tests {
                 file,
             )
         };
-        assert_eq!(select().unwrap().1, repo.join("packages"));
+        assert_eq!(select().unwrap().1.root, repo.join("packages"));
         std::fs::write(pkg.join("deno.jsonc"), "{}").unwrap();
         assert!(select().is_err());
     }

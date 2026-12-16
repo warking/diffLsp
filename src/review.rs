@@ -230,6 +230,14 @@ impl Review {
             crate::brackets::Brackets::scan([old, new][s], &self.docs[s].text)
         });
     }
+    /// Whether `c` would produce this review, so its colours can be kept.
+    pub fn matches(&self, c: &Comparison) -> bool {
+        c.patch == self.patch.text
+            && [&c.old, &c.new]
+                .into_iter()
+                .zip(&self.docs)
+                .all(|(text, doc)| text.as_ref() == doc.present.then_some(&doc.text))
+    }
     pub fn poll_colors(&mut self) -> bool {
         self.syntax[0].poll() | self.syntax[1].poll()
     }

@@ -16,6 +16,31 @@ fn stamp(path: &Path) -> Option<Stamp> {
     Some((m.modified().ok()?, m.len(), m.permissions()))
 }
 
+/// Index writes in views without a watcher (Staged, or watching disabled):
+/// only they make the language-server snapshots stale.
+pub(super) struct IndexStamp {
+    path: PathBuf,
+    stamp: Option<Stamp>,
+}
+
+impl IndexStamp {
+    pub(super) fn new(repo: &Repo) -> Result<Self> {
+        let path = repo.run(&["rev-parse", "--git-path", "index"])?;
+        let path = repo.root.join(path.trim_end_matches('\n'));
+        Ok(Self {
+            stamp: stamp(&path),
+            path,
+        })
+    }
+
+    pub(super) fn changed(&mut self) -> bool {
+        let stamp = stamp(&self.path);
+        let changed = stamp != self.stamp;
+        self.stamp = stamp;
+        changed
+    }
+}
+
 struct Scan {
     files: Vec<File>,
     branch: String,
@@ -98,21 +123,28 @@ impl App {
     fn apply_scan(&mut self, scan: Scan) -> bool {
         let watch = self.watch.as_ref().unwrap();
         let index = self.selection_in(&scan.files);
-        if self.active_tab().is_some() {
+        if let Some(file) = self.current_file().filter(|_| self.active_tab().is_some()) {
+            // Only the shown file's own change, its contents or the index can
+            // alter the open tab. Anything else keeps its cursor and selections.
+            let entry = File::resolve(&scan.files, &file.path, file.external_side()).ok();
+            let reload = entry.as_ref() != Some(file)
+                || watch.disk != stamp(&self.repo.root.join(&file.path))
+                || watch.index != stamp(&watch.index_path);
             let changed = scan.files != self.files || scan.branch != self.branch;
-            let disk = self
-                .current_file()
-                .and_then(|file| stamp(&self.repo.root.join(&file.path)));
-            if !changed && watch.disk == disk && watch.index == stamp(&watch.index_path) {
+            if !changed && !reload {
                 return false;
             }
-            let sidebar = self.focus == Focus::Files;
             self.files = scan.files;
             self.index = index;
             self.branch = scan.branch;
-            self.reload_tabs();
-            if sidebar {
-                self.focus = Focus::Files;
+            if reload {
+                let sidebar = self.focus == Focus::Files;
+                self.reload_tabs();
+                if sidebar {
+                    self.focus = Focus::Files;
+                }
+            } else {
+                self.group.reconcile(&self.files);
             }
             return true;
         }
@@ -173,7 +205,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn watching_an_open_file_does_not_follow_the_next_change() -> Result<()> {
+    fn unrelated_worktree_changes_keep_the_open_tab_and_its_selection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        fs::write(dir.path().join("a"), "1\n2\nthree\n")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        app.open_path("a")?;
+        app.focus = Focus::Diff;
+        app.review.mark = Some(1);
+        let text = app.review.docs[1].text.clone();
+        fs::write(dir.path().join("other"), "new file\n")?;
+        let files = app.repo.files(&Mode::Working)?;
+        let branch = app.repo.head_name()?;
+        assert!(app.apply_scan(Scan { files, branch }));
+        assert_eq!(app.files.len(), 2);
+        assert_eq!(app.review.mark, Some(1));
+        assert!(std::sync::Arc::ptr_eq(&app.review.docs[1].text, &text));
+        Ok(())
+    }
+
+    #[test]
+    fn open_tab_follows_staging_edits_and_deletion() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let repo = Repo::from_root(dir.path().to_owned());
         repo.run(&["init", "-q"])?;

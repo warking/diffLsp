@@ -58,8 +58,10 @@ impl ComparisonCache {
 }
 
 pub(crate) mod comments;
+mod history;
 mod input;
 mod picker;
+mod session;
 mod tabs;
 pub use tabs::Tab;
 mod watch;
@@ -99,13 +101,20 @@ pub struct App {
     pub index: usize,
     /// Displayed file, independent of the sidebar (which lists changes only).
     loaded: Option<File>,
+    /// The comparison `review` was loaded in.
+    review_mode: Mode,
+    /// Recently shown reviews, reused while their content is unchanged.
+    parked: session::Parked,
     group: tabs::Group,
-    suspended: Vec<tabs::Session>,
-    history: tabs::History,
+    suspended: Vec<session::Session>,
+    history: history::History,
+    /// Open-file names of the last commit pair.
+    paths: Option<(Mode, Vec<String>)>,
     /// When a deferred file-list selection should be loaded.
     load_due: Option<Instant>,
     cache: ComparisonCache,
     watch: Option<watch::Watch>,
+    index_stamp: Option<watch::IndexStamp>,
     pub focus: Focus,
     pub review: Review,
     pub show_diff: bool,
@@ -146,12 +155,16 @@ impl App {
             files: vec![],
             index: 0,
             loaded: None,
+            review_mode: Mode::Working,
+            parked: Default::default(),
             group: Default::default(),
             suspended: Vec::new(),
             history: Default::default(),
+            paths: None,
             load_due: None,
             cache: ComparisonCache::default(),
             watch: None,
+            index_stamp: None,
             focus: Focus::Files,
             review: Review::default(),
             show_diff: show_diff && config.view.show_diff,
@@ -178,7 +191,7 @@ impl App {
         }
         a.set_comparison(a.mode.clone(), None, files)?;
         if !a.show_files && a.review.docs.iter().any(|d| d.present) {
-            a.focus = a.review.preferred();
+            a.enter_from_files()?;
         }
         Ok(a)
     }
@@ -193,9 +206,11 @@ impl App {
         self.set_comparison(mode, view, files)
     }
     fn set_comparison(&mut self, mode: Mode, view: Option<Action>, files: Vec<File>) -> Result<()> {
-        self.prepare_comparison(mode, view, files)?;
-        self.restore_view();
-        Ok(())
+        self.recorded(|app| {
+            app.prepare_comparison(mode, view, files)?;
+            app.restore_view();
+            Ok(())
+        })
     }
     fn prepare_comparison(
         &mut self,
@@ -207,6 +222,9 @@ impl App {
         let interval = self.preferences.watch_interval;
         let watch = (!interval.is_zero() && matches!(mode, Mode::Working | Mode::Base(_)))
             .then(|| watch::Watch::new(&self.repo, mode.clone(), interval))
+            .transpose()?;
+        self.index_stamp = (watch.is_none() && matches!(mode, Mode::Working | Mode::Staged))
+            .then(|| watch::IndexStamp::new(&self.repo))
             .transpose()?;
         self.install_comparison(mode, view, files, branch, watch);
         Ok(())
@@ -280,23 +298,22 @@ impl App {
                 self.repo.between(&format!("{id}^1"), &id)?,
                 Some(Action::Stashes),
             )?,
-            Choice::Jump(s, line, col) => {
-                self.remember_jump();
-                self.clear_marks();
-                self.focus = Focus::source(s);
-                self.review.docs[s].jump(line, col);
-                self.review.sync(s);
-            }
+            Choice::Jump(s, line, col) => self.recorded(|app| {
+                app.clear_marks();
+                app.focus = Focus::source(s);
+                app.review.docs[s].jump(line, col);
+                app.review.sync(s);
+                Ok(())
+            })?,
         }
         Ok(())
     }
-    fn picker(&self, key: Action) -> Result<Picker> {
+    fn picker(&mut self, key: Action) -> Result<Picker> {
         let (title, items) = match key {
             Action::OpenTabs => return Ok(self.tab_picker()),
             Action::OpenFile => (
                 "Open repository file",
-                self.repo
-                    .paths(&self.mode, &self.files)?
+                self.repository_paths()?
                     .into_iter()
                     .map(|path| (path.clone(), Choice::Path(path)))
                     .collect(),
@@ -354,10 +371,8 @@ impl App {
     fn modal_key(&mut self, event: &KeyEvent) -> Result<bool> {
         let key = event.code;
         let modal = self.modal.take().unwrap();
-        if key == Esc
-            && !matches!(&modal, Modal::Comments(_))
-            && !matches!(&modal, Modal::Pick(p) if p.tab_filter().is_some())
-        {
+        // Comment panels handle Esc themselves.
+        if key == Esc && !matches!(modal, Modal::Comments(_)) {
             if matches!(modal, Modal::Trust(_)) {
                 self.focus = Focus::Files;
             }
@@ -380,7 +395,7 @@ impl App {
                 ));
             }
             Modal::Peek(mut peek) => {
-                if self.keys.action(config::Context::Normal, event) == Some(Action::OpenLocation) {
+                if self.keys.action(config::Context::Peek, event) == Some(Action::OpenLocation) {
                     if let Err(error) = self.open_location(&peek) {
                         self.modal = Some(Modal::Peek(peek));
                         return Err(error);
@@ -412,10 +427,13 @@ impl App {
                         let doc = &self.review.docs[s];
                         let line = number.text.parse::<usize>().unwrap_or(0);
                         if (1..=doc.len()).contains(&line) {
-                            self.remember_jump();
-                            self.review.docs[s].set(line - 1, 0);
-                            self.review.sync(s);
-                            return Ok(false);
+                            return self
+                                .recorded(|app| {
+                                    app.review.docs[s].set(line - 1, 0);
+                                    app.review.sync(s);
+                                    Ok(())
+                                })
+                                .map(|()| false);
                         }
                         self.notice = format!("Enter a line from 1 to {}", doc.len());
                     }
@@ -443,9 +461,7 @@ impl App {
                 }
                 self.modal = Some(Modal::Commit(msg));
             }
-            Modal::Pick(picker) if picker.tab_filter().is_some() => {
-                self.tab_picker_key(picker, event)?
-            }
+            Modal::Pick(picker) if picker.is_open_files() => self.tab_picker_key(picker, event)?,
             Modal::Pick(mut picker) => {
                 if let Some(index) = picker.key(event, &self.keys) {
                     self.choose(picker.items.swap_remove(index).1)?;
@@ -489,14 +505,11 @@ impl App {
                 "No patch to stage"
             );
             let r = &self.review;
-            let fresh = self.repo.load(&self.mode, file);
-            if !fresh.is_ok_and(|c| {
-                c.patch == r.patch.text
-                    && [c.old, c.new]
-                        .iter()
-                        .zip(&r.docs)
-                        .all(|(text, doc)| text.as_ref() == doc.present.then_some(&doc.text))
-            }) {
+            if !self
+                .repo
+                .load(&self.mode, file)
+                .is_ok_and(|c| r.matches(&c))
+            {
                 self.refresh(self.mode.clone(), self.view)?;
                 anyhow::bail!("Source changed · review the refreshed patch before staging");
             }
@@ -664,10 +677,6 @@ impl App {
             return Ok(());
         }
         let file = self.loaded.as_ref().context("No file selected")?;
-        ensure!(
-            file.external_side().is_none(),
-            "External source is outside the LSP workspace"
-        );
         let id = self
             .semantic
             .request(file, &self.review, self.focus, action)?;
@@ -684,9 +693,6 @@ impl App {
             return dirty;
         };
         let colors_changed = self.review.poll_colors();
-        if file.external_side().is_some() {
-            return dirty || colors_changed;
-        }
         self.semantic.tick(
             file,
             &self.review,
@@ -774,9 +780,7 @@ impl App {
                     self.search.clear();
                 }
             }
-            Enter if self.focus == Focus::Files && !self.files.is_empty() => {
-                self.open_file(self.index)?
-            }
+            Enter if self.focus == Focus::Files => self.enter_from_files()?,
             Enter if self.focus == Focus::Diff => {
                 self.focus_source()?;
             }
@@ -788,9 +792,6 @@ impl App {
         }
         if self.modal.is_none()
             && self.semantic.trust.is_none()
-            && self
-                .current_file()
-                .is_none_or(|file| file.external_side().is_none())
             && matches!(self.focus, Focus::Old | Focus::New)
         {
             self.modal = Some(Modal::Trust(None));
@@ -864,12 +865,7 @@ impl App {
                 self.cache.clear();
                 self.refresh(self.mode.clone(), self.view)?;
             }
-            Action::Commit
-                if matches!(self.mode, Mode::Working | Mode::Staged)
-                    && self
-                        .current_file()
-                        .is_none_or(|file| file.external_side().is_none()) =>
-            {
+            Action::Commit if matches!(self.mode, Mode::Working | Mode::Staged) => {
                 self.modal = Some(Modal::Commit(Input::default()))
             }
             Action::Stage if self.comments.mark.is_some() => {
@@ -902,7 +898,7 @@ impl App {
                     && self.focus == Focus::Files
                     && self.review.docs.iter().any(|d| d.present)
                 {
-                    self.focus = self.review.preferred();
+                    self.enter_from_files()?;
                 }
             }
             Action::GrowPane | Action::ShrinkPane | Action::ResetPanes => {
@@ -1154,7 +1150,7 @@ mod tests {
         let frame = terminal.draw(|f| crate::ui::draw(f, &app))?;
         let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
         let previous = format!("Previous · {}", crate::git::short(&base));
-        assert!(text.contains(&previous) && text.contains("Current · Disk"));
+        assert!(text.contains(&previous) && text.contains("Current · Worktree"));
         for path in ["gone", "untracked"] {
             let i = app.files.iter().position(|f| f.path == path).unwrap();
             app.open_file(i)?;

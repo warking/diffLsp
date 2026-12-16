@@ -5,9 +5,14 @@ use anyhow::anyhow;
 use serde_json::{Value, json};
 use std::{borrow::Cow, path::Path};
 
-/// Request 1: replies to later requests use wire IDs from 2 on.
-pub(super) fn open(file: &Path, text: &str) -> Value {
-    json!({"seq":1,"type":"request","command":"open","arguments":{"file":file,"fileContent":text}})
+/// Gets no response; `seq` must differ from the wire IDs of queries.
+pub(super) fn open(seq: u64, file: &Path, text: &str) -> Value {
+    json!({"seq":seq,"type":"request","command":"open","arguments":{"file":file,"fileContent":text}})
+}
+
+/// Gets no response; `seq` must differ from the wire IDs of queries.
+pub(super) fn close(seq: u64, file: &Path) -> Value {
+    json!({"seq":seq,"type":"request","command":"close","arguments":{"file":file}})
 }
 
 pub(super) fn query(id: u64, query: Query, file: &Path) -> Value {
