@@ -123,7 +123,6 @@ pub struct App {
     load_due: Option<Instant>,
     cache: ComparisonCache,
     watch: Option<watch::Watch>,
-    index_stamp: Option<watch::IndexStamp>,
     pub focus: Focus,
     pub review: Review,
     pub show_diff: bool,
@@ -177,7 +176,6 @@ impl App {
             load_due: None,
             cache: ComparisonCache::default(),
             watch: None,
-            index_stamp: None,
             focus: Focus::Files,
             review: Review::default(),
             show_diff: show_diff && config.view.show_diff,
@@ -249,9 +247,6 @@ impl App {
         let interval = self.preferences.watch_interval;
         let watch = (!interval.is_zero() && matches!(mode, Mode::Working | Mode::Base(_)))
             .then(|| watch::Watch::new(&self.repo, mode.clone(), interval))
-            .transpose()?;
-        self.index_stamp = (watch.is_none() && matches!(mode, Mode::Working | Mode::Staged))
-            .then(|| watch::IndexStamp::new(&self.repo))
             .transpose()?;
         self.install_comparison(mode, view, files, branch, watch);
         Ok(())
@@ -723,19 +718,20 @@ impl App {
             self.load();
             dirty = true;
         }
-        let Some(file) = self.loaded.as_ref() else {
-            return dirty;
-        };
-        let colors_changed = self.review.poll_colors();
-        self.semantic.tick(
-            file,
-            &self.review,
-            self.focus,
-            self.symbol_order,
-            &mut self.modal,
-            &mut self.notice,
-        ) || colors_changed
-            || dirty
+        if let Some(file) = self.loaded.as_ref() {
+            dirty |= self.review.poll_colors();
+            dirty |= self.semantic.tick(
+                file,
+                &self.review,
+                self.focus,
+                self.symbol_order,
+                &mut self.modal,
+                &mut self.notice,
+            );
+        }
+        // Highlights, lookups and readers may have started servers.
+        self.cap_servers();
+        dirty
     }
     pub fn key(&mut self, event: KeyEvent) -> Result<bool> {
         let key = event.code;
@@ -898,6 +894,9 @@ impl App {
             Action::Refresh => {
                 self.cache.clear();
                 self.refresh(self.mode.clone(), self.view)?;
+                // An explicit refresh also restarts the language servers.
+                let mode = self.mode.clone();
+                self.restart_servers(&mode);
             }
             Action::Commit if matches!(self.mode, Mode::Working | Mode::Staged) => {
                 self.modal = Some(Modal::Commit(Input::default()))

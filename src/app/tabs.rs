@@ -265,20 +265,39 @@ impl App {
         }
     }
 
-    /// Opens list entry `i`, which stays selected even if it can't be shown
-    /// (whole-file staging then still acts on it).
+    /// Opens list entry `i`, which stays selected even if it can't be shown.
     pub(super) fn open_file(&mut self, i: usize) -> Result<()> {
         self.index = i;
         self.load_due = None;
         let file = self.files[i].clone();
-        self.recorded(|app| app.open_target(app.mode.clone(), Target::Entry(file), None))
+        let result =
+            self.recorded(|app| app.open_target(app.mode.clone(), Target::Entry(file), None));
+        self.after_failed_open(result, i)
     }
 
     /// Opens a repository path, resolved in the live comparison's current
     /// state: the path list may know a file the change list doesn't yet.
     pub(super) fn open_path(&mut self, path: &str) -> Result<()> {
         self.sync_files()?;
-        self.recorded(|app| app.open_target(app.mode.clone(), Target::Path(path, None), None))
+        let result =
+            self.recorded(|app| app.open_target(app.mode.clone(), Target::Path(path, None), None));
+        match self.files.iter().position(|f| f.path == path) {
+            Some(i) => self.after_failed_open(result, i),
+            None => result,
+        }
+    }
+
+    /// A changed file that can't be shown (binary, too large) is still the
+    /// one Space stages: select it in the list and focus the list, never the
+    /// pane of the file that stays on screen.
+    fn after_failed_open(&mut self, result: Result<()>, i: usize) -> Result<()> {
+        if result.is_err() {
+            self.index = i;
+            self.load_due = None;
+            self.focus = Focus::Files;
+            self.list_mark = None;
+        }
+        result
     }
 
     /// Relists a live comparison's changes now, without waiting for the watcher.

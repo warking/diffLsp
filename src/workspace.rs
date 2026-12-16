@@ -137,7 +137,15 @@ impl Workspace {
         let sources = match mode {
             Mode::Working => [Index, Disk],
             Mode::Base(base) => [Tree(base.clone()), Disk],
-            Mode::Staged => [Tree("HEAD".into()), Index],
+            // The commit HEAD names now, not whenever the snapshot is first
+            // needed: servers are valid exactly while HEAD still names it.
+            Mode::Staged => [
+                Tree(
+                    repo.resolve("HEAD", "commit")
+                        .unwrap_or_else(|_| "HEAD".into()),
+                ),
+                Index,
+            ],
             Mode::Between(a, b) => [Tree(a.clone()), Tree(b.clone())],
         };
         sources.map(|source| Self {

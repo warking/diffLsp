@@ -58,7 +58,7 @@ fn index_side(mode: &Mode) -> Option<usize> {
 pub(super) struct Servers {
     mode: Mode,
     basis: Basis,
-    servers: crate::semantic::Suspended,
+    pub(super) servers: crate::semantic::Suspended,
 }
 
 /// Recently shown reviews keep their syntax colours. Content decides reuse,
@@ -154,8 +154,9 @@ impl App {
     /// target's while its snapshots are still valid; else starts afresh.
     fn switch_servers(&mut self, mode: &Mode) {
         if &self.mode == mode {
-            // Refreshing a commit pair can't change its snapshots.
-            if !matches!(mode, Mode::Between(..)) || !self.semantic.ready() {
+            // A refresh (staging included) keeps them: showing the next
+            // review restarts exactly the sides whose snapshots changed.
+            if !self.semantic.ready() {
                 self.restart_servers(mode);
             }
             return;
@@ -182,23 +183,37 @@ impl App {
             }
             None => self.restart_servers(mode),
         }
-        // Bound processes (and their snapshot copies) across comparisons.
-        let current = self.semantic.servers();
-        while self.servers.len() > SUSPENDED_SERVERS
-            || current
-                + self
-                    .servers
-                    .iter()
-                    .map(|s| s.servers.servers())
-                    .sum::<usize>()
-                > WARM_SERVERS
-                && !self.servers.is_empty()
-        {
+        while self.servers.len() > SUSPENDED_SERVERS {
             self.servers.pop_front();
+        }
+        self.cap_servers();
+    }
+
+    /// Bounds server processes (and their snapshot copies) across the shown
+    /// comparison, its lookup reader and the suspended ones: suspended go
+    /// first, then the shown comparison's idle ones.
+    pub(super) fn cap_servers(&mut self) {
+        let reader = matches!(
+            &self.modal,
+            Some(Modal::Peek(peek)) if matches!(
+                peek.expanded.as_ref().map(|e| &e.client),
+                Some(crate::navigation::ReaderClient::Dedicated(_))
+            )
+        );
+        let current = self.semantic.servers() + usize::from(reader);
+        let mut suspended: usize = self.servers.iter().map(|s| s.servers.servers()).sum();
+        while current + suspended > WARM_SERVERS
+            && let Some(dropped) = self.servers.pop_front()
+        {
+            suspended -= dropped.servers.servers();
+        }
+        if current > WARM_SERVERS {
+            self.semantic.trim(WARM_SERVERS - usize::from(reader));
         }
     }
 
-    fn restart_servers(&mut self, mode: &Mode) {
+    /// Restarts every server, e.g. on an explicit refresh.
+    pub(super) fn restart_servers(&mut self, mode: &Mode) {
         self.semantic.reset(&self.repo, mode);
         self.basis = Basis::now(&self.repo, mode);
     }
@@ -257,30 +272,27 @@ impl App {
             .read_stamps
             .take()
             .filter(|stamps| stamps.file.as_ref() == self.loaded.as_ref());
-        let changed = match &mut self.watch {
-            Some(w) => {
-                let stamps =
-                    read.unwrap_or_else(|| w.before_read(&self.repo, self.loaded.as_ref()));
-                w.record(stamps)
-            }
-            None => self
-                .index_stamp
-                .as_mut()
-                .is_some_and(watch::IndexStamp::changed),
-        };
+        if let Some(w) = &mut self.watch {
+            let stamps = read.unwrap_or_else(|| w.before_read(&self.repo, self.loaded.as_ref()));
+            w.record(stamps);
+        }
         self.semantic.close_file();
-        if changed && let Some(side) = index_side(&self.mode) {
-            // Staging leaves the worktree side's servers warm; a moved HEAD
-            // (Staged's other side) restarts both.
-            if self.basis.head.is_some()
-                && self.repo.resolve("HEAD", "commit").ok() != self.basis.head
-            {
-                let mode = self.mode.clone();
-                self.restart_servers(&mode);
-            } else {
-                self.semantic.reset_side(&self.repo, &self.mode, side);
-                self.basis.index = watch::IndexStamp::new(&self.repo).ok();
-            }
+        // Checked against what the servers' snapshots were taken from, however
+        // the change came (staging here, another tool, a moved HEAD): a moved
+        // HEAD restarts both sides, an index change only the index side.
+        if self.basis.head.is_some() && self.repo.resolve("HEAD", "commit").ok() != self.basis.head
+        {
+            let mode = self.mode.clone();
+            self.restart_servers(&mode);
+        } else if let Some(side) = index_side(&self.mode)
+            && !self
+                .basis
+                .index
+                .as_ref()
+                .is_some_and(watch::IndexStamp::unchanged)
+        {
+            self.semantic.reset_side(&self.repo, &self.mode, side);
+            self.basis.index = watch::IndexStamp::new(&self.repo).ok();
         }
         if fresh
             && let Some(f) = &self.loaded

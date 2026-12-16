@@ -654,6 +654,139 @@ fn open_files_picker_waits_for_a_pending_preview() -> Result<()> {
 }
 
 #[test]
+fn a_failed_open_selects_that_file_for_space_wherever_it_started() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    fs::write(repo.root.join("a"), "old\n")?;
+    commit(&repo)?;
+    fs::write(repo.root.join("a"), "new\n")?;
+    fs::write(repo.root.join("b"), b"\0binary")?;
+    for start_in_source in [true, false] {
+        let mut app = App::new(
+            Repo::from_root(repo.root.clone()),
+            Mode::Working,
+            true,
+            Some(false),
+            Default::default(),
+        )?;
+        let picker = if start_in_source {
+            app.open_path("a")?;
+            Char('/')
+        } else {
+            Char('p')
+        };
+        let mods = if start_in_source {
+            Mod::NONE
+        } else {
+            Mod::CONTROL
+        };
+        app.key(KeyEvent::new(picker, mods))?;
+        app.paste("b");
+        assert!(
+            app.key(Enter.into()).is_err(),
+            "binary files can't be shown"
+        );
+        assert_eq!(app.focus, Focus::Files);
+        app.key(Char(' ').into())?;
+        assert_eq!(app.repo.run(&["diff", "--cached", "--name-only"])?, "b\n");
+        app.repo.run(&["reset", "-q"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_moved_head_restarts_staged_servers_even_with_the_index_untouched() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for (name, text) in [("a", "1\n"), ("b", "1\n")] {
+        fs::write(repo.root.join(name), text)?;
+    }
+    commit(&repo)?;
+    fs::write(repo.root.join("a"), "2\n")?;
+    commit(&repo)?;
+    for name in ["a", "b"] {
+        fs::write(repo.root.join(name), "3\n")?;
+    }
+    repo.run(&["add", "-A"])?;
+    let mut app = App::new(repo, Mode::Staged, true, Some(false), Default::default())?;
+    app.open_file(0)?;
+    let before = app.semantic.workspace_ids().unwrap();
+    let head = app.repo.resolve("HEAD", "commit")?;
+    // Not a staging: only HEAD moves.
+    app.repo.run(&["update-ref", "HEAD", "HEAD^"])?;
+    app.open_file(1)?;
+    let after = app.semantic.workspace_ids().unwrap();
+    assert!(before[0] != after[0] && before[1] != after[1]);
+
+    // Suspended servers of a HEAD that moved since they started aren't resumed.
+    app.semantic.warm(0, "a.rs");
+    let parked = app.semantic.workspace_ids().unwrap();
+    app.refresh(Mode::Working, None)?;
+    app.repo.run(&["update-ref", "HEAD", &head])?;
+    app.refresh(Mode::Staged, None)?;
+    assert_ne!(app.semantic.workspace_ids().unwrap(), parked);
+    Ok(())
+}
+
+#[test]
+fn staging_keeps_the_worktree_side_servers_and_refresh_restarts_all() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    fs::write(repo.root.join("a.rs"), "fn a() {}\n")?;
+    commit(&repo)?;
+    fs::write(repo.root.join("a.rs"), "fn b() {}\n")?;
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.open_path("a.rs")?;
+    app.semantic.warm(1, "a.rs");
+    let before = app.semantic.workspace_ids().unwrap();
+    app.focus = Focus::Diff;
+    let row = app
+        .review
+        .rows
+        .iter()
+        .position(|r| r.hunk.is_some())
+        .unwrap();
+    app.review.goto_patch(row, 0);
+    app.key(Char(' ').into())?;
+    let after = app.semantic.workspace_ids().unwrap();
+    assert_ne!(before[0], after[0], "the index side follows the staging");
+    assert_eq!(before[1], after[1], "the worktree side stays warm");
+    assert_eq!(app.semantic.servers(), 1);
+    app.key(Char('r').into())?;
+    let refreshed = app.semantic.workspace_ids().unwrap();
+    assert!(refreshed[0] != after[0] && refreshed[1] != after[1]);
+    Ok(())
+}
+
+#[test]
+fn warm_servers_stay_within_the_cap_as_comparisons_start_theirs() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    fs::write(repo.root.join("a"), "1\n")?;
+    commit(&repo)?;
+    fs::write(repo.root.join("a"), "2\n")?;
+    repo.run(&["add", "a"])?;
+    fs::write(repo.root.join("a"), "3\n")?;
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    let warm = |app: &mut App| {
+        for side in 0..2 {
+            for path in ["a.rs", "b.py"] {
+                app.semantic.warm(side, path);
+            }
+        }
+    };
+    warm(&mut app);
+    app.refresh(Mode::Staged, None)?;
+    assert_eq!(app.servers.len(), 1, "the worktree's servers stay warm");
+    warm(&mut app);
+    app.tick();
+    let suspended: usize = app.servers.iter().map(|s| s.servers.servers()).sum();
+    assert!(app.semantic.servers() + suspended <= 6);
+    assert_eq!(app.semantic.servers(), 4);
+    // Over the cap within one comparison: idle ones go, least recent first.
+    warm(&mut app);
+    app.tick();
+    assert_eq!(app.semantic.servers(), 6);
+    Ok(())
+}
+
+#[test]
 fn stale_hunk_rejected_and_final_stage_keeps_unchanged_tab() -> Result<()> {
     let (_dir, repo) = fixture()?;
     let path = repo.root.join("a");

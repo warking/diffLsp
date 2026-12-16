@@ -36,13 +36,6 @@ impl IndexStamp {
     pub(super) fn unchanged(&self) -> bool {
         stamp(&self.path) == self.stamp
     }
-
-    pub(super) fn changed(&mut self) -> bool {
-        let stamp = stamp(&self.path);
-        let changed = stamp != self.stamp;
-        self.stamp = stamp;
-        changed
-    }
 }
 
 struct Scan {

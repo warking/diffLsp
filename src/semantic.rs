@@ -128,6 +128,34 @@ impl Semantic {
         let active = self.clients.iter().flatten().flatten().count();
         active + self.parked.iter().map(Vec::len).sum::<usize>()
     }
+    /// Drops parked servers, least recently used first, until at most `keep`
+    /// servers remain. Active ones serve the open file and stay.
+    pub fn trim(&mut self, keep: usize) {
+        while self.servers() > keep {
+            let Some(parked) = self
+                .parked
+                .iter_mut()
+                .filter(|p| !p.is_empty())
+                .max_by_key(|p| p.len())
+            else {
+                break;
+            };
+            parked.pop();
+        }
+    }
+    /// A warm server parked on `side`, as if a file at `path` had been read there.
+    #[cfg(test)]
+    pub(crate) fn warm(&mut self, side: usize, path: &str) {
+        let client = Client::serving(&self.workspaces.as_ref().unwrap()[side], path);
+        self.parked[side].insert(0, client);
+    }
+    /// Identity of the current workspaces: a reset side gets a new one.
+    #[cfg(test)]
+    pub(crate) fn workspace_ids(&self) -> Option<[u64; 2]> {
+        self.workspaces
+            .as_ref()
+            .map(|w| w.each_ref().map(Workspace::id))
+    }
     /// Sets the workspaces and their servers aside, warm: active clients are
     /// parked first. Leaves no workspace until `resume` or `reset`.
     pub fn suspend(&mut self) -> Suspended {
