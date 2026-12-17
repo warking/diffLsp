@@ -1125,14 +1125,18 @@ fn peek(
         start,
         p.row_count().saturating_sub(count),
     );
-    let mut hint = hint_bar(
-        keys,
-        &[
-            (None, "Enter peek"),
-            (Some(Action::OpenLocation), "open"),
-            (None, "Esc close"),
-        ],
-    );
+    let mut hint = if matches!(p.action, crate::navigation::Request::GotoDefinition) {
+        hint_bar(keys, &[(None, "Enter open"), (None, "Esc close")])
+    } else {
+        hint_bar(
+            keys,
+            &[
+                (None, "Enter peek"),
+                (Some(Action::OpenLocation), "open"),
+                (None, "Esc close"),
+            ],
+        )
+    };
     hint.push_str(&keys.list_hint(false));
     f.render_widget(
         Paragraph::new(hint).fg(palette().accent).bg(palette().bar),
@@ -1881,6 +1885,7 @@ fn hints(a: &App) -> String {
                 (Some(Action::Search), "find"),
                 (Some(Action::GotoLine), "line"),
                 (Some(Action::Symbols), "symbols"),
+                (Some(Action::GotoDefinition), "definition"),
                 (Some(Action::PeekDefinition), "peek"),
                 (Some(Action::References), "refs"),
             ],

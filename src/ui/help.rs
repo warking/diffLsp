@@ -90,6 +90,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (&[Bound(Action::Symbols)], "Find a symbol"),
             (&[Bound(Action::NextOccurrence)], "Next occurrence"),
             (&[Bound(Action::PrevOccurrence)], "Previous occurrence"),
+            (&[Bound(Action::GotoDefinition)], "Go to definition"),
             (&[Bound(Action::PeekDefinition)], "Peek definition"),
             (&[Bound(Action::References)], "List all references"),
         ],
@@ -507,6 +508,7 @@ fn groups_without_bound_shortcuts_are_hidden() {
         symbols = []\n\
         next_occurrence = []\n\
         prev_occurrence = []\n\
+        goto_definition = []\n\
         peek_definition = []\n\
         references = []\n";
     let keys = crate::config::Config::parse(config).unwrap().keys;

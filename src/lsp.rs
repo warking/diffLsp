@@ -456,6 +456,17 @@ impl Client {
         state.document.as_ref().map(|(path, _)| path.clone())
     }
 
+    pub(crate) fn answer_definition(&self, items: Vec<Location>) {
+        let mut state = self.mailbox.lock().unwrap();
+        let slot = Query::Lookup(Lookup::Definition, 0, 0).slot();
+        let request = state.wanted[slot].unwrap();
+        assert!(matches!(
+            request.query,
+            Query::Lookup(Lookup::Definition, ..)
+        ));
+        state.finish(request, Reply::Locations(request.id, Ok(items)));
+    }
+
     /// Answers the pending highlight request and returns its ID.
     pub(crate) fn answer_highlights(&self, hits: Vec<Range>) -> Option<u64> {
         let mut state = self.mailbox.lock().unwrap();

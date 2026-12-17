@@ -24,6 +24,7 @@ timeout_ms = 30000
 
 [keys]
 # Set only the actions you want to change. See README for the full list.
+# goto_definition = "ctrl+d"
 # peek_definition = "ctrl+k"
 # references = ["F12", "shift+F12"]
 # half_page_down = []

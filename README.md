@@ -9,7 +9,7 @@ Git and language servers run as external processes; diffLsp is a single native R
 - **Side-by-side review** — the repository-relative path wraps above both source panes. The previous, current and unified diff panes show the cursor position on their right borders. Resize the file list, either source pane or the unified diff, or hide the file list as needed. Intra-line highlighting uses stronger red and green backgrounds for changed text, even inside identifiers. Syntax highlighting and bracket pair guides help you follow changes.
 - **Any comparison** — worktree vs. index, index vs. `HEAD`, two arbitrary revisions, a branch, a commit, or a stash.
 - **Staging** — stage or unstage whole files, hunks, or a marked range of diff lines, then commit.
-- **Code intelligence on both sides** — symbol highlighting, symbol picker, peek definition with a hover summary (signature and docs), and all references. Each revision gets its own language server workspace, so historical code resolves against historical code.
+- **Code intelligence on both sides** — symbol highlighting, symbol picker, go to definition, peek definition with a hover summary (signature and docs), and all references. Each revision gets its own language server workspace, so historical code resolves against historical code.
 - **Navigation** — in-file search, go to line, next/previous occurrence of the highlighted symbol, and a minimap on the pane border showing the cursor and every occurrence.
 - **Review comments** — comment on a line or range, edit or delete comments, browse them with their quoted code in one list, and copy them all as Markdown for an AI agent.
 - **Configurable keys** — rebind any action in `~/.config/diffLsp/config.toml`.
@@ -120,9 +120,10 @@ Commit pairs stay pinned to their object IDs. Worktree and staged tabs follow li
 | `s`, `Ctrl+R`, `Cmd+R` | Pick a symbol in the current file |
 | `Tab` / `Shift+Tab` in Symbols | Cycle Name, File and Type order without clearing the search |
 | `Alt+G` / `Alt+Shift+G` | Next / previous occurrence of the highlighted symbol; stops at the first / last |
+| `F10` | Go to definition in a full tab. If there are multiple matches, select one and press `Enter` |
 | `F11` | Peek definition, with the symbol's signature and docs above the source |
 | `F12` | All references |
-| `o` in either lookup | Open the selected location or expanded reader cursor in a full tab |
+| `o` in a lookup | Open the selected location or expanded reader cursor in a full tab |
 
 Lookup jumps stay on the originating revision. Previous and Current results for a renamed file open the same tab on different sides. In the diff, removed lines use Previous; added and context lines use Current. Unchanged files still have both language-server contexts. External files, such as dependency sources, open read-only and can't be staged; lookups there use that side's language server for the same language. So do ignored files inside the repository, such as `node_modules` or `.venv` sources.
 
@@ -132,7 +133,7 @@ Symbols start in File order (line, then column). Name sorts alphabetically. Type
 
 Definition and reference lists group locations by file: each file heading shows its path and number of locations once, followed by every location's `line:col` and source line with the symbol emphasized. The selected location's heading stays at the top while its group scrolls, and the preview divider shows its relative path. Long lines are clipped around the symbol. The header shows the selected location, total locations and distinct file count, and a scrollbar on the right tracks longer lists. The preview below is syntax coloured.
 
-Press `Enter` on a result to read that file in the same popup. Use the usual cursor, word, line, page and half-page keys, `%` for matching brackets and `Alt+G` / `Alt+Shift+G` for highlighted occurrences. `Enter` returns to the selected result; `Esc` closes the lookup. Commands that would open another popup are disabled in the reader.
+In Peek definition and All references, press `Enter` on a result to read that file in the same popup. Use the usual cursor, word, line, page and half-page keys, `%` for matching brackets and `Alt+G` / `Alt+Shift+G` for highlighted occurrences. `Enter` returns to the selected result; `Esc` closes the lookup. Commands that would open another popup are disabled in the reader.
 
 `Cmd+R` needs a terminal that forwards the Super key (kitty keyboard protocol); `Ctrl+R` always works.
 
@@ -197,7 +198,8 @@ width = 70
 height = 70
 
 [keys]
-peek_definition = "ctrl+k"           # a string or list replaces the defaults
+goto_definition = "ctrl+d"           # a string or list replaces the defaults
+peek_definition = "ctrl+k"
 references = ["F12", "shift+F12"]
 half_page_down = []                  # unbind
 symbols = ["s", "ctrl+p"]
@@ -207,7 +209,7 @@ Omit `files_width` and `diff_height` to size panes automatically. Sizes are capp
 
 ### Popups
 
-Definition (`F11`), References (`F12`) and the comments list (`C`) share the size saved under `[popup]`. Use `Alt+←` / `Alt+→` for width and `Alt+↓` / `Alt+↑` for maximum height. For terminals that intercept horizontal shortcuts, `Shift+←` / `Shift+→` and `Alt+B` / `Alt+F` also work.
+Definition results (`F10` for multiple matches or `F11` to peek), References (`F12`) and the comments list (`C`) share the size saved under `[popup]`. Use `Alt+←` / `Alt+→` for width and `Alt+↓` / `Alt+↑` for maximum height. For terminals that intercept horizontal shortcuts, `Shift+←` / `Shift+→` and `Alt+B` / `Alt+F` also work.
 
 Dimensions are saved automatically as percentages of the terminal (40–80, in steps of 5). Short previews shrink to fit. Other popups keep their own sizes, so filtering a list leaves its search field in place.
 
@@ -261,7 +263,7 @@ A key is a character (`"G"` and `"g"` differ) or a named key (`tab`, `space`, `b
 | Search | `search` `search_next` `search_prev` `goto_line` |
 | Open files | `open_file` `open_tabs` `close_tab` `next_tab` `prev_tab` `history_back` `history_forward` |
 | Open files picker | `tab_here` `tab_close` `tab_close_others` `tab_close_group` |
-| Code intelligence | `symbols` `next_occurrence` `prev_occurrence` `peek_definition` `references` `open_location` |
+| Code intelligence | `symbols` `next_occurrence` `prev_occurrence` `goto_definition` `peek_definition` `references` `open_location` |
 | Staging and comments | `stage` `select` `comment` `comments` |
 | Comments list | `comment_edit` `comment_delete` `comment_copy` |
 | Comment editor | `comment_newline` |

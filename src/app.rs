@@ -418,8 +418,10 @@ impl App {
                 ));
             }
             Modal::Peek(mut peek) => {
-                if self.keys.action(config::Context::Peek, event) == Some(Action::OpenLocation) {
-                    if let Err(error) = self.open_location(&peek) {
+                if (key == Enter && matches!(peek.action, Request::GotoDefinition))
+                    || self.keys.action(config::Context::Peek, event) == Some(Action::OpenLocation)
+                {
+                    if let Err(error) = self.open_peek(&peek) {
                         self.modal = Some(Modal::Peek(peek));
                         return Err(error);
                     }
@@ -720,7 +722,7 @@ impl App {
         }
         if let Some(file) = self.loaded.as_ref() {
             dirty |= self.review.poll_colors();
-            dirty |= self.semantic.tick(
+            let (changed, definition) = self.semantic.tick(
                 file,
                 &self.review,
                 self.focus,
@@ -728,6 +730,19 @@ impl App {
                 &mut self.modal,
                 &mut self.notice,
             );
+            dirty |= changed;
+            if let Some(definition) = definition {
+                let item = definition.location;
+                if let Err(error) = self.open_location(
+                    definition.side,
+                    &definition.root,
+                    &item.path,
+                    item.line,
+                    item.column,
+                ) {
+                    self.notice = format!("{error:#}");
+                }
+            }
         }
         // Highlights, lookups and readers may have started servers.
         self.cap_servers();
@@ -867,6 +882,7 @@ impl App {
             Action::SearchNext | Action::SearchPrev => {
                 self.find(action == Action::SearchNext, false)?
             }
+            Action::GotoDefinition => self.request(Request::GotoDefinition)?,
             Action::PeekDefinition => self.request(Request::Lookup(Lookup::Definition))?,
             Action::References => self.request(Request::Lookup(Lookup::References))?,
             Action::NextTab | Action::PrevTab => self.cycle_tab(action == Action::NextTab)?,

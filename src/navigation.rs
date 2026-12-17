@@ -19,12 +19,14 @@ use std::{
 #[derive(Clone, Copy)]
 pub enum Request {
     Symbols,
+    GotoDefinition,
     Lookup(Lookup),
 }
 impl Request {
     pub fn title(self) -> &'static str {
         match self {
             Self::Symbols => "Symbols",
+            Self::GotoDefinition => "Go to definition",
             Self::Lookup(Lookup::Definition) => "Peek definition",
             Self::Lookup(Lookup::References) => "All references",
         }

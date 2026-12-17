@@ -360,6 +360,7 @@ actions! {
     Symbols "symbols" Normal ["s", "ctrl+r", "cmd+r"];
     NextOccurrence "next_occurrence" Normal ["alt+g"];
     PrevOccurrence "prev_occurrence" Normal ["alt+shift+g"];
+    GotoDefinition "goto_definition" Normal ["F10"];
     PeekDefinition "peek_definition" Normal ["F11"];
     References "references" Normal ["F12"];
     OpenLocation "open_location" Peek ["o"];

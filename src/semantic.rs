@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -35,6 +35,13 @@ pub struct Semantic {
     pub highlights: Highlights,
     /// The definition request whose hover is wanted; Loading until the hover arrives.
     hover: Option<(u64, Hover)>,
+}
+
+/// A unique definition to open in the originating revision.
+pub struct Definition {
+    pub side: usize,
+    pub root: PathBuf,
+    pub location: Location,
 }
 
 /// The workspaces and warm servers of a comparison that is not shown.
@@ -252,6 +259,7 @@ impl Semantic {
         let client = self.client(file.side_path(s), doc, s).context("LSP")?;
         match action {
             Request::Symbols => client.symbols(id),
+            Request::GotoDefinition => client.lookup(id, Lookup::Definition, doc.row, doc.utf16()),
             Request::Lookup(kind) => {
                 client.lookup(id, kind, doc.row, doc.utf16());
                 if kind == Lookup::Definition {
@@ -454,9 +462,10 @@ impl Semantic {
         symbol_order: SymbolOrder,
         modal: &mut Option<Modal>,
         notice: &mut String,
-    ) -> bool {
+    ) -> (bool, Option<Definition>) {
         self.reaper.reap();
         let mut dirty = false;
+        let mut definition = None;
         if let Some(Modal::Peek(peek)) = modal
             && let Some(reader) = &mut peek.expanded
         {
@@ -484,7 +493,13 @@ impl Semantic {
                             self.highlights.receive(id, result, notice)
                         }
                     }
-                    Reply::Locations(id, result) => self.on_locations(id, result, s, modal, notice),
+                    Reply::Locations(id, result) => {
+                        let Some(action) = waiting_for(modal.as_ref(), id) else {
+                            continue;
+                        };
+                        definition = self.on_locations((id, action), result, s, modal, notice);
+                        true
+                    }
                     Reply::Hover(id, result) => self.on_hover(id, result, file.side_path(s), modal),
                     Reply::Symbols(id, result) => {
                         on_symbols(id, result, s, symbol_order, modal, notice)
@@ -492,7 +507,7 @@ impl Semantic {
                 };
             }
         }
-        dirty
+        (dirty, definition)
     }
     fn poll(&self, s: usize) -> Option<Reply> {
         self.clients[s].as_ref()?.as_ref().ok()?.poll()
@@ -521,20 +536,24 @@ impl Semantic {
     }
     fn on_locations(
         &mut self,
-        id: u64,
+        (id, action): (u64, Request),
         result: Result<Vec<Location>>,
         s: usize,
         modal: &mut Option<Modal>,
         notice: &mut String,
-    ) -> bool {
-        let Some(action) = waiting_for(modal.as_ref(), id) else {
-            return false;
-        };
+    ) -> Option<Definition> {
         *modal = None;
         match result {
             Err(e) => *notice = lsp_notice(&e),
             Ok(items) if items.is_empty() => *notice = format!("{} · no results", action.title()),
-            Ok(items) => match self.workspaces.as_ref().unwrap()[s].prepare() {
+            Ok(mut items) => match self.workspaces.as_ref().unwrap()[s].prepare() {
+                Ok(root) if matches!(action, Request::GotoDefinition) && items.len() == 1 => {
+                    return Some(Definition {
+                        side: s,
+                        root,
+                        location: items.pop().unwrap(),
+                    });
+                }
                 Ok(root) => {
                     let mut peek = Peek::new(action, s, items, root);
                     if let Some((wanted, hover)) = &mut self.hover
@@ -544,10 +563,10 @@ impl Semantic {
                     }
                     *modal = Some(Modal::Peek(Box::new(peek)));
                 }
-                Err(e) => *notice = format!("Preview: {e:#}"),
+                Err(e) => *notice = format!("{}: {e:#}", action.title()),
             },
         }
-        true
+        None
     }
     fn on_hover(
         &mut self,
@@ -816,6 +835,71 @@ mod tests {
         }
         let new = app.semantic.workspaces.as_ref().unwrap()[0].prepare()?;
         assert_eq!(std::fs::read_to_string(new.join("dependency"))?, "staged");
+        Ok(())
+    }
+
+    #[test]
+    fn goto_definition_opens_only_a_live_unique_result_and_records_history() -> Result<()> {
+        use crate::app::App;
+        use crossterm::event::{KeyCode::*, KeyEvent, KeyModifiers};
+
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        std::fs::write(dir.path().join("caller.rs"), "    target()\n")?;
+        std::fs::write(dir.path().join("target.rs"), "first\n𐐀 target\n")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        app.key(Enter.into())?;
+        app.review.docs[1].set(0, 4);
+        app.semantic.trust = Some(true);
+        app.semantic.clients[1] = Some(Ok(app.semantic.serving(1, "caller.rs")));
+        let target = Location {
+            path: dir.path().join("target.rs"),
+            line: 1,
+            column: 3,
+            end: None,
+        };
+        let answer = |app: &mut App, items| {
+            let client = app.semantic.clients[1].as_ref().unwrap().as_ref().unwrap();
+            client.answer_definition(items);
+            app.tick();
+        };
+
+        app.key(F(10).into())?;
+        app.key(Esc.into())?;
+        answer(&mut app, vec![target.clone()]);
+        assert!(app.modal.is_none());
+        assert_eq!(app.loaded_path(), Some("caller.rs"));
+
+        app.key(F(10).into())?;
+        answer(&mut app, vec![]);
+        assert!(app.modal.is_none() && app.notice.contains("no results"));
+        assert_eq!(app.loaded_path(), Some("caller.rs"));
+
+        app.key(F(11).into())?;
+        answer(&mut app, vec![target.clone()]);
+        assert!(matches!(app.modal, Some(Modal::Peek(_))));
+        app.key(Esc.into())?;
+
+        app.key(F(10).into())?;
+        answer(&mut app, vec![target.clone()]);
+        assert!(app.modal.is_none());
+        assert_eq!(app.loaded_path(), Some("target.rs"));
+        assert_eq!((app.review.docs[1].row, app.review.docs[1].col), (1, 2));
+        app.key(KeyEvent::new(Char('o'), KeyModifiers::CONTROL))?;
+        assert_eq!(app.loaded_path(), Some("caller.rs"));
+        assert_eq!(app.review.docs[1].col, 4);
+
+        app.key(F(10).into())?;
+        let mut first = target.clone();
+        first.line = 0;
+        answer(&mut app, vec![first, target]);
+        assert_eq!(app.loaded_path(), Some("caller.rs"));
+        app.key(Down.into())?;
+        app.key(Enter.into())?;
+        assert!(app.modal.is_none());
+        assert_eq!(app.loaded_path(), Some("target.rs"));
+        assert_eq!(app.review.docs[1].row, 1);
         Ok(())
     }
 

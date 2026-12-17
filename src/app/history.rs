@@ -1,6 +1,7 @@
 //! Back/forward navigation across files, revisions and comparisons.
 use super::tabs::{Jump, Target};
 use super::*;
+use std::path::Path;
 
 const HISTORY_MAX: usize = 100;
 
@@ -161,33 +162,45 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn open_location(&mut self, peek: &Peek) -> Result<()> {
+    pub(super) fn open_peek(&mut self, peek: &Peek) -> Result<()> {
         let item = &peek.items[peek.index];
-        let mut path = peek
-            .relative(&item.path)
-            .to_str()
-            .context("Non-UTF-8 source path")?;
-        // Ignored files in the workspace (node_modules, .venv) aren't part of
-        // the comparison: open what the server read, read-only.
-        let file = File::resolve(&self.files, path, Some(peek.side))?;
-        if file.status == '='
-            && item.path.is_file()
-            && self.comparison(&self.mode.clone(), &file).is_err()
-        {
-            path = item.path.to_str().context("Non-UTF-8 source path")?;
-        }
         let (row, column) = if peek.expanded.is_some() {
             (peek.source.row, peek.source.utf16())
         } else {
             (item.line, item.column)
         };
+        self.open_location(peek.side, &peek.root, &item.path, row, column)
+    }
+
+    pub(super) fn open_location(
+        &mut self,
+        side: usize,
+        root: &Path,
+        source: &Path,
+        row: usize,
+        column: usize,
+    ) -> Result<()> {
+        let mut path = source
+            .strip_prefix(root)
+            .unwrap_or(source)
+            .to_str()
+            .context("Non-UTF-8 source path")?;
+        // Ignored files in the workspace (node_modules, .venv) aren't part of
+        // the comparison: open what the server read, read-only.
+        let file = File::resolve(&self.files, path, Some(side))?;
+        if file.status == '='
+            && source.is_file()
+            && self.comparison(&self.mode.clone(), &file).is_err()
+        {
+            path = source.to_str().context("Non-UTF-8 source path")?;
+        }
         let jump = Jump {
-            focus: Focus::source(peek.side),
+            focus: Focus::source(side),
             row,
             column,
             exact: true,
         };
-        let target = Target::Path(path, Some(peek.side));
+        let target = Target::Path(path, Some(side));
         self.recorded(|app| app.open_target(app.mode.clone(), target, Some(jump)))
     }
 }
