@@ -1,6 +1,7 @@
 # Place this file in $XDG_CONFIG_HOME/diffLsp/ or ~/.config/diffLsp/.
 # "review" would load themes/review.toml beside this file.
 theme = "cursor-dark-modern"
+# clipboard = "auto"       # auto, native, osc52, or a command such as ["tmux", "load-buffer", "-"]
 
 [view]
 show_files = true

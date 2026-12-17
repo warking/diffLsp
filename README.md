@@ -158,7 +158,18 @@ Revision comparisons are read-only.
 
 Commented lines get a green `●` in the gutter. The comments list shows each comment under the code it refers to: `Enter` jumps to the code, `e` edits, `x` deletes, `y` copies everything to the clipboard.
 
-The copied Markdown lists each comment with its file, line range, revision and quoted code, ready to paste into a coding agent. Comments live only for the session and are never written to the repository; quitting with uncopied comments asks for confirmation. The clipboard uses `pbcopy` on macOS, `clip.exe` on Windows, and `wl-copy`, `xclip` or `xsel` on Linux.
+The copied Markdown lists each comment with its file, line range, revision and quoted code, ready to paste into a coding agent. Comments live only for the session and are never written to the repository; quitting with uncopied comments asks for confirmation.
+
+The `clipboard` setting chooses where the copy goes:
+
+| Value | Behavior |
+| --- | --- |
+| `"auto"` (default) | In a Rex pane (`REX_BLOCK`) or an SSH session (`SSH_TTY`, `SSH_CONNECTION`), the terminal clipboard (OSC 52) on the machine you are typing at. Otherwise the native tools, falling back to OSC 52. |
+| `"native"` | `pbcopy` on macOS, `clip.exe` on Windows, `wl-copy`, `xclip` or `xsel` on Linux: the clipboard of the machine running diffLsp. |
+| `"osc52"` | Always the terminal clipboard. |
+| `["cmd", "arg", …]` | Any program that reads the text on stdin, such as a clipboard bridge. |
+
+OSC 52 needs a terminal that accepts it, such as Rex, kitty, WezTerm, Ghostty, Alacritty, foot or Windows Terminal; iTerm2 requires *Applications in terminal may access clipboard*. Inside tmux, diffLsp hands the text to `tmux load-buffer -w -`, which forwards it with the default `set-clipboard external`; older tmux needs `allow-passthrough on`. The terminal never confirms OSC 52, so the notice names the route instead.
 
 ## Configuration
 
@@ -176,6 +187,7 @@ Start with [config.toml](config.toml) or just the settings you need. Restart to 
 ```toml
 # config.toml
 theme = "review"                    # before any [section]
+clipboard = "auto"                  # auto, native, osc52 or ["cmd", "arg"]; see Review comments
 
 [view]
 show_files = true

@@ -3,6 +3,7 @@
 pub mod lsp;
 use crate::{
     app::{BranchFilter, SymbolOrder},
+    clipboard::Clipboard,
     theme::Theme,
 };
 
@@ -19,6 +20,7 @@ pub struct Config {
     pub view: View,
     pub lsp: lsp::Lsp,
     pub popup: PopupSize,
+    pub clipboard: Clipboard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,6 +244,10 @@ impl Config {
             if section == "theme" {
                 let name = value.as_str().context("`theme` must be a string")?;
                 config.theme = Some(Theme::load(dir, name)?);
+                continue;
+            }
+            if section == "clipboard" {
+                config.clipboard = Clipboard::parse(value)?;
                 continue;
             }
             let toml::Value::Table(settings) = value else {

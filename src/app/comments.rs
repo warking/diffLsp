@@ -1,16 +1,13 @@
 use super::*;
-use crate::review::SIDE_NAMES;
-use std::{
-    fmt::Write as _,
-    io::Write as _,
-    process::{Command, Stdio},
-};
+use crate::{clipboard::Clipboard, review::SIDE_NAMES};
+use std::fmt::Write as _;
 
 #[derive(Default)]
 pub struct Comments {
     pub items: Vec<Comment>,
     pub mark: Option<usize>,
     pub dirty: bool,
+    pub clipboard: Clipboard,
 }
 
 pub struct Comment {
@@ -73,35 +70,11 @@ impl Comments {
         }
         out
     }
-    fn copy(&mut self) -> Result<()> {
-        let text = self.feedback();
-        let programs: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
-            &[("/usr/bin/pbcopy", &[])]
-        } else if cfg!(windows) {
-            &[("clip.exe", &[])]
-        } else {
-            &[
-                ("wl-copy", &[]),
-                ("xclip", &["-selection", "clipboard"]),
-                ("xsel", &["--clipboard", "--input"]),
-            ]
-        };
-        for (program, args) in programs {
-            let Ok(mut child) = Command::new(program)
-                .args(*args)
-                .stdin(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            else {
-                continue;
-            };
-            let sent = child.stdin.take().unwrap().write_all(text.as_bytes());
-            if child.wait()?.success() && sent.is_ok() {
-                self.dirty = false;
-                return Ok(());
-            }
-        }
-        anyhow::bail!("Clipboard unavailable. Check pbcopy, wl-copy or xclip. Comments retained.")
+    /// Returns the route the text took, for the notice.
+    fn copy(&mut self) -> Result<String> {
+        let route = self.clipboard.copy(&self.feedback())?;
+        self.dirty = false;
+        Ok(route)
     }
 }
 
@@ -304,8 +277,8 @@ impl App {
                 }
                 (_, Some(Action::CommentCopy), _) => {
                     self.modal = Some(Modal::Comments(Panel::List(i)));
-                    self.comments.copy()?;
-                    self.notice = format!("Copied {count} review comments for agent");
+                    let route = self.comments.copy()?;
+                    self.notice = format!("Copied {count} review comments for agent via {route}");
                     return Ok(false);
                 }
                 (Esc, ..) | (_, _, Some(Action::Comments | Action::Quit)) => return Ok(false),

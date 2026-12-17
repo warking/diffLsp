@@ -187,7 +187,10 @@ impl App {
             modal: None,
             semantic: Semantic::new(trust, config.lsp),
             search: String::new(),
-            comments: Comments::default(),
+            comments: Comments {
+                clipboard: config.clipboard,
+                ..Comments::default()
+            },
             keys: config.keys,
             preferences: config.view,
             popup: config.popup,

@@ -1,5 +1,6 @@
 mod app;
 mod brackets;
+mod clipboard;
 mod config;
 mod git;
 mod highlight;
