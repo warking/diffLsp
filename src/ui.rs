@@ -416,7 +416,7 @@ fn minimap(
             overlap = true;
         } else {
             f.buffer_mut()[(inner.right(), row)]
-                .set_char('┃')
+                .set_char('▌')
                 .set_fg(active_theme().symbol_highlight.mark);
         }
     }
