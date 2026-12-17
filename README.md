@@ -120,9 +120,9 @@ Commit pairs stay pinned to their object IDs. Worktree and staged tabs follow li
 | `s`, `Ctrl+R`, `Cmd+R` | Pick a symbol in the current file |
 | `Tab` / `Shift+Tab` in Symbols | Cycle Name, File and Type order without clearing the search |
 | `Alt+G` / `Alt+Shift+G` | Next / previous occurrence of the highlighted symbol; stops at the first / last |
-| `F10` | Go to definition in a full tab. If there are multiple matches, select one and press `Enter` |
-| `F11` | Peek definition, with the symbol's signature and docs above the source |
-| `F12` | All references |
+| `F12` | Go to definition in a full tab. If there are multiple matches, select one and press `Enter` |
+| `Shift+F12` | Peek definition, with the symbol's signature and docs above the source |
+| `F11` | All references |
 | `o` in a lookup | Open the selected location or expanded reader cursor in a full tab |
 
 Lookup jumps stay on the originating revision. Previous and Current results for a renamed file open the same tab on different sides. In the diff, removed lines use Previous; added and context lines use Current. Unchanged files still have both language-server contexts. External files, such as dependency sources, open read-only and can't be staged; lookups there use that side's language server for the same language. So do ignored files inside the repository, such as `node_modules` or `.venv` sources.
@@ -200,7 +200,7 @@ height = 70
 [keys]
 goto_definition = "ctrl+d"           # a string or list replaces the defaults
 peek_definition = "ctrl+k"
-references = ["F12", "shift+F12"]
+references = ["F11", "shift+F11"]
 half_page_down = []                  # unbind
 symbols = ["s", "ctrl+p"]
 ```
@@ -209,7 +209,7 @@ Omit `files_width` and `diff_height` to size panes automatically. Sizes are capp
 
 ### Popups
 
-Definition results (`F10` for multiple matches or `F11` to peek), References (`F12`) and the comments list (`C`) share the size saved under `[popup]`. Use `Alt+←` / `Alt+→` for width and `Alt+↓` / `Alt+↑` for maximum height. For terminals that intercept horizontal shortcuts, `Shift+←` / `Shift+→` and `Alt+B` / `Alt+F` also work.
+Definition results (`F12` for multiple matches or `Shift+F12` to peek), References (`F11`) and the comments list (`C`) share the size saved under `[popup]`. Use `Alt+←` / `Alt+→` for width and `Alt+↓` / `Alt+↑` for maximum height. For terminals that intercept horizontal shortcuts, `Shift+←` / `Shift+→` and `Alt+B` / `Alt+F` also work.
 
 Dimensions are saved automatically as percentages of the terminal (40–80, in steps of 5). Short previews shrink to fit. Other popups keep their own sizes, so filtering a list leaves its search field in place.
 

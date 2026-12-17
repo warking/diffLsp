@@ -496,7 +496,7 @@ fn shortcuts_follow_the_keymap() {
         assert!(pages.contains("H Esc Close"));
         assert!(pages.contains("Ctrl+T") && !pages.contains("Ctrl+N"));
         assert!(pages.contains("Ctrl+P") && pages.contains("F8"));
-        assert!(!pages.contains("F11"), "{width}");
+        assert!(!pages.contains("Shift+F12"), "{width}");
         assert!(!pages.contains("List all references"), "{width}");
         assert!(pages.contains("Alt+Shift+F1"), "{width}");
     }

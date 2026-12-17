@@ -865,23 +865,23 @@ mod tests {
             app.tick();
         };
 
-        app.key(F(10).into())?;
+        app.key(F(12).into())?;
         app.key(Esc.into())?;
         answer(&mut app, vec![target.clone()]);
         assert!(app.modal.is_none());
         assert_eq!(app.loaded_path(), Some("caller.rs"));
 
-        app.key(F(10).into())?;
+        app.key(F(12).into())?;
         answer(&mut app, vec![]);
         assert!(app.modal.is_none() && app.notice.contains("no results"));
         assert_eq!(app.loaded_path(), Some("caller.rs"));
 
-        app.key(F(11).into())?;
+        app.key(KeyEvent::new(F(12), KeyModifiers::SHIFT))?;
         answer(&mut app, vec![target.clone()]);
         assert!(matches!(app.modal, Some(Modal::Peek(_))));
         app.key(Esc.into())?;
 
-        app.key(F(10).into())?;
+        app.key(F(12).into())?;
         answer(&mut app, vec![target.clone()]);
         assert!(app.modal.is_none());
         assert_eq!(app.loaded_path(), Some("target.rs"));
@@ -890,7 +890,7 @@ mod tests {
         assert_eq!(app.loaded_path(), Some("caller.rs"));
         assert_eq!(app.review.docs[1].col, 4);
 
-        app.key(F(10).into())?;
+        app.key(F(12).into())?;
         let mut first = target.clone();
         first.line = 0;
         answer(&mut app, vec![first, target]);

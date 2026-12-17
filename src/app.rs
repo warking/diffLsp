@@ -1096,6 +1096,7 @@ mod tests {
             ] {
                 app.key(key.into())?;
             }
+            app.key(KeyEvent::new(F(12), Mod::SHIFT))?;
             for c in ['f', 'g', 'r'] {
                 app.key(KeyEvent::new(Char(c), Mod::CONTROL))?;
             }
