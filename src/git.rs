@@ -1,7 +1,7 @@
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -405,6 +405,53 @@ fn regular_bytes(path: &Path, meta: &fs::Metadata) -> Result<Vec<u8>> {
         path.display()
     );
     Ok(bytes)
+}
+
+/// The bytes of the `diff --git` section comparing `old` to `new` in `patch`.
+fn section(patch: &str, old: &str, new: &str) -> Option<Range<usize>> {
+    let header = format!("diff --git {} {}\n", quoted("a/", old), quoted("b/", new));
+    let start = if patch.starts_with(&header) {
+        0
+    } else {
+        patch.find(&format!("\n{header}"))? + 1
+    };
+    // Hunk lines start with a space, +, - or \, never with `diff`.
+    let body = start + header.len();
+    let end = patch[body..]
+        .find("\ndiff --git ")
+        .map_or(patch.len(), |n| body + n + 1);
+    Some(start..end)
+}
+
+/// `prefix` + `path` as a `diff --git` header names it with
+/// core.quotePath=false: C-quoted when it holds a control char, `"` or `\`.
+fn quoted(prefix: &str, path: &str) -> String {
+    let name = format!("{prefix}{path}");
+    if !name.contains(|c: char| c.is_ascii_control() || c == '"' || c == '\\') {
+        return name;
+    }
+    let mut out = String::from("\"");
+    for c in name.chars() {
+        match c {
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "\\{:03o}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn worktree_text(root: &Path, path: &str) -> Result<String> {
@@ -816,6 +863,10 @@ impl Repo {
         } else {
             "--find-renames"
         });
+        if file.status == 'C' {
+            // Status lists copies only when configured to; pair them here too.
+            diff.arg("--find-copies");
+        }
         diff.args([
             "--no-ext-diff",
             "--no-textconv",
@@ -888,10 +939,20 @@ impl Repo {
         } else {
             check(out)?
         };
+        let mut patch = text(bytes)?;
+        if !untracked && file.old_path != file.path {
+            // A copy's source, or a new file under a renamed one's old name,
+            // has a section of its own.
+            let range = section(&patch, &file.old_path, &file.path).with_context(|| {
+                format!("Git did not pair {} with {}", file.old_path, file.path)
+            })?;
+            patch.truncate(range.end);
+            patch.drain(..range.start);
+        }
         Ok(Comparison {
             old: old.map(Into::into),
             new: new.map(Into::into),
-            patch: text(bytes)?.into(),
+            patch: patch.into(),
         })
     }
 
@@ -1349,6 +1410,27 @@ mod tests {
         rename.status = 'C';
         let files = [rename, added];
         assert_eq!(File::resolve(&files, "source", Some(0))?.status, '=');
+        Ok(())
+    }
+
+    #[test]
+    fn staged_copy_shows_only_its_own_section() -> Result<()> {
+        let (_dir, repo) = setup()?;
+        repo.run(&["config", "status.renames", "copies"])?;
+        let lines = "one\ntwo\nthree\nfour\nfive\n";
+        fs::write(repo.root.join("source"), lines)?;
+        repo.run(&["add", "."])?;
+        commit(&repo)?;
+        fs::write(repo.root.join("copy\t\"name\""), lines)?;
+        fs::write(repo.root.join("source"), format!("{lines}six\n"))?;
+        repo.run(&["add", "."])?;
+        let files = repo.files(&Staged)?;
+        let copy = File::resolve(&files, "copy\t\"name\"", Some(1))?;
+        assert_eq!((copy.status, copy.old_path.as_str()), ('C', "source"));
+        let patch = repo.load(&Staged, &copy)?.patch;
+        assert!(patch.starts_with("diff --git a/source \"b/copy\\t\\\"name\\\"\"\n"));
+        assert_eq!(patch.matches("diff --git").count(), 1);
+        assert!(patch.contains("\ncopy from source\n"));
         Ok(())
     }
 

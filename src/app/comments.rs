@@ -208,7 +208,16 @@ impl App {
             _ => None,
         };
         let (mode, path) = (n.mode.clone(), n.file.clone());
-        self.open_target(mode, super::tabs::Target::Path(&path, side), None)?;
+        use super::tabs::Target;
+        let mut opened = self.open_target(mode.clone(), Target::Path(&path, side), None);
+        // The commented side may be gone (a file deleted from disk): the other
+        // side of the same path still opens, and the check below reports it.
+        if opened.is_err()
+            && let Some(s) = side
+        {
+            opened = self.open_target(mode, Target::Path(&path, Some(1 - s)), None);
+        }
+        opened?;
         self.clear_marks();
         let n = &self.comments.items[i];
         let r = &mut self.review;
@@ -333,15 +342,19 @@ impl App {
     }
     pub fn paste(&mut self, text: &str) {
         match &mut self.modal {
-            Some(Modal::Comments(Panel::Edit { input, .. })) => {
-                input.paste(&text.replace("\r\n", "\n").replace('\r', "\n"))
-            }
-            Some(Modal::Search(input) | Modal::Commit(input)) => input.paste(text.trim_end()),
+            Some(Modal::Comments(Panel::Edit { input, .. })) => input.paste(&newlines(text)),
+            Some(Modal::Commit(input)) => input.paste(&newlines(text.trim_end())),
+            Some(Modal::Search(input)) => input.paste(text.trim_end()),
             Some(Modal::Line(input)) => input.paste(&digits(text)),
             Some(Modal::Pick(p)) => p.paste(text),
             _ => {}
         }
     }
+}
+
+/// `text` with CR LF and CR line breaks as LF, for the multi-line editors.
+fn newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// The ASCII digits of `text`, for the line-number field.

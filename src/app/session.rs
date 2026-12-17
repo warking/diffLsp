@@ -23,26 +23,32 @@ const WARM_SERVERS: usize = 6;
 #[derive(Default)]
 pub(super) struct Basis {
     index: Option<watch::IndexStamp>,
-    head: Option<String>,
+    /// HEAD in Staged, `Some(None)` while unborn: the first commit moves it.
+    head: Option<Option<String>>,
 }
 
 impl Basis {
     fn now(repo: &Repo, mode: &Mode) -> Self {
         Self {
             index: index_side(mode).and_then(|_| watch::IndexStamp::new(repo).ok()),
-            head: matches!(mode, Mode::Staged)
-                .then(|| repo.resolve("HEAD", "commit").ok())
-                .flatten(),
+            head: matches!(mode, Mode::Staged).then(|| head(repo)),
         }
     }
 
     fn valid(&self, repo: &Repo) -> bool {
-        self.index.as_ref().is_none_or(watch::IndexStamp::unchanged)
-            && self
-                .head
-                .as_ref()
-                .is_none_or(|head| repo.resolve("HEAD", "commit").ok().as_ref() == Some(head))
+        self.index.as_ref().is_none_or(watch::IndexStamp::unchanged) && !self.head_moved(repo)
     }
+
+    fn head_moved(&self, repo: &Repo) -> bool {
+        self.head
+            .as_ref()
+            .is_some_and(|recorded| *recorded != head(repo))
+    }
+}
+
+/// The commit HEAD names; None while the branch is unborn.
+fn head(repo: &Repo) -> Option<String> {
+    repo.resolve("HEAD", "commit").ok()
 }
 
 /// The side whose snapshot is the index: only it goes stale when staging.
@@ -280,8 +286,7 @@ impl App {
         // Checked against what the servers' snapshots were taken from, however
         // the change came (staging here, another tool, a moved HEAD): a moved
         // HEAD restarts both sides, an index change only the index side.
-        if self.basis.head.is_some() && self.repo.resolve("HEAD", "commit").ok() != self.basis.head
-        {
+        if self.basis.head_moved(&self.repo) {
             let mode = self.mode.clone();
             self.restart_servers(&mode);
         } else if let Some(side) = index_side(&self.mode)
@@ -364,5 +369,38 @@ impl App {
             self.paths = Some((self.mode.clone(), paths.clone()));
         }
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_commit_invalidates_servers_started_on_an_unborn_head() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        std::fs::write(dir.path().join("a"), "a\n")?;
+        repo.run(&["add", "a"])?;
+        let mut basis = Basis::now(&repo, &Mode::Staged);
+        // Only HEAD decides, whether or not committing rewrites the index.
+        basis.index = None;
+        assert!(basis.valid(&repo));
+        repo.run(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "first",
+        ])?;
+        assert!(basis.head_moved(&repo));
+        assert!(!basis.valid(&repo));
+        Ok(())
     }
 }

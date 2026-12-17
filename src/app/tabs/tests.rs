@@ -243,6 +243,33 @@ fn diff_lookup_uses_its_source_side_and_expanded_peek_opens_at_the_cursor() -> R
 }
 
 #[test]
+fn comment_on_a_deleted_file_reports_the_missing_side() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    let path = repo.root.join("gone.rs");
+    fs::write(&path, "first\n")?;
+    commit(&repo)?;
+    fs::write(&path, "second\n")?;
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.key(Enter.into())?;
+    app.focus = Focus::New;
+    app.key(Char('a').into())?;
+    app.paste("note");
+    app.key(Enter.into())?;
+    assert_eq!(app.comments.items[0].side, Focus::New);
+    fs::remove_file(&path)?;
+    app.refresh(Mode::Working, None)?;
+    app.key(Char('C').into())?;
+    app.key(Enter.into())?;
+    assert_eq!(
+        app.notice,
+        "Commented side no longer available · comment retained"
+    );
+    assert_eq!(app.loaded_path(), Some("gone.rs"));
+    assert_eq!(app.comments.items.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn open_any_file_in_clean_comparison_and_manage_groups() -> Result<()> {
     let (_dir, repo) = fixture()?;
     for name in ["a", "b"] {

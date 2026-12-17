@@ -1,4 +1,4 @@
-use crate::text::{self, width};
+use crate::text::{self, graphemes, width};
 use crate::{
     app::{App, Input, Modal},
     config::Action,
@@ -218,32 +218,38 @@ fn code(
     let right = scroll + area.width as usize;
     let buf = f.buffer_mut();
     let (mut x, mut unit, mut chars) = (0, 0, 0);
-    // The last drawn cell, which zero-width chars (combining marks, ZWJ) join.
+    // The last drawn cell, which zero-width clusters (a lone ZWSP) join.
     let mut last = None;
     let mut ranges = paint.ranges;
     let mut matches = line.match_indices(paint.search).peekable();
-    for (i, (offset, c)) in line.char_indices().enumerate() {
-        chars = i + 1;
-        let w = width(c);
+    // One cell symbol per cluster, measured as ratatui's diff measures it.
+    for (offset, g) in graphemes(line) {
+        let first = chars;
+        let mut units = 0;
+        for c in g.chars() {
+            chars += 1;
+            units += c.len_utf16();
+        }
+        let caret = cursor.is_some_and(|cursor| (first..chars).contains(&cursor));
+        let w = width(g);
         if w == 0 {
             if let Some(pos) = last {
                 let cell: &mut ratatui::buffer::Cell = &mut buf[pos];
-                if !c.is_control() {
-                    let symbol = format!("{}{c}", cell.symbol());
-                    cell.set_symbol(&symbol);
-                }
-                if Some(i) == cursor {
+                let symbol = format!("{}{g}", cell.symbol());
+                cell.set_symbol(&symbol);
+                if caret {
                     cell.set_style(caret_style());
                 }
             }
-            unit += c.len_utf16();
+            unit += units;
             continue;
         }
         if x >= right {
             break;
         }
         last = None;
-        if (x >= scroll && x + w <= right) || (c == '\t' && x + w > scroll) {
+        let tab = g == "\t";
+        if (x >= scroll && x + w <= right) || (tab && x + w > scroll) {
             // Later layers win: syntax, changed spans, semantic ranges, search, caret.
             let mut style = Style::new();
             if let Some(byte) = offset.checked_sub(paint.prefix) {
@@ -261,9 +267,9 @@ fn code(
                 {
                     style = style.bg(bg);
                 }
-            } else if c == '+' {
+            } else if g.starts_with('+') {
                 style = style.fg(palette().added);
-            } else if c == '-' {
+            } else if g.starts_with('-') {
                 style = style.fg(palette().removed);
             }
             let mut hit = None;
@@ -294,29 +300,29 @@ fn code(
                 }
             }
             // A tab expands to blank cells, possibly clipped at either edge.
-            if c == '\t' {
+            if tab {
                 for col in (x + 1).max(scroll)..(x + w).min(right) {
                     buf[(area.x + (col - scroll) as u16, area.y)].set_style(style);
                 }
                 if x < scroll {
                     x += w;
-                    unit += c.len_utf16();
+                    unit += units;
                     continue;
                 }
             }
-            if Some(i) == cursor {
+            if caret {
                 style = style.patch(caret_style());
             }
             let pos = (area.x + (x - scroll) as u16, area.y);
             let cell = &mut buf[pos];
             cell.set_style(style);
-            if !c.is_control() {
-                cell.set_char(c);
+            if !text::is_control(g) {
+                cell.set_symbol(g);
                 last = Some(pos);
             }
         }
         x += w;
-        unit += c.len_utf16();
+        unit += units;
     }
     // A caret past the last char (or on an empty line) takes the next free cell.
     if cursor.is_some_and(|cursor| cursor >= chars) && x >= scroll && x < right {
@@ -327,9 +333,8 @@ fn code(
 /// A single-line text field scrolled to keep the caret visible. The caller
 /// sets the row's base style.
 fn field(f: &mut Frame, area: Rect, input: &Input) {
-    let before = &input.text[..input.cursor];
-    let scroll = hscroll(before.chars().map(width).sum(), area.width, 1);
-    let cursor = before.chars().count();
+    let cursor = input.text[..input.cursor].chars().count();
+    let scroll = hscroll(text::cells(&input.text, cursor), area.width, 1);
     code(f, area, &input.text, scroll, Some(cursor), Paint::default());
 }
 
@@ -345,26 +350,34 @@ impl EditorRows {
         let (mut x, mut y) = (0usize, 0usize);
         let mut caret = (0, 0);
         let mut rows = vec![String::new()];
-        let end = std::iter::once((input.text.len(), ' '));
-        for (i, c) in input.text.char_indices().chain(end) {
-            let cw = width(c);
-            if x > 0 && x + cw > columns as usize && c != '\n' {
+        // The caret after the text takes a cell of its own.
+        let end = std::iter::once((input.text.len(), " "));
+        for (i, g) in graphemes(&input.text).chain(end) {
+            let newline = g.ends_with('\n');
+            // Other control chars are neither drawn nor given a cell.
+            let cw = if text::is_control(g) && g != "\t" {
+                0
+            } else {
+                width(g)
+            };
+            // A caret on a zero-width cluster needs a cell in the row too.
+            if x > 0 && x + cw.max(1) > columns as usize && !newline {
                 rows.push(String::new());
                 x = 0;
                 y += 1;
             }
-            if i == input.cursor {
+            if (i..i + g.len()).contains(&input.cursor) {
                 caret = (x, y);
             }
-            if c == '\n' {
+            if newline {
                 rows.push(String::new());
                 x = 0;
                 y += 1;
             } else {
-                if c == '\t' {
+                if g == "\t" {
                     rows[y].push_str(text::TAB);
-                } else if !c.is_control() {
-                    rows[y].push(c);
+                } else if cw > 0 {
+                    rows[y].push_str(g);
                 }
                 x += cw;
             }
@@ -381,8 +394,11 @@ impl EditorRows {
         for (line, row) in rows.iter().skip(first).zip(area.rows()) {
             f.render_widget(line.as_str().fg(palette().text), row);
         }
-        f.buffer_mut()[(area.x + caret.0 as u16, area.y + (caret.1 - first) as u16)]
-            .set_style(caret_style());
+        // Wrapping keeps the caret inside any pane with at least one cell.
+        if area.height > 0 && caret.0 < area.width as usize {
+            f.buffer_mut()[(area.x + caret.0 as u16, area.y + (caret.1 - first) as u16)]
+                .set_style(caret_style());
+        }
         (first, rows.len().saturating_sub(area.height as usize))
     }
 }
@@ -785,14 +801,14 @@ fn summary_rows(
         Hover::Loading => rows.push(SummaryRow::Docs("Loading symbol summary…".into())),
         Hover::Ready(summary, colors) => {
             // Wrap long signatures by rendering the same line at successive
-            // offsets, breaking between chars so wide chars move down whole.
+            // offsets, breaking between clusters so wide ones move down whole.
             // Code rows are indented by one cell, so each row holds width - 1 cells.
             let span = width.saturating_sub(1).max(1);
             for (k, line) in summary.code.lines().enumerate() {
                 let tokens = colors.get(k).map_or(&[][..], Vec::as_slice);
                 rows.push(SummaryRow::Code(line, tokens, 0));
                 let (mut x, mut start) = (0, 0);
-                for w in line.chars().map(self::width) {
+                for w in graphemes(line).map(|(_, g)| text::width(g)) {
                     if x > start && x + w > start + span {
                         rows.push(SummaryRow::Code(line, tokens, x));
                         start = x;
@@ -930,11 +946,11 @@ fn reference_spans(line: &str, symbol: std::ops::Range<usize>, width: usize) -> 
     // The longest prefix of `text` within `cells`, and the cells it takes.
     let fit = |text: &str, cells: usize| -> (usize, usize) {
         let mut used = 0;
-        for (n, c) in text.char_indices() {
-            if used + text::width(c) > cells {
+        for (n, g) in graphemes(text) {
+            if used + text::width(g) > cells {
                 return (n, used);
             }
-            used += text::width(c);
+            used += text::width(g);
         }
         (text.len(), used)
     };
@@ -946,14 +962,13 @@ fn reference_spans(line: &str, symbol: std::ops::Range<usize>, width: usize) -> 
         // Keep the symbol in view: on overflow, at most a third of the row precedes it.
         let keep = (width / 3).max(8);
         let mut used = 0;
-        let cut = before
-            .char_indices()
+        let cut = graphemes(before)
             .rev()
-            .find(|&(_, c)| {
-                used += text::width(c);
+            .find(|&(_, g)| {
+                used += text::width(g);
                 used > keep
             })
-            .map(|(n, c)| n + c.len_utf8());
+            .map(|(n, g)| n + g.len());
         match cut {
             Some(n) => ("…", &before[n..]),
             None => ("", before),
@@ -979,15 +994,15 @@ fn reference_spans(line: &str, symbol: std::ops::Range<usize>, width: usize) -> 
 /// `text` within `cells` columns, clipped from the left behind `…` so its
 /// end (a file name, `:line`) stays visible.
 fn clip_left(text: &str, cells: usize) -> std::borrow::Cow<'_, str> {
-    if text.chars().map(width).sum::<usize>() <= cells {
+    if text::str_width(text) <= cells {
         return text.into();
     }
     let Some(mut free) = cells.checked_sub(1) else {
         return "".into();
     };
     let mut start = text.len();
-    for (i, c) in text.char_indices().rev() {
-        let Some(rest) = free.checked_sub(width(c)) else {
+    for (i, g) in graphemes(text).rev() {
+        let Some(rest) = free.checked_sub(width(g)) else {
             break;
         };
         free = rest;
@@ -1488,7 +1503,7 @@ fn modal(f: &mut Frame, a: &App, m: &Modal) {
         Modal::Commit(input) => {
             let title = "Commit staged · Enter confirm · Esc cancel";
             let rect = popup(f, 74, 6);
-            let editor = EditorRows::new(input, rect.width - 2);
+            let editor = EditorRows::new(input, rect.width.saturating_sub(2));
             let inner = panel(f, rect, title, true);
             let (first, max) = editor.draw(f, inner);
             scrollbar(f, rect.inner(Margin::new(0, 1)), first, max);
@@ -1546,7 +1561,7 @@ pub fn diff_height(a: &App, body: u16) -> u16 {
         .min(body)
 }
 
-/// Wrap without losing spaces in filenames or splitting a wide character.
+/// Wrap without losing spaces in filenames or splitting a cluster.
 fn path_rows(mut path: &str, columns: u16) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         if path.is_empty() {
@@ -1556,8 +1571,8 @@ fn path_rows(mut path: &str, columns: u16) -> impl Iterator<Item = &str> {
             return Some(std::mem::take(&mut path));
         }
         let mut used = 0;
-        for (i, ch) in path.char_indices() {
-            used += width(ch);
+        for (i, g) in graphemes(path) {
+            used += width(g);
             if used > columns as usize && i > 0 {
                 let (row, rest) = path.split_at(i);
                 path = rest;
@@ -2016,11 +2031,7 @@ mod tests {
         let at = line.find('x').unwrap();
         let spans = reference_spans(&line, at..at + 1, 17);
         assert_eq!(spans[2].content, "x");
-        let cells: usize = spans
-            .iter()
-            .flat_map(|s| s.content.chars())
-            .map(text::width)
-            .sum();
+        let cells: usize = spans.iter().map(|s| text::str_width(&s.content)).sum();
         assert!(cells <= 17, "{cells}");
         Ok(())
     }
@@ -2031,7 +2042,7 @@ mod tests {
         let rows: Vec<_> = path_rows(path, 7).collect();
         assert_eq!(rows.concat(), path);
         for row in rows {
-            assert!(row.chars().map(width).sum::<usize>() <= 7);
+            assert!(text::str_width(row) <= 7);
         }
     }
 
@@ -2332,6 +2343,47 @@ mod tests {
             .unwrap();
         assert_eq!(frame.buffer[(0, 1)].bg, palette().accent);
         assert_eq!(frame.buffer[(2, 0)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn editor_keeps_marks_with_their_base_and_skips_control_chars() {
+        let layout = |text: &str, cursor| {
+            let editor = EditorRows::new(
+                &Input {
+                    text: text.into(),
+                    cursor,
+                },
+                2,
+            );
+            (editor.rows, editor.caret)
+        };
+        // A caret on a mark after a full row stays on its base's cell.
+        // The caret after the text keeps its blank cell.
+        let rows = vec!["ab\u{301}".into(), " ".into()];
+        assert_eq!(layout("ab\u{301}", 2), (rows, (1, 0)));
+        assert_eq!(layout("a\x1bb", 3), (vec!["ab".into(), " ".into()], (0, 1)));
+        let mut terminal = Terminal::new(TestBackend::new(2, 1)).unwrap();
+        let input = Input {
+            text: "ab\u{301}".into(),
+            cursor: 2,
+        };
+        let frame = terminal
+            .draw(|f| {
+                EditorRows::new(&input, f.area().width).draw(f, f.area());
+            })
+            .unwrap();
+        assert_eq!(frame.buffer[(1, 0)].bg, palette().accent);
+    }
+
+    #[test]
+    fn code_draws_emoji_sequences_as_one_wide_symbol() {
+        let mut terminal = Terminal::new(TestBackend::new(4, 1)).unwrap();
+        let frame = terminal
+            .draw(|f| code(f, f.area(), "❤\u{fe0f}a", 0, Some(1), Paint::default()))
+            .unwrap();
+        assert_eq!(frame.buffer[(0, 0)].symbol(), "❤\u{fe0f}");
+        assert_eq!(frame.buffer[(0, 0)].bg, palette().accent);
+        assert_eq!(frame.buffer[(2, 0)].symbol(), "a");
     }
 
     #[test]

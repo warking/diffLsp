@@ -205,19 +205,22 @@ fn changed_spans(old: &str, new: &str) -> [Vec<Range<usize>>; 2] {
     spans
 }
 
-fn header(line: &str) -> Option<[usize; 2]> {
+/// The zero-based first rows and the line counts of both sides of a hunk
+/// header `@@ -start,count +start,count @@` (a missing count is one).
+fn header(line: &str) -> Option<[[usize; 2]; 2]> {
     let mut parts = line.strip_prefix("@@ -")?.split_whitespace();
-    let start = |s: &str| {
-        s.split(',')
-            .next()?
-            .parse::<usize>()
-            .ok()
-            .map(|n| n.saturating_sub(1))
+    let range = |s: &str| -> Option<[usize; 2]> {
+        let (start, count) = s.split_once(',').unwrap_or((s, "1"));
+        Some([
+            start.parse::<usize>().ok()?.saturating_sub(1),
+            count.parse().ok()?,
+        ])
     };
-    Some([
-        start(parts.next()?)?,
-        start(parts.next()?.strip_prefix('+')?)?,
-    ])
+    let [old, new] = [
+        range(parts.next()?)?,
+        range(parts.next()?.strip_prefix('+')?)?,
+    ];
+    Some([[old[0], new[0]], [old[1], new[1]]])
 }
 
 impl Review {
@@ -255,21 +258,36 @@ impl Review {
             ..Self::default()
         };
         let mut next = [0; 2];
+        // Lines of the current hunk still to come on each side.
+        let mut left = [0; 2];
         let mut hunk = None;
         let mut first_change = false;
         for (i, line) in r.patch.text.lines().enumerate() {
-            if let Some(at) = header(line) {
+            if let Some([at, count]) = header(line) {
                 r.gaps.push(next);
-                next = at;
+                // A typechange is a deletion and a creation, each in a section
+                // of its own: rows never run backwards.
+                next = [at[0].max(next[0]), at[1].max(next[1])];
+                left = count;
                 hunk = Some(r.hunks.len());
                 r.hunks.push(i);
                 first_change = true;
+            } else if line.starts_with("diff --git ") {
+                hunk = None;
             }
             let mut row = Row {
                 hunk,
                 ..Row::default()
             };
-            if hunk.is_some() && line.starts_with([' ', '+', '-']) {
+            // The counts end the body: the next section's `---` and `+++`
+            // headers are no changes.
+            let body = match line.as_bytes().first() {
+                Some(b' ') => left[0] > 0 && left[1] > 0,
+                Some(b'-') => left[0] > 0,
+                Some(b'+') => left[1] > 0,
+                _ => false,
+            };
+            if hunk.is_some() && body {
                 row.change = !line.starts_with(' ');
                 if row.change && first_change {
                     *r.hunks.last_mut().unwrap() = i;
@@ -280,6 +298,7 @@ impl Review {
                         row.lines[s] = Some(*n);
                         r.anchors[s].push((*n, i));
                         *n += 1;
+                        left[s] -= 1;
                     }
                 }
             }
@@ -632,6 +651,41 @@ mod tests {
         r.goto_patch(0, 0);
         assert!(r.hunk(true));
         assert_eq!(r.patch.row, 1);
+    }
+
+    #[test]
+    fn typechange_sections_keep_their_headers_out_of_the_changes() {
+        // `git diff` splits a link replaced by a file into two sections.
+        let patch = "diff --git a/link b/link\ndeleted file mode 120000\n\
+                     index 4d1ae35..0000000\n--- a/link\n+++ /dev/null\n@@ -1 +0,0 @@\n\
+                     -f\n\\ No newline at end of file\ndiff --git a/link b/link\n\
+                     new file mode 100644\nindex 0000000..f525151\n--- /dev/null\n\
+                     +++ b/link\n@@ -0,0 +1,2 @@\n+regular\n+file\n";
+        let r = Review::new(Comparison {
+            old: Some("f".into()),
+            new: Some("regular\nfile\n".into()),
+            patch: patch.into(),
+        });
+        let changes: Vec<_> = (0..r.rows.len())
+            .filter(|&n| r.rows[n].change)
+            .map(|n| (n, r.rows[n].lines))
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                (6, [Some(0), None]),
+                (14, [None, Some(0)]),
+                (15, [None, Some(1)])
+            ]
+        );
+        assert!(r.pairs.is_empty());
+        assert_eq!(r.rows[8].hunk, None);
+        assert_eq!(r.anchors, [vec![(0, 6)], vec![(0, 14), (1, 15)]]);
+        assert!(
+            r.gaps
+                .windows(2)
+                .all(|g| g[0][0] <= g[1][0] && g[0][1] <= g[1][1])
+        );
     }
 
     #[test]

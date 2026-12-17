@@ -33,7 +33,7 @@ pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
             } else {
                 "Add comment"
             };
-            let editor = EditorRows::new(input, rect.width - 2);
+            let editor = EditorRows::new(input, rect.width.saturating_sub(2));
             let inner = panel(f, rect, title, true);
             let [loc, body, help] = Layout::vertical([
                 Constraint::Length(1),

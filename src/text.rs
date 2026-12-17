@@ -1,24 +1,54 @@
 //! Text measurement shared by rendering, bracket guides and cursor motion.
 //! Every place that turns chars into terminal cells must agree on these rules.
+//! Text is measured by extended grapheme clusters, as ratatui's buffer diff
+//! measures cell symbols: a base char with its combining marks or variation
+//! selector (`❤️` is two cells, though `❤` alone is one) shares one symbol.
 
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::{GraphemeIndices, UnicodeSegmentation};
+use unicode_width::UnicodeWidthStr;
 
 /// Cells a tab occupies everywhere: rendering, guides and wrapping.
 pub const TAB: &str = "    ";
 const TAB_WIDTH: usize = TAB.len();
 
-/// Terminal cells for one char. Control chars other than tab count as one cell.
-pub fn width(c: char) -> usize {
-    if c == '\t' {
+/// The grapheme clusters of `text` with their byte offsets.
+pub fn graphemes(text: &str) -> GraphemeIndices<'_> {
+    text.grapheme_indices(true)
+}
+
+/// Terminal cells for one grapheme cluster. Control chars other than tab
+/// (each a cluster of its own, or CR LF) count as one cell.
+pub fn width(grapheme: &str) -> usize {
+    if grapheme == "\t" {
         TAB_WIDTH
+    } else if is_control(grapheme) {
+        1
     } else {
-        c.width().unwrap_or(1)
+        grapheme.width()
     }
 }
 
-/// Cells taken by the first `chars` chars of `line`.
+/// Whether a cluster is a control char (or CR LF), which draws no symbol.
+pub fn is_control(grapheme: &str) -> bool {
+    grapheme.starts_with(char::is_control)
+}
+
+/// Cells taken by `text`.
+pub fn str_width(text: &str) -> usize {
+    text.graphemes(true).map(width).sum()
+}
+
+/// Cells before the cluster holding char `chars` of `line` (or all of them).
 pub fn cells(line: &str, chars: usize) -> usize {
-    line.chars().take(chars).map(width).sum()
+    let (mut cells, mut seen) = (0, 0);
+    for grapheme in line.graphemes(true) {
+        seen += grapheme.chars().count();
+        if seen > chars {
+            break;
+        }
+        cells += width(grapheme);
+    }
+    cells
 }
 
 /// Cells of leading spaces and tabs (the indentation guides are drawn in).
@@ -48,7 +78,7 @@ pub fn wrap(text: &str, width: usize, max_rows: usize) -> Vec<String> {
         let mut row = String::new();
         let mut used = 0;
         for word in paragraph.split(' ') {
-            let w: usize = word.chars().map(self::width).sum();
+            let w = str_width(word);
             if used > 0 && used + 1 + w > width {
                 rows.push(std::mem::take(&mut row));
                 used = 0;
@@ -57,8 +87,8 @@ pub fn wrap(text: &str, width: usize, max_rows: usize) -> Vec<String> {
                 row.push(' ');
                 used += 1;
             }
-            for c in word.chars() {
-                let cw = self::width(c);
+            for grapheme in word.graphemes(true) {
+                let cw = self::width(grapheme);
                 if used + cw > width && used > 0 {
                     rows.push(std::mem::take(&mut row));
                     used = 0;
@@ -66,10 +96,10 @@ pub fn wrap(text: &str, width: usize, max_rows: usize) -> Vec<String> {
                 if rows.len() >= max_rows {
                     break 'text;
                 }
-                if c == '\t' {
+                if grapheme == "\t" {
                     row.push_str(TAB);
                 } else {
-                    row.push(c);
+                    row.push_str(grapheme);
                 }
                 used += cw;
             }
@@ -101,5 +131,16 @@ mod tests {
         assert_eq!(indent("\t  x".chars()), TAB_WIDTH + 2);
         assert_eq!(indent("\u{3000}x".chars()), 0);
         assert_eq!(cells("\t中a", 2), TAB_WIDTH + 2);
+    }
+
+    #[test]
+    fn clusters_measure_as_the_terminal_draws_them() {
+        // VS16 makes the heart an emoji: two cells, though `❤` alone is one.
+        assert_eq!(str_width("❤\u{fe0f}a"), 3);
+        // Chars inside a cluster sit at its start.
+        assert_eq!(cells("❤\u{fe0f}a", 1), 0);
+        assert_eq!(cells("❤\u{fe0f}a", 2), 2);
+        assert_eq!(cells("e\u{301}x", 2), 1);
+        assert_eq!(wrap("ab❤\u{fe0f}", 3, usize::MAX), ["ab", "❤\u{fe0f}"]);
     }
 }
