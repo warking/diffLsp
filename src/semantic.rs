@@ -876,7 +876,7 @@ mod tests {
         assert!(app.modal.is_none() && app.notice.contains("no results"));
         assert_eq!(app.loaded_path(), Some("caller.rs"));
 
-        app.key(KeyEvent::new(F(12), KeyModifiers::SHIFT))?;
+        app.key(F(11).into())?;
         answer(&mut app, vec![target.clone()]);
         assert!(matches!(app.modal, Some(Modal::Peek(_))));
         app.key(Esc.into())?;

@@ -92,7 +92,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (&[Bound(Action::PrevOccurrence)], "Previous occurrence"),
             (&[Bound(Action::GotoDefinition)], "Go to definition"),
             (&[Bound(Action::PeekDefinition)], "Peek definition"),
-            (&[Bound(Action::References)], "List all references"),
+            (&[Bound(Action::References)], "Peek references"),
         ],
     ),
     (
@@ -497,7 +497,7 @@ fn shortcuts_follow_the_keymap() {
         assert!(pages.contains("Ctrl+T") && !pages.contains("Ctrl+N"));
         assert!(pages.contains("Ctrl+P") && pages.contains("F8"));
         assert!(!pages.contains("Shift+F12"), "{width}");
-        assert!(!pages.contains("List all references"), "{width}");
+        assert!(!pages.contains("Peek references"), "{width}");
         assert!(pages.contains("Alt+Shift+F1"), "{width}");
     }
 }

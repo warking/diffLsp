@@ -361,8 +361,8 @@ actions! {
     NextOccurrence "next_occurrence" Normal ["alt+g"];
     PrevOccurrence "prev_occurrence" Normal ["alt+shift+g"];
     GotoDefinition "goto_definition" Normal ["F12"];
-    PeekDefinition "peek_definition" Normal ["shift+F12"];
-    References "references" Normal ["F11"];
+    PeekDefinition "peek_definition" Normal ["F11"];
+    References "references" Normal ["shift+F12"];
     OpenLocation "open_location" Peek ["o"];
     Stage "stage" Normal ["space"];
     Select "select" Normal ["v"];
@@ -851,8 +851,16 @@ mod tests {
         assert_eq!(normal(&keys, KeyCode::Char('j'), NONE), Some(Action::Down));
         assert_eq!(normal(&keys, KeyCode::Down, NONE), Some(Action::Down));
         assert_eq!(
-            normal(&keys, KeyCode::F(12), SHIFT),
+            normal(&keys, KeyCode::F(11), NONE),
             Some(Action::PeekDefinition)
+        );
+        assert_eq!(
+            normal(&keys, KeyCode::F(12), NONE),
+            Some(Action::GotoDefinition)
+        );
+        assert_eq!(
+            normal(&keys, KeyCode::F(12), SHIFT),
+            Some(Action::References)
         );
         assert_eq!(normal(&keys, KeyCode::Char(' '), NONE), Some(Action::Stage));
         assert_eq!(normal(&keys, KeyCode::Char('e'), NONE), None);
@@ -876,7 +884,7 @@ mod tests {
             Some(Action::Symbols)
         );
         assert_eq!(
-            normal(&keys, KeyCode::F(12), SHIFT),
+            normal(&keys, KeyCode::F(12), NONE),
             Some(Action::References)
         );
         assert_eq!(keys.labels(Action::References), ["F12", "Shift+F12"]);
@@ -1136,7 +1144,7 @@ mod tests {
         assert_eq!(keys.labels(Action::PrevPane), ["Shift+Tab"]);
         assert_eq!(keys.labels(Action::PageDown), ["PageDown"]);
         assert_eq!(keys.labels(Action::CommentDelete), ["x", "Delete"]);
-        assert_eq!(keys.label(Action::PeekDefinition), "Shift+F12");
+        assert_eq!(keys.label(Action::References), "Shift+F12");
         let keys = Config::parse("[keys]\nsearch = \"Ctrl+F\"\nstage = \"ctrl++\"\n")
             .unwrap()
             .keys;
