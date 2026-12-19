@@ -496,15 +496,20 @@ pub(crate) fn command(root: &Path) -> Command {
     cmd
 }
 
-/// Stdout of a finished git process, or its stderr as the error.
+/// Stdout of a finished git process, or its stderr as the error. Some failures
+/// (`git commit` with nothing staged, many hook runners) explain themselves on
+/// stdout instead, so an empty stderr falls back to it.
 pub(crate) fn check(output: Output) -> Result<Vec<u8>> {
-    ensure!(
-        output.status.success(),
-        "git ({}): {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(output.stdout)
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let reason = [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    bail!("git ({}): {reason}", output.status)
 }
 
 impl Repo {
@@ -1218,6 +1223,29 @@ mod tests {
         repo.run(&["init", "-q"])?;
         repo.run(&["config", "core.autocrlf", "false"])?;
         Ok((dir, repo))
+    }
+
+    #[test]
+    fn errors_fall_back_to_stdout_when_stderr_is_empty() -> Result<()> {
+        let (_dir, repo) = setup()?;
+        // `git commit` explains an empty index on stdout only.
+        let err = repo
+            .run(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "empty",
+            ])
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("nothing to commit"), "{err:#}");
+        // stderr still wins when git writes there.
+        let err = repo.run(&["rev-parse", "--verify", "missing"]).unwrap_err();
+        assert!(format!("{err:#}").contains("fatal"), "{err:#}");
+        Ok(())
     }
 
     #[test]

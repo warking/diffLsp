@@ -1500,8 +1500,12 @@ fn modal(f: &mut Frame, a: &App, m: &Modal) {
         Modal::Pick(p) => picker(f, p, &a.keys),
         Modal::Search(input) => prompt(f, "Find in file", input),
         Modal::Line(input) => prompt(f, "Go to line", input),
-        Modal::Commit(input) => {
-            let title = "Commit staged · Enter confirm · Esc cancel";
+        Modal::Commit(input) | Modal::Committing(input, _) => {
+            let title = if matches!(m, Modal::Committing(..)) {
+                "Committing… · running git commit and its hooks"
+            } else {
+                "Commit staged · Enter confirm · Esc cancel"
+            };
             let rect = popup(f, 74, 6);
             let editor = EditorRows::new(input, rect.width.saturating_sub(2));
             let inner = panel(f, rect, title, true);

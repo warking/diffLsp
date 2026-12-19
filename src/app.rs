@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode::*, KeyEvent, KeyModifiers as Mod};
 use std::{
     collections::VecDeque,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -76,9 +77,20 @@ pub enum Modal {
     Line(Input),
     Peek(Box<Peek>),
     Commit(Input),
+    /// `git commit` running in the background; the message returns on failure.
+    Committing(Input, thread::JoinHandle<Result<()>>),
     Pick(Picker),
     Trust(Option<Request>),
     Waiting(u64, Request),
+}
+
+/// A key that would lose work, armed by its first press and done by a second.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Discard {
+    /// Esc in the comment editor.
+    Close,
+    /// Ctrl+C with a draft open or a commit running.
+    Quit,
 }
 
 /// Keep history anchored at the selected tip even when browsing older commits.
@@ -139,6 +151,10 @@ pub struct App {
     pub semantic: Semantic,
     pub search: String,
     pub comments: Comments,
+    /// A commit message closed with Esc, offered again on the next commit.
+    commit_draft: Input,
+    /// The discarding key pressed just before, so pressing it again confirms.
+    armed: Option<Discard>,
     pub keys: Keymap,
     preferences: config::View,
     pub popup: config::PopupSize,
@@ -191,6 +207,8 @@ impl App {
                 clipboard: config.clipboard,
                 ..Comments::default()
             },
+            commit_draft: Input::default(),
+            armed: None,
             keys: config.keys,
             preferences: config.view,
             popup: config.popup,
@@ -396,10 +414,16 @@ impl App {
     fn modal_key(&mut self, event: &KeyEvent) -> Result<bool> {
         let key = event.code;
         let modal = self.modal.take().unwrap();
-        // Comment panels handle Esc themselves.
-        if key == Esc && !matches!(modal, Modal::Comments(_)) {
-            if matches!(modal, Modal::Trust(_)) {
-                self.focus = Focus::Files;
+        // Comment panels handle Esc themselves; a running commit can't be cancelled.
+        if key == Esc && !matches!(modal, Modal::Comments(_) | Modal::Committing(..)) {
+            match modal {
+                Modal::Trust(_) => self.focus = Focus::Files,
+                Modal::Commit(msg) if !msg.text.trim().is_empty() => {
+                    self.commit_draft = msg;
+                    self.notice = "Commit message kept for the next commit".into();
+                    return Ok(false);
+                }
+                _ => {}
             }
             self.drop_modal(modal);
             return Ok(false);
@@ -475,13 +499,12 @@ impl App {
             Modal::Commit(mut msg) => {
                 match key {
                     Enter if !msg.text.trim().is_empty() => {
-                        // Keep the typed message when the commit fails.
-                        if let Err(e) = self.repo.commit(&msg.text) {
-                            self.modal = Some(Modal::Commit(msg));
-                            return Err(e);
-                        }
-                        self.refresh(Mode::Working, None)?;
-                        self.notice = "Committed staged changes".into();
+                        // Hooks and signing can take a while: keep drawing, and
+                        // let the modal swallow keys typed in the meantime.
+                        let repo = self.repo.clone();
+                        let text = msg.text.clone();
+                        let job = thread::spawn(move || repo.commit(&text));
+                        self.modal = Some(Modal::Committing(msg, job));
                         return Ok(false);
                     }
                     _ => {
@@ -490,6 +513,7 @@ impl App {
                 }
                 self.modal = Some(Modal::Commit(msg));
             }
+            m @ Modal::Committing(..) => self.modal = Some(m),
             Modal::Pick(picker) if picker.is_open_files() => self.tab_picker_key(picker, event)?,
             Modal::Pick(mut picker) => {
                 if let Some(index) = picker.key(event, &self.keys) {
@@ -726,6 +750,7 @@ impl App {
     }
     pub fn tick(&mut self) -> bool {
         let mut dirty = self.poll_worktree();
+        dirty |= self.poll_commit();
         if let Some(Modal::Peek(peek)) = &mut self.modal {
             dirty |= peek.syntax.poll();
         }
@@ -761,9 +786,67 @@ impl App {
         self.cap_servers();
         dirty
     }
+    /// What `discard` would lose, as the notice asking to press it again.
+    fn discard_warning(&self, discard: Discard) -> Option<String> {
+        let draft = match &self.modal {
+            Some(Modal::Committing(..)) => {
+                return (discard == Discard::Quit)
+                    .then(|| "Commit still running · Ctrl+C again to quit anyway".into());
+            }
+            Some(Modal::Comments(Panel::Edit { index, input, .. })) => {
+                let changed = match index {
+                    Some(i) => self
+                        .comments
+                        .items
+                        .get(*i)
+                        .is_some_and(|c| c.text != input.text),
+                    None => !input.text.trim().is_empty(),
+                };
+                changed.then_some("comment")?
+            }
+            // Esc keeps a commit message for the next commit; quitting can't.
+            Some(Modal::Commit(input))
+                if discard == Discard::Quit && !input.text.trim().is_empty() =>
+            {
+                "commit message"
+            }
+            _ => return None,
+        };
+        Some(match discard {
+            Discard::Close => format!("Unsaved {draft} · Esc again to discard · Enter save"),
+            Discard::Quit => format!("Unsaved {draft} · Ctrl+C again to discard and quit"),
+        })
+    }
+    /// Finishes a background commit: refresh on success, reopen the message on failure.
+    fn poll_commit(&mut self) -> bool {
+        if !matches!(&self.modal, Some(Modal::Committing(_, job)) if job.is_finished()) {
+            return false;
+        }
+        let Some(Modal::Committing(msg, job)) = self.modal.take() else {
+            unreachable!()
+        };
+        let result = job
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("git commit thread panicked")));
+        match result {
+            Err(error) => {
+                self.modal = Some(Modal::Commit(msg));
+                self.notice = format!("{error:#}");
+            }
+            Ok(()) => {
+                self.notice = match self.refresh(Mode::Working, None) {
+                    Ok(()) => "Committed staged changes".into(),
+                    Err(error) => format!("Committed, but refreshing failed: {error:#}"),
+                };
+            }
+        }
+        true
+    }
     pub fn key(&mut self, event: KeyEvent) -> Result<bool> {
         let key = event.code;
         self.notice.clear();
+        // Any other key disarms a pending discard.
+        let armed = self.armed.take();
         if matches!(
             self.modal,
             Some(Modal::Peek(_) | Modal::Comments(Panel::List(_)))
@@ -774,6 +857,20 @@ impl App {
             return Ok(false);
         }
         let interrupt = key == Char('c') && event.modifiers == Mod::CONTROL;
+        // Losing a draft or leaving a running commit takes a second press.
+        let discard = match key {
+            _ if interrupt => Some(Discard::Quit),
+            Esc => Some(Discard::Close),
+            _ => None,
+        };
+        if let Some(discard) = discard
+            && armed != Some(discard)
+            && let Some(warning) = self.discard_warning(discard)
+        {
+            self.armed = Some(discard);
+            self.notice = warning;
+            return Ok(false);
+        }
         // Ctrl+C quits from anywhere; a second press on the uncopied warning confirms.
         if interrupt && matches!(self.modal, Some(Modal::Comments(Panel::Quit))) {
             return Ok(true);
@@ -928,7 +1025,15 @@ impl App {
                 self.restart_servers(&mode);
             }
             Action::Commit if matches!(self.mode, Mode::Working | Mode::Staged) => {
-                self.modal = Some(Modal::Commit(Input::default()))
+                if self.repo.files(&Mode::Staged)?.is_empty() {
+                    self.notice = format!(
+                        "Nothing staged to commit · {} stages the selected change",
+                        self.keys.label(Action::Stage)
+                    );
+                } else {
+                    let draft = std::mem::take(&mut self.commit_draft);
+                    self.modal = Some(Modal::Commit(draft));
+                }
             }
             Action::Stage if self.comments.mark.is_some() => {
                 self.notice = format!(
@@ -1503,6 +1608,166 @@ mod tests {
         assert_eq!(app.loaded_path(), Some("a.txt"));
         assert!(app.load_due.is_none());
         assert_eq!(app.review.docs[1].text.as_ref(), "AAA\n");
+        Ok(())
+    }
+
+    /// A repository with one untracked file, configured so `Repo::commit`
+    /// ignores the user's identity, signing and hooks.
+    fn commit_app() -> Result<(tempfile::TempDir, App)> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        for (key, value) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.org"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            repo.run(&["config", key, value])?;
+        }
+        std::fs::write(dir.path().join("a.txt"), "one\n")?;
+        let config = config::Config::parse("[view]\nwatch_interval_ms=0")?;
+        let app = App::new(repo, Mode::Working, true, Some(false), config)?;
+        Ok((dir, app))
+    }
+
+    fn type_text(app: &mut App, text: &str) -> Result<()> {
+        for c in text.chars() {
+            app.key(Char(c).into())?;
+        }
+        Ok(())
+    }
+
+    fn ctrl_c() -> KeyEvent {
+        KeyEvent::new(Char('c'), Mod::CONTROL)
+    }
+
+    /// Ticks until the background commit finishes.
+    fn finish_commit(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while matches!(app.modal, Some(Modal::Committing(..))) {
+            assert!(Instant::now() < deadline, "commit never finished");
+            app.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn commit_explains_an_empty_index_instead_of_opening() -> Result<()> {
+        let (_dir, mut app) = commit_app()?;
+        app.key(Char('c').into())?;
+        assert!(app.modal.is_none());
+        assert!(app.notice.starts_with("Nothing staged"), "{}", app.notice);
+        Ok(())
+    }
+
+    #[test]
+    fn commit_keeps_its_message_and_runs_in_the_background() -> Result<()> {
+        let (_dir, mut app) = commit_app()?;
+        app.repo.run(&["add", "a.txt"])?;
+        app.key(Char('c').into())?;
+        type_text(&mut app, "first")?;
+        app.key(Esc.into())?;
+        assert!(app.modal.is_none() && app.notice.contains("kept"));
+        app.key(Char('c').into())?;
+        assert!(matches!(&app.modal, Some(Modal::Commit(m)) if m.text == "first"));
+
+        app.key(Enter.into())?;
+        assert!(matches!(app.modal, Some(Modal::Committing(..))));
+        // Keys typed while git runs neither close the modal nor quit.
+        for key in [Char('q').into(), Esc.into(), Enter.into()] {
+            assert!(!app.key(key)?);
+            assert!(matches!(app.modal, Some(Modal::Committing(..))));
+        }
+        assert!(!app.key(ctrl_c())?);
+        assert!(app.notice.contains("Ctrl+C again"), "{}", app.notice);
+        finish_commit(&mut app);
+        assert_eq!(app.notice, "Committed staged changes");
+        assert!(app.modal.is_none() && app.commit_draft.text.is_empty());
+        assert_eq!(app.repo.run(&["log", "-1", "--format=%s"])?.trim(), "first");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_commit_reopens_the_message_with_the_hook_output() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, mut app) = commit_app()?;
+        let hooks = dir.path().join(".hooks");
+        std::fs::create_dir(&hooks)?;
+        let hook = hooks.join("pre-commit");
+        // Like many hook runners, report the failure on stdout only.
+        std::fs::write(&hook, "#!/bin/sh\necho 'lint failed'\nexit 1\n")?;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+        app.repo.run(&["config", "core.hooksPath", ".hooks"])?;
+        app.repo.run(&["add", "a.txt"])?;
+        app.key(Char('c').into())?;
+        type_text(&mut app, "first")?;
+        app.key(Enter.into())?;
+        finish_commit(&mut app);
+        assert!(matches!(&app.modal, Some(Modal::Commit(m)) if m.text == "first"));
+        assert!(app.notice.contains("lint failed"), "{}", app.notice);
+        Ok(())
+    }
+
+    #[test]
+    fn unsaved_drafts_take_a_second_press_to_discard() -> Result<()> {
+        let (_dir, mut app) = commit_app()?;
+        let editor = |text: &str| {
+            Some(Modal::Comments(Panel::Edit {
+                index: None,
+                input: Input::new(text.into()),
+                location: "a.txt:1".into(),
+            }))
+        };
+        let editing = |app: &App| matches!(app.modal, Some(Modal::Comments(Panel::Edit { .. })));
+
+        // An empty editor closes at once.
+        app.modal = editor("");
+        app.key(Esc.into())?;
+        assert!(app.modal.is_none());
+
+        // Esc, another key, then Esc again still asks: only a repeat confirms.
+        app.modal = editor("note");
+        app.key(Esc.into())?;
+        assert!(
+            editing(&app) && app.notice.contains("Esc again"),
+            "{}",
+            app.notice
+        );
+        app.key(Char('!').into())?;
+        app.key(Esc.into())?;
+        assert!(editing(&app));
+        app.key(Esc.into())?;
+        assert!(app.modal.is_none());
+
+        // Ctrl+C asks before dropping a comment draft, even with no saved comments.
+        app.modal = editor("note");
+        assert!(!app.key(ctrl_c())?);
+        assert!(
+            editing(&app) && app.notice.contains("Ctrl+C again"),
+            "{}",
+            app.notice
+        );
+        assert!(app.key(ctrl_c())?);
+
+        // And before dropping a typed commit message.
+        app.modal = Some(Modal::Commit(Input::new("msg".into())));
+        assert!(!app.key(ctrl_c())?);
+        assert!(app.key(ctrl_c())?);
+
+        // Editing a saved comment only asks once its text changed.
+        app.focus = Focus::New;
+        app.modal = editor("saved");
+        app.key(Enter.into())?;
+        assert_eq!(app.comments.items.len(), 1);
+        app.modal = Some(Modal::Comments(Panel::Edit {
+            index: Some(0),
+            input: Input::new("saved".into()),
+            location: "a.txt:1".into(),
+        }));
+        app.key(Esc.into())?;
+        assert!(matches!(app.modal, Some(Modal::Comments(Panel::List(0)))));
         Ok(())
     }
 }

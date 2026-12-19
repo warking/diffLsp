@@ -143,7 +143,7 @@ In Peek definition and All references, press `Enter` on a result to read that fi
 |---|---|
 | `Space` | Stage/unstage the file (file list) or hunk (source or diff) |
 | `v` in the diff | Mark lines; move to extend, `Space` to apply |
-| `c` | Commit staged changes |
+| `c` | Commit staged changes. Git runs in the background, so hooks and signing don't freeze the screen. Esc keeps the message for the next commit |
 
 Revision comparisons are read-only.
 
