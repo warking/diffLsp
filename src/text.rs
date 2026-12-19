@@ -133,6 +133,20 @@ pub fn cells(line: &str, chars: usize) -> usize {
     cells
 }
 
+/// Char column of the cluster covering `cell`, clamped to the final cluster.
+pub fn column_at_cell(line: &str, cell: usize) -> usize {
+    let (mut cells, mut chars, mut last) = (0, 0, 0);
+    for (_, cluster) in graphemes(line) {
+        last = chars;
+        cells += width(cluster);
+        if cells > cell {
+            break;
+        }
+        chars += cluster.chars().count();
+    }
+    last
+}
+
 /// Cells of leading spaces and tabs (the indentation guides are drawn in).
 pub fn indent(chars: impl IntoIterator<Item = char>) -> usize {
     chars

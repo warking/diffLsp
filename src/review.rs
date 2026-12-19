@@ -30,6 +30,8 @@ pub struct Document {
     starts: Vec<usize>,
     pub row: usize,
     pub col: usize,
+    /// Desired screen cell during consecutive vertical moves, even on short lines.
+    preferred_cell: Option<usize>,
 }
 impl Document {
     pub fn new(text: Option<Arc<str>>) -> Self {
@@ -45,6 +47,7 @@ impl Document {
             starts,
             row: 0,
             col: 0,
+            preferred_cell: None,
         }
     }
     pub fn len(&self) -> usize {
@@ -61,15 +64,30 @@ impl Document {
         self.line(self.row)
     }
     pub fn utf16(&self) -> usize {
+        self.utf16_at(self.col)
+    }
+    pub fn utf16_at(&self, col: usize) -> usize {
         self.cursor_line()
             .chars()
-            .take(self.col)
+            .take(col)
             .map(char::len_utf16)
             .sum()
     }
     pub fn set(&mut self, row: usize, col: usize) {
+        self.preferred_cell = None;
         self.row = row.min(self.len().saturating_sub(1));
         self.col = crate::text::cluster_start(self.cursor_line(), col);
+    }
+    pub fn move_vertical(&mut self, step: isize) {
+        let cell = self
+            .preferred_cell
+            .unwrap_or_else(|| crate::text::cells(self.cursor_line(), self.col));
+        self.preferred_cell = Some(cell);
+        self.row = self
+            .row
+            .saturating_add_signed(step)
+            .min(self.len().saturating_sub(1));
+        self.col = crate::text::column_at_cell(self.cursor_line(), cell);
     }
     pub fn jump(&mut self, row: usize, utf16: usize) {
         let mut units = 0;
@@ -395,6 +413,10 @@ impl Review {
     /// Moves the patch cursor to `row`, `col` and both sources to the matching lines.
     pub fn goto_patch(&mut self, row: usize, col: usize) {
         self.patch.set(row, col);
+        self.sync_patch();
+    }
+    /// Align the sources without resetting the diff cursor's preferred cell.
+    pub fn sync_patch(&mut self) {
         let i = self.patch.row;
         for s in 0..2 {
             if let Some(n) = self

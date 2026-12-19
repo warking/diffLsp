@@ -357,7 +357,7 @@ impl App {
             if jump.focus == Focus::Diff {
                 self.show_diff = true;
                 r.patch.jump(jump.row, jump.column);
-                r.goto_patch(jump.row, r.patch.col);
+                r.sync_patch();
             } else {
                 let s = r.side(jump.focus);
                 r.docs[s].jump(jump.row, jump.column);

@@ -462,14 +462,14 @@ pub fn move_cursor(doc: &mut Document, action: Action, page: isize) -> bool {
             if step == 0 {
                 return false;
             }
-            doc.set(doc.row.saturating_add_signed(step), doc.col);
+            doc.move_vertical(step);
         }
     }
     true
 }
 
-pub fn match_bracket(doc: &mut Document, brackets: &Brackets) -> anyhow::Result<()> {
-    let at = (doc.row, doc.col);
+pub fn match_bracket(doc: &mut Document, col: usize, brackets: &Brackets) -> anyhow::Result<()> {
+    let at = (doc.row, col);
     let (row, col) = brackets
         .partner(at)
         .or_else(|| brackets.enclosing(at, false).map(|pair| pair.close))
@@ -480,15 +480,18 @@ pub fn match_bracket(doc: &mut Document, brackets: &Brackets) -> anyhow::Result<
 
 // Search the two slices on either side of the cursor in travel order, wrapping
 // once. Same-line multiple matches and multibyte text use character columns.
-pub fn find(doc: &mut Document, query: &str, forward: bool, include_cursor: bool) -> bool {
+pub fn find(
+    doc: &mut Document,
+    col: usize,
+    query: &str,
+    forward: bool,
+    include_cursor: bool,
+) -> bool {
     if query.is_empty() || doc.len() == 0 {
         return false;
     }
     let line = doc.cursor_line();
-    let offset = line
-        .char_indices()
-        .nth(doc.col)
-        .map_or(line.len(), |(n, _)| n);
+    let offset = line.char_indices().nth(col).map_or(line.len(), |(n, _)| n);
     let mut found = None;
     for step in 0..=doc.len() {
         let row = if forward {
@@ -749,11 +752,39 @@ mod tests {
             (true, 0, 1),
             (false, 2, 0),
         ] {
-            assert!(find(&mut d, "ab", forward, false));
+            let start = d.col;
+            assert!(find(&mut d, start, "ab", forward, false));
             assert_eq!((d.row, d.col), (row, col));
         }
-        assert!(!find(&mut d, "missing", true, false));
+        let start = d.col;
+        assert!(!find(&mut d, start, "missing", true, false));
         assert_eq!((d.row, d.col), (2, 0));
+    }
+
+    #[test]
+    fn vertical_motion_keeps_screen_column_until_horizontal_motion_or_jump() {
+        use Action::*;
+        let mut d = Document::new(Some("abcdefg\nx\n\n\t界z\ne\u{301}123456\n".into()));
+        d.set(0, 6);
+        for (action, row, col) in [
+            (Down, 1, 0),
+            (Down, 2, 0),
+            (Down, 3, 2),
+            (Down, 4, 7),
+            (HalfPageUp, 2, 0),
+            (HalfPageUp, 0, 6),
+            (PageDown, 4, 7),
+            (Up, 3, 2),
+            (Left, 3, 1),
+            (Up, 2, 0),
+            (HalfPageUp, 0, 4),
+        ] {
+            move_cursor(&mut d, action, 4);
+            assert_eq!((d.row, d.col), (row, col));
+        }
+        d.jump(1, 0);
+        move_cursor(&mut d, Up, 4);
+        assert_eq!((d.row, d.col), (0, 0));
     }
 
     #[test]

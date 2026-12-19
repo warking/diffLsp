@@ -1571,6 +1571,14 @@ fn message(f: &mut Frame, rect: Rect, title: &str, body: &str, color: Color) {
     }
 }
 
+fn commit_editor(f: &mut Frame, title: &str, input: &Input) {
+    let rect = popup(f, 74, 6);
+    let editor = EditorRows::new(input, rect.width.saturating_sub(2));
+    let inner = panel(f, rect, title, true);
+    let (first, max) = editor.draw(f, inner);
+    scrollbar(f, rect.inner(Margin::new(0, 1)), first, max);
+}
+
 fn modal(f: &mut Frame, a: &App, m: &Modal) {
     match m {
         Modal::Help(scroll) => help::draw(f, f.area(), *scroll, &a.keys),
@@ -1597,19 +1605,13 @@ fn modal(f: &mut Frame, a: &App, m: &Modal) {
             prompt(f, "Find in file", input, &hint);
         }
         Modal::Line(input) => prompt(f, "Go to line", input, "  Enter confirm    Esc cancel"),
-        Modal::Commit(input) | Modal::Committing(input, _) => {
-            let title = if matches!(m, Modal::Committing(..)) {
-                "Committing… · running git commit and its hooks".into()
-            } else if let Some(newline) = a.keys.labels(Action::CommentNewline).first() {
+        Modal::Commit(input) => {
+            let title = if let Some(newline) = a.keys.labels(Action::CommentNewline).first() {
                 format!("Commit staged · Enter confirm · {newline} newline · Esc cancel")
             } else {
                 "Commit staged · Enter confirm · Esc cancel".into()
             };
-            let rect = popup(f, 74, 6);
-            let editor = EditorRows::new(input, rect.width.saturating_sub(2));
-            let inner = panel(f, rect, &title, true);
-            let (first, max) = editor.draw(f, inner);
-            scrollbar(f, rect.inner(Margin::new(0, 1)), first, max);
+            commit_editor(f, &title, input);
         }
         Modal::Trust(_) => {
             let rect = popup(f, 74, 6);
@@ -1915,6 +1917,8 @@ fn draw_app(f: &mut Frame, a: &App) {
     draw_footer(f, a, footer);
     if let Some(m) = &a.modal {
         modal(f, a, m);
+    } else if let Some(input) = a.committing() {
+        commit_editor(f, "Committing… · running git commit and its hooks", input);
     }
 }
 

@@ -115,6 +115,8 @@ Commit pairs stay pinned to their object IDs. Worktree and staged tabs follow li
 | `n` / `N` | Next / previous match after closing search |
 | `Ctrl+G` | Go to line |
 
+Vertical movement keeps your screen column across short or empty lines. Moving sideways or jumping to a new position sets a new column.
+
 ### Code intelligence
 
 | Key | Action |
@@ -147,7 +149,9 @@ In Peek definition and All references, press `Enter` on a result to read that fi
 | `v` in the diff | Mark lines; move to extend, `Space` to apply |
 | `c` | Commit staged changes. Git runs in the background, so hooks and signing don't freeze the screen. Esc keeps the message for the next commit |
 
-Revision comparisons are read-only.
+Revision comparisons are read-only. Resolve unmerged files and stage them outside diffLsp; `Space` won't mark a conflict as resolved.
+
+If a lookup fails or you cancel a search or line jump, your marked diff lines stay selected. Cancelling a quit prompt while a commit runs keeps the commit running and shows its result when you return.
 
 ### Review comments
 

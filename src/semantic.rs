@@ -251,23 +251,27 @@ impl Semantic {
     pub fn request(
         &mut self,
         file: &File,
-        r: &Review,
-        focus: Focus,
+        doc: &Document,
+        side: usize,
+        col: usize,
         action: Request,
     ) -> Result<u64> {
         self.next += 1;
         let id = self.next;
-        let s = r.side(focus);
-        let doc = &r.docs[s];
-        let client = self.client(file.side_path(s), doc, s).context("LSP")?;
+        let client = self
+            .client(file.side_path(side), doc, side)
+            .context("LSP")?;
         match action {
             Request::Symbols => client.symbols(id),
-            Request::GotoDefinition => client.lookup(id, Lookup::Definition, doc.row, doc.utf16()),
+            Request::GotoDefinition => {
+                client.lookup(id, Lookup::Definition, doc.row, doc.utf16_at(col))
+            }
             Request::Lookup(kind) => {
-                client.lookup(id, kind, doc.row, doc.utf16());
+                let column = doc.utf16_at(col);
+                client.lookup(id, kind, doc.row, column);
                 if kind == Lookup::Definition {
                     // Runs alongside the definition lookup in its own request slot.
-                    client.hover(id, doc.row, doc.utf16());
+                    client.hover(id, doc.row, column);
                 }
             }
         }
@@ -868,6 +872,9 @@ mod tests {
             app.tick();
         };
 
+        app.key(Tab.into())?;
+        app.key(Char('v').into())?;
+        let marked = app.review.selected().unwrap();
         app.key(F(12).into())?;
         app.key(Esc.into())?;
         answer(&mut app, vec![target.clone()]);
@@ -883,6 +890,10 @@ mod tests {
         answer(&mut app, vec![target.clone()]);
         assert!(matches!(app.modal, Some(Modal::Peek(_))));
         app.key(Esc.into())?;
+        assert_eq!(app.focus, Focus::Diff);
+        assert_eq!(app.review.selected(), Some(marked));
+        app.key(Esc.into())?;
+        app.key(BackTab.into())?;
 
         app.key(F(12).into())?;
         answer(&mut app, vec![target.clone()]);

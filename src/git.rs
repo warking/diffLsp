@@ -540,6 +540,8 @@ pub(crate) fn check(output: Output) -> Result<Vec<u8>> {
     }
 }
 
+const UNMERGED: &str = "Unmerged path · resolve the conflict and stage it outside diffLsp";
+
 impl Repo {
     pub(crate) fn from_root(root: PathBuf) -> Self {
         Self {
@@ -889,10 +891,7 @@ impl Repo {
                 patch: Arc::default(),
             });
         }
-        ensure!(
-            file.status != 'U',
-            "Unmerged path has no stage-zero index entry"
-        );
+        ensure!(file.status != 'U', "{UNMERGED}");
         let mut diff = self.git();
         // Blank context lines keep their leading space: rows are counted by it.
         diff.args([
@@ -1007,6 +1006,17 @@ impl Repo {
             !matches!(file.status, 'E' | '='),
             "Not a changed repository file"
         );
+        // The sidebar may predate a merge. Check both paths of a rename
+        // before allowing add or reset to replace conflict stages.
+        let paths = std::iter::once(file.path.as_str())
+            .chain((file.status == 'R').then_some(file.old_path.as_str()));
+        ensure!(file.status != 'U', "{UNMERGED}");
+        let unmerged = self
+            .git()
+            .args(["--literal-pathspecs", "ls-files", "--unmerged", "-z", "--"])
+            .args(paths.clone())
+            .output()?;
+        ensure!(check(unmerged)?.is_empty(), "{UNMERGED}");
         let mut cmd = self.git();
         cmd.arg("--literal-pathspecs");
         if file.staged {
@@ -1016,11 +1026,7 @@ impl Repo {
         } else {
             cmd.args(["add", "--"]);
         }
-        cmd.arg(&file.path);
-        if file.status == 'R' {
-            cmd.arg(&file.old_path);
-        }
-        check(cmd.output()?)?;
+        check(cmd.args(paths).output()?)?;
         Ok(())
     }
 
@@ -1343,6 +1349,37 @@ mod tests {
         assert!(err.contains("exceeds 10 MiB"), "{err}");
         let err = format!("{:#}", repo.blob(":0", "missing").unwrap_err());
         assert!(err.contains("missing") && err.starts_with("git"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn whole_file_staging_preserves_conflict_stages_even_from_a_stale_list() -> Result<()> {
+        let (_dir, repo) = setup()?;
+        let path = repo.root.join("a");
+        fs::write(&path, "base\n")?;
+        repo.run(&["add", "a"])?;
+        commit(&repo)?;
+        fs::write(&path, "ours\n")?;
+        let stale = repo.files(&Working)?.remove(0);
+        repo.run(&["add", "a"])?;
+        commit(&repo)?;
+        fs::write(&path, "theirs\n")?;
+        repo.run(&["add", "a"])?;
+        let theirs = repo.run(&["write-tree"])?;
+        repo.run(&["read-tree", "HEAD"])?;
+        repo.run(&["read-tree", "-i", "-m", "HEAD^", "HEAD", theirs.trim()])?;
+        let before = repo.run(&["ls-files", "-u"])?;
+        assert_eq!(before.lines().count(), 3);
+        let conflict = repo.files(&Working)?.remove(0);
+        for file in [&conflict, &stale] {
+            assert!(
+                repo.toggle(file)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("resolve")
+            );
+            assert_eq!(repo.run(&["ls-files", "-u"])?, before);
+        }
         Ok(())
     }
 

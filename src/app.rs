@@ -77,11 +77,15 @@ pub enum Modal {
     Line(Input),
     Peek(Box<Peek>),
     Commit(Input),
-    /// `git commit` running in the background; the message returns on failure.
-    Committing(Input, thread::JoinHandle<Result<()>>),
     Pick(Picker),
     Trust(Option<Request>),
     Waiting(u64, Request),
+}
+
+/// A quit prompt can cover a running commit without taking ownership of it.
+struct PendingCommit {
+    message: Input,
+    job: thread::JoinHandle<Result<()>>,
 }
 
 /// A key that would lose work, armed by its first press and done by a second.
@@ -155,6 +159,7 @@ pub struct App {
     pub comments: Comments,
     /// A commit message closed with Esc, offered again on the next commit.
     commit_draft: Input,
+    pending_commit: Option<PendingCommit>,
     /// The discarding key pressed just before, so pressing it again confirms.
     armed: Option<Discard>,
     /// Whether focusing a source pane has already offered the trust prompt.
@@ -217,6 +222,7 @@ impl App {
                 ..Comments::default()
             },
             commit_draft: Input::default(),
+            pending_commit: None,
             armed: None,
             trust_prompted: false,
             keys: config.keys,
@@ -431,8 +437,8 @@ impl App {
     fn modal_key(&mut self, event: &KeyEvent) -> Result<bool> {
         let key = event.code;
         let modal = self.modal.take().unwrap();
-        // Comment panels handle Esc themselves; a running commit can't be cancelled.
-        if key == Esc && !matches!(modal, Modal::Comments(_) | Modal::Committing(..)) {
+        // Comment panels handle Esc themselves.
+        if key == Esc && !matches!(modal, Modal::Comments(_)) {
             match modal {
                 Modal::Trust(_) => {
                     self.trust_prompted = true;
@@ -503,7 +509,7 @@ impl App {
                             return self
                                 .recorded(|app| {
                                     app.review.docs[s].set(line - 1, 0);
-                                    app.review.sync(s);
+                                    app.finish_source_move(s);
                                     Ok(())
                                 })
                                 .map(|()| false);
@@ -519,12 +525,11 @@ impl App {
             Modal::Commit(mut msg) => {
                 match key {
                     Enter if !msg.text.trim().is_empty() => {
-                        // Hooks and signing can take a while: keep drawing, and
-                        // let the modal swallow keys typed in the meantime.
+                        // Hooks and signing can take a while: keep drawing.
                         let repo = self.repo.clone();
                         let text = msg.text.clone();
                         let job = thread::spawn(move || repo.commit(&text));
-                        self.modal = Some(Modal::Committing(msg, job));
+                        self.pending_commit = Some(PendingCommit { message: msg, job });
                         return Ok(false);
                     }
                     Enter => self.notice = "Enter a commit message".into(),
@@ -539,7 +544,6 @@ impl App {
                 }
                 self.modal = Some(Modal::Commit(msg));
             }
-            m @ Modal::Committing(..) => self.modal = Some(m),
             Modal::Pick(picker) if picker.is_open_files() => self.tab_picker_key(picker, event)?,
             Modal::Pick(mut picker) => {
                 let picked = match picker.pick(&self.repo, event, &self.keys) {
@@ -692,7 +696,7 @@ impl App {
                         .occurrence(doc, peek.side, action == Action::NextOccurrence)?
                         .notice();
                 }
-                Action::MatchBracket => navigation::match_bracket(doc, &reader.brackets)?,
+                Action::MatchBracket => navigation::match_bracket(doc, doc.col, &reader.brackets)?,
                 _ => {
                     navigation::move_cursor(doc, action, reader.page.get());
                 }
@@ -730,27 +734,41 @@ impl App {
             return;
         }
         if diff {
-            r.goto_patch(r.patch.row, r.patch.col);
+            r.sync_patch();
         } else {
             r.sync(s);
         }
     }
-    fn focus_source(&mut self) -> Result<usize> {
-        let s = self.review.side(self.focus);
-        let doc = &mut self.review.docs[s];
+    /// Project the diff cursor without leaving the diff. A prompt or lookup
+    /// may be cancelled, fail or return no results.
+    fn source_cursor(&self) -> Result<(usize, usize)> {
+        let r = &self.review;
+        let s = r.side(self.focus);
+        let doc = &r.docs[s];
         ensure!(doc.present, "No source selected");
-        if self.focus == Focus::Diff
-            && self
-                .review
-                .rows
-                .get(self.review.patch.row)
-                .is_some_and(|r| r.lines[s].is_some())
+        let col = if self.focus == Focus::Diff
+            && r.rows
+                .get(r.patch.row)
+                .is_some_and(|row| row.lines[s].is_some())
         {
-            doc.set(doc.row, self.review.patch.col.saturating_sub(1));
-        }
+            crate::text::cluster_start(doc.cursor_line(), r.patch.col.saturating_sub(1))
+        } else {
+            doc.col
+        };
+        Ok((s, col))
+    }
+    fn focus_source(&mut self) -> Result<usize> {
+        let (s, col) = self.source_cursor()?;
+        let doc = &mut self.review.docs[s];
+        doc.set(doc.row, col);
         self.review.mark = None;
         self.focus = Focus::source(s);
         Ok(s)
+    }
+    fn finish_source_move(&mut self, s: usize) {
+        self.review.mark = None;
+        self.focus = Focus::source(s);
+        self.review.sync(s);
     }
     fn find(&mut self, forward: bool, include_cursor: bool) -> Result<()> {
         ensure!(
@@ -758,10 +776,10 @@ impl App {
             "{} to search this file",
             self.keys.label(Action::Search)
         );
-        let s = self.focus_source()?;
+        let (s, col) = self.source_cursor()?;
         let doc = &mut self.review.docs[s];
         ensure!(
-            navigation::find(doc, &self.search, forward, include_cursor),
+            navigation::find(doc, col, &self.search, forward, include_cursor),
             "No match for {}",
             self.search
         );
@@ -772,11 +790,11 @@ impl App {
             self.keys.label(Action::SearchNext),
             self.keys.label(Action::SearchPrev),
         );
-        self.review.sync(s);
+        self.finish_source_move(s);
         Ok(())
     }
     fn request(&mut self, action: Request) -> Result<()> {
-        self.focus_source()?;
+        let (side, col) = self.source_cursor()?;
         if self.semantic.trust == Some(false) {
             anyhow::bail!(if self.semantic.enabled() {
                 "Language servers disabled · restart with --trust to enable"
@@ -792,13 +810,16 @@ impl App {
         let file = self.loaded.as_ref().context("No file selected")?;
         let id = self
             .semantic
-            .request(file, &self.review, self.focus, action)?;
+            .request(file, &self.review.docs[side], side, col, action)?;
         self.modal = Some(Modal::Waiting(id, action));
         Ok(())
     }
     pub fn tick(&mut self) -> bool {
-        let mut dirty = self.poll_worktree();
-        dirty |= self.poll_commit();
+        let mut dirty = if self.pending_commit.is_some() {
+            self.poll_commit()
+        } else {
+            self.poll_worktree()
+        };
         if let Some(Modal::Peek(peek)) = &mut self.modal {
             dirty |= peek.syntax.poll();
         }
@@ -837,7 +858,7 @@ impl App {
     /// What `discard` would lose, as the notice asking to press it again.
     fn discard_warning(&self, discard: Discard) -> Option<String> {
         let draft = match &self.modal {
-            Some(Modal::Committing(..)) => {
+            None if self.pending_commit.is_some() => {
                 return (discard == Discard::Quit)
                     .then(|| "Commit still running · Ctrl+C again to quit anyway".into());
             }
@@ -865,20 +886,28 @@ impl App {
             Discard::Quit => format!("Unsaved {draft} · Ctrl+C again to discard and quit"),
         })
     }
-    /// Finishes a background commit: refresh on success, reopen the message on failure.
+    pub fn committing(&self) -> Option<&Input> {
+        self.pending_commit.as_ref().map(|pending| &pending.message)
+    }
+    /// Don't replace a quit prompt or a comments panel with the result.
+    /// The first tick after dismissal delivers it, including any hook error.
     fn poll_commit(&mut self) -> bool {
-        if !matches!(&self.modal, Some(Modal::Committing(_, job)) if job.is_finished()) {
+        if self.modal.is_some() {
             return false;
         }
-        let Some(Modal::Committing(msg, job)) = self.modal.take() else {
-            unreachable!()
+        let Some(PendingCommit { message, job }) = self
+            .pending_commit
+            .take_if(|pending| pending.job.is_finished())
+        else {
+            return false;
         };
+        self.armed = None;
         let result = job
             .join()
             .unwrap_or_else(|_| Err(anyhow::anyhow!("git commit thread panicked")));
         match result {
             Err(error) => {
-                self.modal = Some(Modal::Commit(msg));
+                self.modal = Some(Modal::Commit(message));
                 self.notice = format!("{error:#}");
             }
             Ok(()) => {
@@ -964,6 +993,9 @@ impl App {
         }
         // Esc, Enter and Ctrl+C are reserved, so they never resolve to an action.
         let action = self.keys.action(config::Context::Normal, &event);
+        if !interrupt && self.pending_commit.is_some() && self.modal.is_none() {
+            return Ok(false);
+        }
         if interrupt || (action == Some(Action::Quit) && self.modal.is_none()) {
             if self.comments.dirty {
                 self.modal = Some(Modal::Comments(Panel::Quit));
@@ -1042,11 +1074,11 @@ impl App {
         match action {
             Action::Symbols => self.request(Request::Symbols)?,
             Action::Search => {
-                self.focus_source()?;
+                self.source_cursor()?;
                 self.modal = Some(Modal::Search(Input::new(self.search.clone())));
             }
             Action::GotoLine => {
-                self.focus_source()?;
+                self.source_cursor()?;
                 self.modal = Some(Modal::Line(Input::default()));
             }
             Action::NextOccurrence | Action::PrevOccurrence => {
@@ -1141,10 +1173,10 @@ impl App {
                 self.cycle(action == Action::NextPane);
             }
             Action::MatchBracket => {
-                let s = self.focus_source()?;
+                let (s, col) = self.source_cursor()?;
                 let r = &mut self.review;
-                navigation::match_bracket(&mut r.docs[s], &r.brackets[s])?;
-                r.sync(s);
+                navigation::match_bracket(&mut r.docs[s], col, &r.brackets[s])?;
+                self.finish_source_move(s);
             }
             Action::ToggleFiles => {
                 self.show_files = !self.show_files;
@@ -1814,7 +1846,7 @@ mod tests {
     /// Ticks until the background commit finishes.
     fn finish_commit(app: &mut App) {
         let deadline = Instant::now() + Duration::from_secs(20);
-        while matches!(app.modal, Some(Modal::Committing(..))) {
+        while app.committing().is_some() {
             assert!(Instant::now() < deadline, "commit never finished");
             app.tick();
             std::thread::sleep(Duration::from_millis(10));
@@ -1842,11 +1874,11 @@ mod tests {
         assert!(matches!(&app.modal, Some(Modal::Commit(m)) if m.text == "first"));
 
         app.key(Enter.into())?;
-        assert!(matches!(app.modal, Some(Modal::Committing(..))));
-        // Keys typed while git runs neither close the modal nor quit.
+        assert_eq!(app.committing().unwrap().text, "first");
+        // Keys typed while git runs neither close the editor nor quit.
         for key in [Char('q').into(), Esc.into(), Enter.into()] {
             assert!(!app.key(key)?);
-            assert!(matches!(app.modal, Some(Modal::Committing(..))));
+            assert!(app.committing().is_some());
         }
         assert!(!app.key(ctrl_c())?);
         assert!(app.notice.contains("Ctrl+C again"), "{}", app.notice);
@@ -1854,6 +1886,30 @@ mod tests {
         assert_eq!(app.notice, "Committed staged changes");
         assert!(app.modal.is_none() && app.commit_draft.text.is_empty());
         assert_eq!(app.repo.run(&["log", "-1", "--format=%s"])?.trim(), "first");
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_quit_with_uncopied_comments_preserves_the_commit_result() -> Result<()> {
+        let (_dir, mut app) = commit_app()?;
+        app.key(Enter.into())?;
+        app.key(Char('a').into())?;
+        app.paste("keep this comment");
+        app.key(Enter.into())?;
+        app.repo.run(&["add", "a.txt"])?;
+        app.key(Char('c').into())?;
+        app.paste("first");
+        app.key(Enter.into())?;
+        assert!(!app.key(ctrl_c())?);
+        assert!(!app.key(ctrl_c())?);
+        assert!(matches!(app.modal, Some(Modal::Comments(Panel::Quit))));
+        app.tick();
+        assert!(matches!(app.modal, Some(Modal::Comments(Panel::Quit))));
+        app.key(Esc.into())?;
+        finish_commit(&mut app);
+        assert_eq!(app.notice, "Committed staged changes");
+        assert_eq!(app.repo.run(&["log", "-1", "--format=%s"])?.trim(), "first");
+        assert!(app.files.is_empty() && app.comments.dirty);
         Ok(())
     }
 
@@ -1873,6 +1929,12 @@ mod tests {
         app.key(Char('c').into())?;
         type_text(&mut app, "first")?;
         app.key(Enter.into())?;
+        app.comments.dirty = true;
+        assert!(!app.key(ctrl_c())?);
+        assert!(!app.key(ctrl_c())?);
+        app.key(Char('C').into())?;
+        assert!(matches!(app.modal, Some(Modal::Comments(Panel::List(_)))));
+        app.key(Esc.into())?;
         finish_commit(&mut app);
         assert!(matches!(&app.modal, Some(Modal::Commit(m)) if m.text == "first"));
         assert!(app.notice.contains("lint failed"), "{}", app.notice);
@@ -2025,6 +2087,53 @@ mod tests {
         app.key(Char('Y').into())?;
         assert_eq!(app.semantic.trust, Some(true));
         assert!(app.modal.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn diff_cursor_returns_to_preferred_column_after_a_blank_line() -> Result<()> {
+        let (dir, mut app) = commit_app()?;
+        std::fs::write(dir.path().join("a.txt"), "abcdef\n\nghijkl\n")?;
+        for key in [Char('r'), BackTab, Char('$'), Down, Down] {
+            app.key(key.into())?;
+        }
+        assert_eq!(app.review.patch.cursor_line(), "+ghijkl");
+        assert_eq!(app.review.patch.col, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_or_cancelled_source_commands_keep_the_marked_diff_and_stage_only_it() -> Result<()> {
+        let (dir, mut app) = commit_app()?;
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\nthree\n")?;
+        app.key(Char('r').into())?;
+        app.key(BackTab.into())?;
+        app.key(Char('v').into())?;
+        app.key(Down.into())?;
+        let selection = app.review.selected().unwrap();
+        let check = |app: &App| {
+            assert_eq!(app.focus, Focus::Diff);
+            assert_eq!(app.review.selected().as_ref(), Some(&selection));
+        };
+        for key in [F(12), F(11), Char('s'), Char('%')] {
+            assert!(app.key(key.into()).is_err());
+            check(&app);
+        }
+        for key in ['f', 'g'] {
+            app.key(KeyEvent::new(Char(key), Mod::CONTROL))?;
+            app.key(Esc.into())?;
+            check(&app);
+        }
+        app.key(KeyEvent::new(Char('f'), Mod::CONTROL))?;
+        app.paste("missing");
+        assert!(app.key(Enter.into()).is_err());
+        check(&app);
+        app.semantic.trust = None;
+        app.key(F(12).into())?;
+        app.key(Esc.into())?;
+        check(&app);
+        app.key(Char(' ').into())?;
+        assert_eq!(app.repo.run(&["show", ":a.txt"])?, "one\ntwo\n");
         Ok(())
     }
 
