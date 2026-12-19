@@ -1,6 +1,6 @@
 use crate::{
     config::{self, Action, Keymap},
-    git::{Comparison, File, Mode, Repo},
+    git::{COMMIT_PAGE, Comparison, File, Mode, Repo},
     lsp::Lookup,
     navigation::{self, Peek, Request},
     review::{Focus, Review},
@@ -104,6 +104,8 @@ pub struct App {
     pub repo: Repo,
     pub branch: String,
     review_branch: Option<ReviewBranch>,
+    /// Page hint for reopening B without walking from HEAD to the chosen base.
+    base_page: usize,
     branch_filter: BranchFilter,
     symbol_order: SymbolOrder,
     pub mode: Mode,
@@ -178,6 +180,7 @@ impl App {
             repo,
             branch: String::new(),
             review_branch: None,
+            base_page: 0,
             branch_filter: config.view.branch_filter,
             symbol_order: config.view.symbol_order,
             mode,
@@ -382,31 +385,36 @@ impl App {
                 return Ok(Picker::branches(self.repo.branches()?, self.branch_filter));
             }
             Action::Commits => {
-                let tip = self
-                    .review_branch
-                    .as_ref()
-                    .map_or("HEAD", |branch| branch.tip.as_str());
-                return Ok(Picker::commits(
-                    "Review commit",
-                    self.repo.commits(tip)?,
-                    Choice::Commit,
-                ));
+                let tip = match &self.review_branch {
+                    Some(branch) => branch.tip.clone(),
+                    None => self.repo.resolve("HEAD", "commit")?,
+                };
+                return Picker::commits(&self.repo, "Review commit", tip, 0, Choice::Commit);
             }
             Action::WorktreeBase => {
-                // HEAD comes first, so the worktree's parent commit is the default.
-                let mut picker = Picker::commits(
-                    "Compare worktree to commit",
-                    self.repo.commits("HEAD")?,
-                    Choice::Base,
-                );
+                let head = self.repo.resolve("HEAD", "commit")?;
+                let title = "Compare worktree to commit";
                 if let Mode::Base(base) = &self.mode {
-                    picker.selected = picker
+                    let mut picker = Picker::commits(
+                        &self.repo,
+                        title,
+                        head.clone(),
+                        self.base_page,
+                        Choice::Base,
+                    )?;
+                    if let Some(i) = picker
                         .items
                         .iter()
                         .position(|(_, c)| c.commit().is_some_and(|c| &c.id == base))
-                        .unwrap_or(0);
+                    {
+                        picker.selected = i;
+                        return Ok(picker);
+                    }
+                    if self.base_page == 0 {
+                        return Ok(picker);
+                    }
                 }
-                return Ok(picker);
+                return Picker::commits(&self.repo, title, head, 0, Choice::Base);
             }
             _ => (
                 "Review stash",
@@ -534,7 +542,18 @@ impl App {
             m @ Modal::Committing(..) => self.modal = Some(m),
             Modal::Pick(picker) if picker.is_open_files() => self.tab_picker_key(picker, event)?,
             Modal::Pick(mut picker) => {
-                if let Some(index) = picker.key(event, &self.keys) {
+                let picked = match picker.pick(&self.repo, event, &self.keys) {
+                    Ok(picked) => picked,
+                    Err(error) => {
+                        self.modal = Some(Modal::Pick(picker));
+                        return Err(error);
+                    }
+                };
+                if let Some(index) = picked {
+                    if matches!(picker.items[index].1, Choice::Base(_)) {
+                        let (offset, _, _) = picker.commit_range().unwrap();
+                        self.base_page = offset + index / COMMIT_PAGE * COMMIT_PAGE;
+                    }
                     self.choose(picker.items.swap_remove(index).1)?;
                 } else {
                     if let Some(filter) = picker.branch_filter {
@@ -1514,6 +1533,88 @@ mod tests {
         cache.clear();
         assert!(cache.get(&mode, &file(1)).is_none());
         assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn commit_pickers_page_both_ways_and_search_past_200_without_retaining_history() -> Result<()> {
+        use std::{io::Write, process::Stdio};
+
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q", "-b", "main"])?;
+        // Put a merge across the first page boundary and a unique path at the root.
+        let mut import = crate::git::command(&repo.root)
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        {
+            let mut input = import.stdin.take().unwrap();
+            for i in 1..=257 {
+                let branch = if i == 193 { "side" } else { "main" };
+                let msg = format!("revision {i}");
+                writeln!(input, "commit refs/heads/{branch}\nmark :{i}")?;
+                writeln!(
+                    input,
+                    "committer Test <test@example.org> {} +0000",
+                    1000000000 + i
+                )?;
+                writeln!(input, "data {}\n{msg}", msg.len())?;
+                match i {
+                    1 => writeln!(input, "M 100644 inline DeepFile\ndata 1\nx")?,
+                    193 => writeln!(input, "from :1")?,
+                    194 => writeln!(input, "merge :193")?,
+                    _ => {}
+                }
+            }
+        }
+        assert!(import.wait()?.success());
+        let log = repo.run(&["log", "--format=%H", "HEAD"])?;
+        let ids: Vec<_> = log.lines().collect();
+        assert_eq!(ids.len(), 257);
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        fn picker(app: &App) -> &Picker {
+            let Some(Modal::Pick(p)) = &app.modal else {
+                panic!("commit picker closed");
+            };
+            p
+        }
+
+        app.key(Char('4').into())?;
+        assert_eq!(picker(&app).commit_range(), Some((0, COMMIT_PAGE, true)));
+        // New pages must not follow a moving HEAD.
+        app.repo.run(&["update-ref", "HEAD", ids[1]])?;
+        for &id in &ids {
+            let p = picker(&app);
+            assert_eq!(p.commit().unwrap().id, id);
+            assert!(p.items.len() <= 2 * COMMIT_PAGE);
+            app.key(Down.into())?;
+        }
+        assert!(!picker(&app).commit_range().unwrap().2);
+        for &id in ids.iter().rev() {
+            assert_eq!(picker(&app).commit().unwrap().id, id);
+            app.key(Up.into())?;
+        }
+        assert_eq!(picker(&app).commit().unwrap().id, ids[0]);
+        app.key(Esc.into())?;
+
+        app.repo.run(&["update-ref", "HEAD", ids[0]])?;
+        app.key(Char('B').into())?;
+        app.paste("deepfile");
+        for _ in 0..(ids.len() - 1) / COMMIT_PAGE {
+            assert!(picker(&app).commit().is_none());
+            app.key(Down.into())?;
+        }
+        assert_eq!(picker(&app).commit().unwrap().id, ids[256]);
+        app.key(Enter.into())?;
+        assert_eq!(app.mode, Mode::Base(ids[256].into()));
+        app.key(Char('B').into())?;
+        assert_eq!(picker(&app).commit().unwrap().id, ids[256]);
+        picker(&app).list_rows.set(20);
+        app.key(PageUp.into())?;
+        assert_eq!(picker(&app).commit().unwrap().id, ids[236]);
+        app.key(PageDown.into())?;
+        assert_eq!(picker(&app).commit().unwrap().id, ids[256]);
+        Ok(())
     }
 
     #[test]

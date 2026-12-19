@@ -1,6 +1,11 @@
 //! Shared filtering and keyboard handling for file, revision and symbol pickers.
 use super::{Action, Input, Keymap};
-use crate::{config::Context, git::Commit, lsp::Symbol};
+use crate::{
+    config::Context,
+    git::{COMMIT_PAGE, Commit, Repo},
+    lsp::Symbol,
+};
+use anyhow::Result;
 use crossterm::event::{KeyCode::Enter, KeyEvent};
 use std::cell::Cell;
 
@@ -109,6 +114,15 @@ fn symbol_rank(kind: &str) -> u8 {
     }
 }
 
+/// Keep at most two adjacent pages, so reversing direction doesn't jump
+/// straight back to Git. `offset` counts unfiltered rows from the pinned tip.
+struct CommitWindow {
+    tip: String,
+    offset: usize,
+    older: bool,
+    choice: fn(Box<Commit>) -> Choice,
+}
+
 pub struct Picker {
     pub title: &'static str,
     pub items: Vec<(String, Choice)>,
@@ -116,6 +130,8 @@ pub struct Picker {
     /// The open-files picker: commands from `Context::Tabs` apply on top.
     pub(super) open_files: bool,
     symbols: Option<SymbolList>,
+    history: Option<Box<CommitWindow>>,
+    pub list_rows: Cell<usize>,
     pub details: Details,
     query: Input,
     pub selected: usize,
@@ -130,24 +146,14 @@ impl Picker {
             title,
             lower: items
                 .iter()
-                .map(|(label, choice)| {
-                    let mut lower = label.to_lowercase();
-                    if let Some(c) = choice.commit() {
-                        for text in [c.message.as_str(), c.author.as_str()]
-                            .into_iter()
-                            .chain(c.files.iter().map(|f| f.path.as_str()))
-                        {
-                            lower.push('\n');
-                            lower.push_str(&text.to_lowercase());
-                        }
-                    }
-                    lower
-                })
+                .map(|(label, _)| label.to_lowercase())
                 .collect(),
             items,
             branch_filter: None,
             open_files: false,
             symbols: None,
+            history: None,
+            list_rows: Cell::default(),
             details: Details::default(),
             query: Input::default(),
             selected: 0,
@@ -213,16 +219,118 @@ impl Picker {
         }
     }
 
-    pub fn commits(
+    pub(super) fn commits(
+        repo: &Repo,
         title: &'static str,
-        commits: Vec<Commit>,
+        tip: String,
+        offset: usize,
         choice: fn(Box<Commit>) -> Choice,
-    ) -> Self {
-        let items = commits
-            .into_iter()
-            .map(|c| (format!("{}  {}", c.short, c.age), choice(Box::new(c))))
-            .collect();
-        Self::new(title, items)
+    ) -> Result<Self> {
+        let (page, older) = repo.commits(&tip, offset)?;
+        let mut picker = Self::new(title, Vec::new());
+        picker.items.extend(Self::commit_rows(page, choice));
+        picker.history = Some(Box::new(CommitWindow {
+            tip,
+            offset,
+            older,
+            choice,
+        }));
+        Ok(picker)
+    }
+
+    fn commit_rows(
+        page: Vec<Commit>,
+        choice: fn(Box<Commit>) -> Choice,
+    ) -> impl Iterator<Item = (String, Choice)> {
+        page.into_iter()
+            .map(move |c| (format!("{}  {}", c.short, c.age), choice(Box::new(c))))
+    }
+
+    pub fn commit_range(&self) -> Option<(usize, usize, bool)> {
+        let window = self.history.as_ref()?;
+        Some((
+            window.offset,
+            window.offset + self.items.len(),
+            window.older,
+        ))
+    }
+
+    /// List motion can fetch at most one page per key, even with no matches.
+    pub(super) fn pick(
+        &mut self,
+        repo: &Repo,
+        event: &KeyEvent,
+        keys: &Keymap,
+    ) -> Result<Option<usize>> {
+        if self.history.is_none() || (self.details.shown.get() && self.details.focused) {
+            return Ok(self.key(event, keys));
+        }
+        let page = self.list_rows.get().max(1);
+        let (down, step) = match keys.action(Context::Picker, event) {
+            Some(Action::PickerDown) => (true, 1),
+            Some(Action::PickerUp) => (false, 1),
+            Some(Action::PickerPageDown) => (true, page),
+            Some(Action::PickerPageUp) => (false, page),
+            _ => return Ok(self.key(event, keys)),
+        };
+        let len = self.matching().len();
+        let remaining = if down {
+            len.saturating_sub(self.selected + 1)
+        } else {
+            self.selected
+        };
+        let window = self.history.as_mut().unwrap();
+        let more = if down {
+            window.older
+        } else {
+            window.offset > 0
+        };
+        if step <= remaining || !more {
+            let delta = step.min(remaining);
+            if delta > 0 {
+                self.selected = if down {
+                    self.selected + delta
+                } else {
+                    self.selected - delta
+                };
+                self.details.scroll = 0;
+            }
+            return Ok(None);
+        }
+
+        let offset = if down {
+            window.offset + self.items.len()
+        } else {
+            window.offset - COMMIT_PAGE
+        };
+        let (page, older) = repo.commits(&window.tip, offset)?;
+        let rows = Self::commit_rows(page, window.choice);
+        if down {
+            let drop = self.items.len().saturating_sub(COMMIT_PAGE);
+            self.items.drain(..drop);
+            window.offset += drop;
+            window.older = older;
+            self.items.extend(rows);
+        } else {
+            window.older |= self.items.len() > COMMIT_PAGE;
+            self.items.truncate(COMMIT_PAGE);
+            window.offset = offset;
+            self.items.splice(..0, rows);
+        }
+        self.refilter();
+        // Continue from the seam between the two pages in filtered coordinates.
+        let seam = if self.unfiltered() {
+            COMMIT_PAGE
+        } else {
+            self.filtered.partition_point(|&i| i < COMMIT_PAGE)
+        };
+        let beyond = step - remaining;
+        self.selected = if down {
+            (seam + beyond - 1).min(self.matching().len().saturating_sub(1))
+        } else {
+            seam.saturating_sub(beyond)
+        };
+        Ok(None)
     }
 
     pub fn is_open_files(&self) -> bool {
@@ -257,7 +365,28 @@ impl Picker {
                 Some(BranchFilter::Remote) => self.items[i].1.is_remote_branch(),
                 _ => true,
             };
-            if include && self.lower[i].contains(&query) {
+            if !include {
+                continue;
+            }
+            // Don't keep a second, lowercased copy of every message and path.
+            let (label, choice) = &self.items[i];
+            let matches = if let Some(c) = choice.commit() {
+                [label.as_str(), &c.message, &c.author]
+                    .into_iter()
+                    .chain(c.files.iter().map(|f| f.path.as_str()))
+                    .any(|s| {
+                        if s.is_ascii() {
+                            s.as_bytes()
+                                .windows(query.len())
+                                .any(|w| w.eq_ignore_ascii_case(query.as_bytes()))
+                        } else {
+                            s.to_lowercase().contains(&query)
+                        }
+                    })
+            } else {
+                self.lower[i].contains(&query)
+            };
+            if matches {
                 self.filtered.push(i);
             }
         }

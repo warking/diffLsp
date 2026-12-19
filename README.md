@@ -55,7 +55,9 @@ Inside the app, `3`, `4` and `5` pick a branch, commit or stash to review. The b
 
 Selecting a branch compares its tip to `HEAD` without changing your checkout. The header shows the review branch and the checked-out branch separately. Press `4` to browse history from the selected tip. Each commit shows only its changes against its first parent, so its file list can differ from the branch comparison. Return to Worktree (`1`) or Staged (`2`) to browse `HEAD` again.
 
-The commit list shows each commit's hash and age, with the selected commit's full message, author, date and changed files beside it; typing matches messages, authors and file paths. `Tab` (or `→` at the end of the search text) moves into the details, where `↑↓`, `PgUp`/`PgDn` and `Home`/`End` scroll; `Tab` or `←` goes back to the list. Press `?` for the full shortcut sheet, which always shows your configured keys.
+In `4` and `B`, use `↑↓` or `PgUp`/`PgDn` to browse the entire history. The list loads more commits at either edge and keeps only two pages in memory. The range at the bottom shows which commits are loaded, counting from the tip. Typing filters that range by hash, age, message, author or file path. Even with no matches, press `↓` to search the next older page or `↑` to search a newer one.
+
+The list shows each commit's hash and age, with the selected commit's full message, author, date and changed files beside it. `Tab` (or `→` at the end of the search text) moves into the details, where `↑↓`, `PgUp`/`PgDn` and `Home`/`End` scroll; `Tab` or `←` goes back to the list. Press `?` for the full shortcut sheet, which always shows your configured keys.
 
 ## Keys
 

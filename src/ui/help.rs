@@ -190,7 +190,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
             ),
             (
                 &[Bound(Action::PickerPageUp), Bound(Action::PickerPageDown)],
-                "Page commit details",
+                "Page commits / details",
             ),
             (
                 &[Bound(Action::PickerFirst), Bound(Action::PickerLast)],

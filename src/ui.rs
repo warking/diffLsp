@@ -1444,7 +1444,7 @@ fn scrollbar(f: &mut Frame, area: Rect, scroll: usize, max: usize) {
 const COMMIT_LIST_WIDTH: u16 = 30;
 
 fn picker(f: &mut Frame, p: &crate::app::Picker, keys: &crate::config::Keymap) {
-    let commits = p.items.first().is_some_and(|(_, c)| c.commit().is_some());
+    let commits = p.commit_range().is_some();
     let rect = if commits {
         popup(f, 140, 28)
     } else {
@@ -1501,6 +1501,29 @@ fn picker(f: &mut Frame, p: &crate::app::Picker, keys: &crate::config::Keymap) {
         field(f, row, p.query());
         list
     };
+    let list = if let Some((offset, end, older)) = p.commit_range()
+        && (offset > 0 || older)
+        && list.height > 1
+    {
+        let [list, status] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(list);
+        let mut range = format!(" {}–{end}", offset + 1);
+        for (available, action, label) in [
+            (offset > 0, Action::PickerUp, " newer"),
+            (older, Action::PickerDown, " older"),
+        ] {
+            if available && let Some(key) = keys.labels(action).first() {
+                range.push(' ');
+                range.push_str(key);
+                range.push_str(label);
+            }
+        }
+        f.render_widget(range.fg(palette().accent).bg(palette().bar), status);
+        list
+    } else {
+        list
+    };
+    p.list_rows.set(list.height as usize);
     let mut rows = list.rows();
     let visible = list.height;
     let start = p

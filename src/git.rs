@@ -282,6 +282,9 @@ impl Comparison {
     }
 }
 
+/// One git invocation per page, with one extra record to detect the end.
+pub const COMMIT_PAGE: usize = 64;
+
 pub struct Commit {
     pub id: String,
     /// First parent, empty for a root commit.
@@ -614,12 +617,14 @@ impl Repo {
             .collect())
     }
 
-    /// The latest 200 commits reachable from the given tip, each with the files
-    /// it changed against its first parent (the comparison a review shows).
-    pub fn commits(&self, tip: &str) -> Result<Vec<Commit>> {
+    /// A page in Git's traversal order, plus whether older commits remain.
+    /// Skip from the same tip, not the last row's parent: merges have multiple
+    /// lines of history even though we show changes against the first parent.
+    pub fn commits(&self, tip: &str, offset: usize) -> Result<(Vec<Commit>, bool)> {
         let log = self.run(&[
             "log",
-            "-200",
+            &format!("--skip={offset}"),
+            &format!("--max-count={}", COMMIT_PAGE + 1),
             "-z",
             "--diff-merges=first-parent",
             "--name-status",
@@ -628,7 +633,10 @@ impl Repo {
             tip,
             "--",
         ])?;
-        Ok(parse_log(&log))
+        let mut commits = parse_log(&log);
+        let more = commits.len() > COMMIT_PAGE;
+        commits.truncate(COMMIT_PAGE);
+        Ok((commits, more))
     }
 
     /// Stashes as (name and subject, id).
@@ -1625,7 +1633,7 @@ mod tests {
         fs::write(repo.root.join("a"), "one\n")?;
         repo.run(&["add", "a"])?;
         commit(&repo)?;
-        let root = repo.commits("HEAD")?.remove(0);
+        let root = repo.commits("HEAD", 0)?.0.remove(0);
         assert!(root.parent.is_empty());
         // The real `git log` output parses into the root commit's added file.
         let files: Vec<_> = root
