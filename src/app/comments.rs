@@ -342,8 +342,8 @@ impl App {
     }
     pub fn paste(&mut self, text: &str) {
         match &mut self.modal {
-            Some(Modal::Comments(Panel::Edit { input, .. })) => input.paste(&newlines(text)),
-            Some(Modal::Commit(input)) => input.paste(&newlines(text.trim_end())),
+            Some(Modal::Comments(Panel::Edit { input, .. })) => input.paste(&editor_text(text)),
+            Some(Modal::Commit(input)) => input.paste(&editor_text(text.trim_end())),
             Some(Modal::Search(input)) => input.paste(text.trim_end()),
             Some(Modal::Line(input)) => input.paste(&digits(text)),
             Some(Modal::Pick(p)) => p.paste(text),
@@ -352,9 +352,23 @@ impl App {
     }
 }
 
-/// `text` with CR LF and CR line breaks as LF, for the multi-line editors.
-fn newlines(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+/// `text` for the multi-line editors: CR LF and CR line breaks as LF, and no
+/// control chars but tabs, which the editors would hide yet save and copy.
+fn editor_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                out.push('\n');
+            }
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// The ASCII digits of `text`, for the line-number field.
@@ -364,10 +378,15 @@ fn digits(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::digits;
+    use super::{digits, editor_text};
 
     #[test]
     fn line_paste_keeps_only_digits() {
         assert_eq!(digits(" 12a3\n"), "123");
+    }
+
+    #[test]
+    fn editor_paste_drops_the_control_chars_it_would_hide() {
+        assert_eq!(editor_text("a\r\nb\rc\x1b[1m\td\u{85}"), "a\nb\nc[1m\td");
     }
 }

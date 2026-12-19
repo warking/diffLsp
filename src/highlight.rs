@@ -17,6 +17,10 @@ pub struct Token {
 
 type Batch = Vec<Vec<Token>>;
 
+/// Longer lines (minified bundles) stay uncoloured: syntect takes seconds per
+/// such line, and a closed file's worker only stops between batches.
+const MAX_LINE: usize = 20_000;
+
 fn find_syntax(path: &Path, text: &str) -> Option<&'static syntect::parsing::SyntaxReference> {
     [path.file_name(), path.extension()]
         .into_iter()
@@ -101,7 +105,11 @@ impl Syntax {
             let mut parser = parser(syntax);
             let mut batch = Vec::new();
             for line in text.split_inclusive('\n') {
-                batch.push(line_tokens(&mut parser, line));
+                batch.push(if line.len() > MAX_LINE {
+                    Vec::new()
+                } else {
+                    line_tokens(&mut parser, line)
+                });
                 if batch.len() == 128 && send.send(std::mem::take(&mut batch)).is_err() {
                     return;
                 }

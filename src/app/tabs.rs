@@ -237,12 +237,12 @@ impl App {
         }
     }
 
-    fn pin(&mut self, file: File, review: Option<(Review, bool)>) {
+    fn pin(&mut self, file: File, review: Option<(Review, session::Origin)>) {
         self.save_tab();
         let i = self.group.activate(&file);
         self.group.tabs[i].file = file.clone();
-        if let Some((review, fresh)) = review {
-            self.display(Some(file), review, fresh);
+        if let Some((review, origin)) = review {
+            self.display(Some(file), review, origin);
         }
         self.load_due = None;
         self.clear_marks();

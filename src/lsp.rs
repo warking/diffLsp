@@ -202,6 +202,15 @@ impl Drop for Reaper {
     }
 }
 
+/// Cargo's build directory for servers in snapshots of `checkout`: one per
+/// checkout, outside it (never listed as a change) and kept across runs.
+fn cargo_target(checkout: &Path) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    checkout.hash(&mut hash);
+    std::env::temp_dir().join(format!("difflsp_cargo-{:016x}", hash.finish()))
+}
+
 fn inside(path: &Path) -> bool {
     path.components()
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
@@ -219,8 +228,9 @@ pub struct Client {
     wake: SyncSender<Event>,
     worker: Option<JoinHandle<()>>,
     reaper: Arc<Reaper>,
-    /// The language ID of the documents this server reads.
-    language: &'static str,
+    /// The servers of the languages this one reads (see `Language::commands`):
+    /// one serves TS and TSX, or C and C++, documents alike.
+    servers: &'static [&'static str],
     /// Where tools were discovered (see `Workspace::checkout`).
     checkout: PathBuf,
     /// The workspace the server was started in (see `Workspace::id`).
@@ -240,7 +250,7 @@ impl Client {
         ensure!(config.enabled, "Language servers disabled");
         let path = Path::new(path).to_path_buf();
         let lang = discovery::language(&path)?;
-        let language = lang.id;
+        let servers = lang.commands;
         ensure!(
             !path.is_absolute(),
             "Open a repository file in this language first"
@@ -267,7 +277,17 @@ impl Client {
                 if stopped() {
                     return Ok(());
                 }
-                let (command, project, backend) = lang.select(candidates, &repo, &path)?;
+                let (mut command, project, backend) = lang.select(candidates, &repo, &path)?;
+                if lang.id == "rust"
+                    && repo != workspace.checkout()
+                    && std::env::var_os("CARGO_TARGET_DIR").is_none()
+                {
+                    // Snapshots are replaced on every staging: build the
+                    // dependencies once per checkout, not in each copy.
+                    command
+                        .env("CARGO_TARGET_DIR", cargo_target(workspace.checkout()))
+                        .env("CARGO_INCREMENTAL", "0");
+                }
                 let root = &project.root;
                 let name = root.file_name().unwrap_or(root.as_os_str());
                 let folder = json!({"uri":file_uri(root)?, "name":name.to_string_lossy()});
@@ -283,7 +303,7 @@ impl Client {
                     },
                 };
                 let server = Server::spawn(command, protocol, tx, events, timeout)?;
-                run_server(&server, &shared, &folder, &repo, lang.id, &backend)
+                run_server(&server, &shared, &folder, &repo, &backend)
             };
             if let Err(err) = run() {
                 shared.lock().unwrap().failure = Some(format!("{err:#}"));
@@ -296,7 +316,7 @@ impl Client {
             wake,
             worker: Some(worker),
             reaper: Arc::clone(reaper),
-            language,
+            servers,
             checkout,
             workspace: id,
         })
@@ -315,7 +335,7 @@ impl Client {
         let Ok(lang) = discovery::language(path) else {
             return false;
         };
-        if lang.id != self.language {
+        if lang.commands != self.servers {
             return false;
         }
         let state = self.mailbox.lock().unwrap();
@@ -426,7 +446,7 @@ impl Client {
             wake,
             worker: None,
             reaper: Arc::default(),
-            language: "",
+            servers: &[],
             checkout: PathBuf::new(),
             workspace: 0,
         }
@@ -439,7 +459,7 @@ impl Client {
         let path = Path::new(path);
         let lang = discovery::language(path).unwrap();
         let mut client = Self::idle();
-        client.language = lang.id;
+        client.servers = lang.commands;
         client.checkout = repo.into();
         client.workspace = workspace.id();
         client.mailbox.lock().unwrap().served = Some(Served {
@@ -631,9 +651,10 @@ fn run_server(
     mailbox: &Mutex<Mailbox>,
     folder: &Value,
     repo: &Path,
-    language: &str,
     backend: &Backend,
 ) -> Result<()> {
+    // Each document names its own language: TSX in a TS server, say.
+    let language = |path: &Path| discovery::language(path).map(|lang| lang.id);
     let Some(references) = initialize(server, mailbox, folder, backend)? else {
         return Ok(());
     };
@@ -643,8 +664,8 @@ fn run_server(
         server,
         references,
         backend,
-        repo.join(path),
-        language,
+        repo.join(&path),
+        language(&path)?,
         &text,
     )?;
     drop(text);
@@ -664,7 +685,8 @@ fn run_server(
             for active in pending.iter_mut().filter_map(Option::take) {
                 dialect.cancel(server, active.wire_id)?;
             }
-            dialect.switch(server, repo.join(path), language, &text, &mut next_id)?;
+            let id = language(&path)?;
+            dialect.switch(server, repo.join(path), id, &text, &mut next_id)?;
         }
         let mut deadline = Instant::now() + timeout;
         for (active, request) in pending.iter_mut().zip(wanted) {
@@ -956,7 +978,7 @@ while True:
                 finished.store(true, Ordering::SeqCst);
             })),
             reaper: Arc::clone(&reaper),
-            language: "",
+            servers: &[],
             checkout: PathBuf::new(),
             workspace: 0,
         };
@@ -1019,6 +1041,10 @@ while True:
         assert!(!client.accepts(Path::new("src/main.go")));
         assert!(!client.accepts(Path::new("/elsewhere/main.go")));
         assert!(!client.accepts(Path::new("tool/main.rs")));
+        // One server reads related languages: TSX in a TS server.
+        let ts = Client::serving(&workspace, "src/app.ts");
+        assert!(ts.accepts(Path::new("src/view.tsx")));
+        assert!(!ts.accepts(Path::new("src/lib.rs")));
         assert!(!client.accepts(Path::new("../main.rs")));
         client.mailbox.lock().unwrap().failure = Some("crashed".into());
         assert!(!client.accepts(Path::new("src/lib.rs")));

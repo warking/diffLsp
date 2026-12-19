@@ -539,7 +539,7 @@ impl App {
                 .load(&self.mode, file)
                 .is_ok_and(|c| r.matches(&c))
             {
-                self.refresh(self.mode.clone(), self.view)?;
+                self.refresh_after_staging()?;
                 anyhow::bail!("Source changed · review the refreshed patch before staging");
             }
             if let Some(range) = r.selected() {
@@ -561,8 +561,18 @@ impl App {
                 )?;
             }
         }
-        self.refresh(self.mode.clone(), self.view)?;
+        self.refresh_after_staging()?;
         self.notice = if reverse { "Unstaged" } else { "Staged" }.into();
+        Ok(())
+    }
+    /// A hunk action never carries over to another file: when the shown one
+    /// left the list (its last hunk staged), the file list takes focus.
+    fn refresh_after_staging(&mut self) -> Result<()> {
+        let shown = self.loaded_path().map(str::to_owned);
+        self.refresh(self.mode.clone(), self.view)?;
+        if self.loaded_path() != shown.as_deref() {
+            self.focus = Focus::Files;
+        }
         Ok(())
     }
     fn cycle(&mut self, forward: bool) {

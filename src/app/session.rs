@@ -4,6 +4,18 @@ use super::tabs::Group;
 use super::*;
 use std::mem;
 
+/// Where a review handed to `display` comes from.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Origin {
+    /// Built from the comparison: it still needs syntax colours.
+    #[default]
+    New,
+    /// Parked earlier, coloured.
+    Parked,
+    /// The shown review itself, unchanged: its selections still apply.
+    Shown,
+}
+
 pub(super) struct Session {
     pub(super) mode: Mode,
     pub(super) group: Group,
@@ -19,7 +31,7 @@ const WARM_SERVERS: usize = 6;
 
 /// What a comparison's snapshots were taken from, recorded when its servers
 /// were (re)started: the index (Worktree, Staged) and HEAD (Staged). They
-/// resume only while both are unchanged.
+/// resume while HEAD is unchanged; a changed index resets the index side.
 #[derive(Default)]
 pub(super) struct Basis {
     index: Option<watch::IndexStamp>,
@@ -33,10 +45,6 @@ impl Basis {
             index: index_side(mode).and_then(|_| watch::IndexStamp::new(repo).ok()),
             head: matches!(mode, Mode::Staged).then(|| head(repo)),
         }
-    }
-
-    fn valid(&self, repo: &Repo) -> bool {
-        self.index.as_ref().is_none_or(watch::IndexStamp::unchanged) && !self.head_moved(repo)
     }
 
     fn head_moved(&self, repo: &Repo) -> bool {
@@ -182,7 +190,9 @@ impl App {
             .iter()
             .position(|s| &s.mode == mode)
             .and_then(|i| self.servers.remove(i));
-        match target.filter(|s| s.basis.valid(&self.repo)) {
+        // An index change only invalidates the index side, which `display`
+        // (always next) resets: the other side's servers stay warm.
+        match target.filter(|s| !s.basis.head_moved(&self.repo)) {
             Some(s) => {
                 self.semantic.resume(s.servers);
                 self.basis = s.basis;
@@ -237,8 +247,8 @@ impl App {
     }
 
     /// The review of `file`, reusing the shown or a parked one when its
-    /// content is unchanged. True when it still needs syntax colours.
-    pub(super) fn review_for(&mut self, mode: &Mode, file: &File) -> Result<(Review, bool)> {
+    /// content is unchanged.
+    pub(super) fn review_for(&mut self, mode: &Mode, file: &File) -> Result<(Review, Origin)> {
         if mode == &self.mode
             && let Some(watch) = &self.watch
         {
@@ -252,19 +262,29 @@ impl App {
             && &self.review_mode == mode
             && self.review.matches(&c)
         {
-            return Ok((mem::take(&mut self.review), false));
+            return Ok((mem::take(&mut self.review), Origin::Shown));
         }
         Ok(match self.parked.take(mode, file, &c) {
-            Some(review) => (review, false),
-            None => (Review::new(c), true),
+            Some(review) => (review, Origin::Parked),
+            None => (Review::new(c), Origin::New),
         })
     }
 
-    pub(super) fn display(&mut self, file: Option<File>, mut review: Review, fresh: bool) {
+    pub(super) fn display(&mut self, file: Option<File>, mut review: Review, origin: Origin) {
         self.load_due = None;
-        self.comments.mark = None;
-        self.search.clear();
-        review.mark = None;
+        // Reloading an unchanged review (another file staged, say) keeps the
+        // selections, so the next Space still applies to the marked lines.
+        if origin != Origin::Shown {
+            let path = |f: Option<&File>| f.map(|f| f.path.clone());
+            if (self.review.mark.is_some() || self.comments.mark.is_some())
+                && path(self.loaded.as_ref()) == path(file.as_ref())
+            {
+                self.notice = "File changed · selection cleared".into();
+            }
+            self.comments.mark = None;
+            self.search.clear();
+            review.mark = None;
+        }
         let shown = mem::replace(&mut self.review, review);
         if let Some(previous) = self.loaded.take()
             && shown.docs.iter().any(|d| d.present)
@@ -299,7 +319,7 @@ impl App {
             self.semantic.reset_side(&self.repo, &self.mode, side);
             self.basis.index = watch::IndexStamp::new(&self.repo).ok();
         }
-        if fresh
+        if origin == Origin::New
             && let Some(f) = &self.loaded
             && self.review.docs.iter().any(|d| d.present)
         {
@@ -312,7 +332,7 @@ impl App {
             Some(i) => Some(self.group.tabs[i].file.clone()),
             None => self.files.get(self.index).cloned(),
         };
-        let (review, fresh) = file
+        let (review, origin) = file
             .as_ref()
             .and_then(|f| match self.review_for(&self.mode.clone(), f) {
                 Ok(review) => Some(review),
@@ -322,7 +342,7 @@ impl App {
                 }
             })
             .unwrap_or_default();
-        self.display(file, review, fresh);
+        self.display(file, review, origin);
         if let Some(i) = self.group.active {
             self.restore_tab(i);
         } else if !self.review.docs.iter().any(|d| d.present) {
@@ -383,10 +403,8 @@ mod tests {
         repo.run(&["init", "-q"])?;
         std::fs::write(dir.path().join("a"), "a\n")?;
         repo.run(&["add", "a"])?;
-        let mut basis = Basis::now(&repo, &Mode::Staged);
-        // Only HEAD decides, whether or not committing rewrites the index.
-        basis.index = None;
-        assert!(basis.valid(&repo));
+        let basis = Basis::now(&repo, &Mode::Staged);
+        assert!(!basis.head_moved(&repo));
         repo.run(&[
             "-c",
             "user.name=Test",
@@ -400,7 +418,6 @@ mod tests {
             "first",
         ])?;
         assert!(basis.head_moved(&repo));
-        assert!(!basis.valid(&repo));
         Ok(())
     }
 }

@@ -856,7 +856,15 @@ impl Repo {
             "Unmerged path has no stage-zero index entry"
         );
         let mut diff = self.git();
-        diff.args(["--literal-pathspecs", "-c", "core.quotePath=false", "diff"]);
+        // Blank context lines keep their leading space: rows are counted by it.
+        diff.args([
+            "--literal-pathspecs",
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "diff",
+        ]);
         let untracked = matches!(mode, Mode::Working | Mode::Base(_)) && file.status == '?';
         diff.arg(if untracked {
             "--no-index"
@@ -1431,6 +1439,20 @@ mod tests {
         assert!(patch.starts_with("diff --git a/source \"b/copy\\t\\\"name\\\"\"\n"));
         assert_eq!(patch.matches("diff --git").count(), 1);
         assert!(patch.contains("\ncopy from source\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn blank_context_lines_keep_their_space_despite_user_config() -> Result<()> {
+        let (_dir, repo) = setup()?;
+        repo.run(&["config", "diff.suppressBlankEmpty", "true"])?;
+        fs::write(repo.root.join("f"), "a\n\nb\n")?;
+        repo.run(&["add", "."])?;
+        commit(&repo)?;
+        fs::write(repo.root.join("f"), "a\n\nc\n")?;
+        let file = File::resolve(&repo.files(&Working)?, "f", None)?;
+        let patch = repo.load(&Working, &file)?.patch;
+        assert!(patch.ends_with("\n a\n \n-b\n+c\n"), "{patch}");
         Ok(())
     }
 

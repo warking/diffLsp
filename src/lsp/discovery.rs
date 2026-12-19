@@ -12,7 +12,8 @@ use anyhow::{Context, Result, bail, ensure};
 
 pub(super) struct Language {
     pub id: &'static str,
-    commands: &'static [&'static str],
+    /// The servers that read it, shared by related languages (TS and TSX).
+    pub commands: &'static [&'static str],
 }
 
 const JS: &[&str] = &[

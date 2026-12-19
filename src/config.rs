@@ -116,6 +116,10 @@ impl PopupSize {
         }
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         write!(file, "{doc}")?;
+        // The temporary file is private (0600): keep the config's own mode.
+        if let Ok(meta) = fs::metadata(&target) {
+            file.as_file().set_permissions(meta.permissions())?;
+        }
         file.persist(target)?;
         Ok(())
     }

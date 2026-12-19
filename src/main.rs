@@ -74,6 +74,8 @@ fn main() -> Result<()> {
         theme.install();
     }
     workspace::cleanup_abandoned(&env::temp_dir());
+    // Dropped after `app`, whose language servers release the snapshots.
+    let _deletions = workspace::Deletions;
     let mut app = app::App::new(repo, mode, show_diff, trust, config)?;
     // try_init's panic hook restores the screen; this guard's Drop also runs
     // while unwinding, so the shell gets its keyboard and paste modes back.

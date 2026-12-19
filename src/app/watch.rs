@@ -204,6 +204,11 @@ impl App {
             Focus::Diff | Focus::Files => &self.review.patch,
         };
         let (row, col) = (cursor.row, cursor.col);
+        // Hunks above may move: the diff cursor follows its source line, so a
+        // pending hunk action stays on the same change.
+        let source = (focus == Focus::Diff && row < self.review.rows.len())
+            .then(|| self.review.source_row(Focus::Diff, row))
+            .flatten();
         self.notice.clear();
         self.load();
         if !same_path {
@@ -212,7 +217,14 @@ impl App {
         } else if self.focus != Focus::Files {
             let r = &mut self.review;
             match focus {
-                Focus::Diff if !r.rows.is_empty() => r.goto_patch(row, col),
+                Focus::Diff if !r.rows.is_empty() => match source {
+                    Some((s, line)) if line < r.docs[s].len() => {
+                        r.docs[s].set(line, 0);
+                        r.sync(s);
+                        r.patch.set(r.patch.row, col);
+                    }
+                    _ => r.goto_patch(row, col),
+                },
                 Focus::Old | Focus::New => {
                     let side = r.side(focus);
                     if r.docs[side].present {
@@ -309,6 +321,77 @@ mod tests {
         let r = &app.review;
         assert_eq!(r.docs[1].row, 19);
         assert_eq!(r.rows[r.patch.row].lines[1], Some(19));
+        Ok(())
+    }
+
+    #[test]
+    fn a_preview_reload_keeps_the_diff_cursor_on_its_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lines: Vec<String> = (1..=30).map(|n| n.to_string()).collect();
+        let text = |lines: &[String]| lines.join("\n") + "\n";
+        let repo = committed(dir.path(), &[("f", &text(&lines))])?;
+        let mut edited = lines.clone();
+        edited[19] = "twenty".into();
+        fs::write(dir.path().join("f"), text(&edited))?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        assert_eq!((app.active_tab(), app.loaded_path()), (None, Some("f")));
+        let row = app
+            .review
+            .patch
+            .text
+            .lines()
+            .position(|l| l == "+twenty")
+            .unwrap();
+        app.focus = Focus::Diff;
+        app.review.goto_patch(row, 1);
+        // A new hunk above moves the patch rows of the one at the cursor.
+        edited[4] = "five".into();
+        fs::write(dir.path().join("f"), text(&edited))?;
+        assert!(rescan(&mut app)?);
+        assert_eq!(app.focus, Focus::Diff);
+        assert_eq!(app.review.patch.cursor_line(), "+twenty");
+        Ok(())
+    }
+
+    #[test]
+    fn an_index_write_keeps_the_marked_lines_for_staging() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = committed(dir.path(), &[("a", "a\nb\nc\n"), ("g", "g\n")])?;
+        fs::write(dir.path().join("a"), "a\nB1\nB2\nc\n")?;
+        fs::write(dir.path().join("g"), "G\n")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        app.open_path("a")?;
+        app.focus = Focus::Diff;
+        let row = app
+            .review
+            .patch
+            .text
+            .lines()
+            .position(|l| l == "+B1")
+            .unwrap();
+        app.review.goto_patch(row, 0);
+        app.review.mark = Some(row);
+        app.repo.run(&["add", "g"])?;
+        assert!(rescan(&mut app)?);
+        assert_eq!(app.review.mark, Some(row));
+        app.key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))?;
+        let staged = app.repo.run(&["diff", "--cached", "--", "a"])?;
+        assert!(staged.contains("+B1\n") && !staged.contains("+B2"), "{staged}");
+        Ok(())
+    }
+
+    #[test]
+    fn staging_a_previews_last_hunk_hands_focus_to_the_file_list() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = committed(dir.path(), &[("a", "one\n"), ("b", "one\n")])?;
+        fs::write(dir.path().join("a"), "two\n")?;
+        fs::write(dir.path().join("b"), "two\n")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        assert_eq!((app.active_tab(), app.loaded_path()), (None, Some("a")));
+        app.focus = Focus::Diff;
+        app.key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))?;
+        assert_eq!(app.loaded_path(), Some("b"));
+        assert_eq!(app.focus, Focus::Files);
         Ok(())
     }
 

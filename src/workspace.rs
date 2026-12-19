@@ -5,9 +5,10 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
+    thread::{self, JoinHandle},
 };
 use tempfile::TempDir;
 
@@ -21,6 +22,42 @@ pub struct Workspace {
     source: Source,
     snapshot: Arc<OnceLock<Snapshot>>,
 }
+impl Drop for Workspace {
+    /// The last holder deletes a repository-sized copy off its own thread,
+    /// which may be the UI's. The lease marker goes last: a crash midway
+    /// leaves a snapshot that the next start reclaims.
+    fn drop(&mut self) {
+        let Some(snapshot) =
+            Arc::into_inner(std::mem::take(&mut self.snapshot)).and_then(OnceLock::into_inner)
+        else {
+            return;
+        };
+        let deletion = thread::spawn(move || {
+            let _ = fs::remove_dir_all(&snapshot.root);
+            drop(snapshot);
+        });
+        let mut pending = DELETIONS.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.retain(|d| !d.is_finished());
+        pending.push(deletion);
+    }
+}
+
+/// Snapshot deletions still running (see `Deletions`).
+static DELETIONS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// When dropped, after the last workspace, waits for the snapshot deletions
+/// still running: quitting leaves no copies behind.
+pub struct Deletions;
+
+impl Drop for Deletions {
+    fn drop(&mut self) {
+        let pending = std::mem::take(&mut *DELETIONS.lock().unwrap_or_else(PoisonError::into_inner));
+        for deletion in pending {
+            let _ = deletion.join();
+        }
+    }
+}
+
 struct Snapshot {
     _dir: TempDir,
     // Held through checkout, server shutdown and TempDir removal, in that order.
@@ -266,6 +303,11 @@ mod tests {
         assert_eq!(repo.run(&["show", ":dependency.h"])?, "staged");
         assert_eq!(std::fs::read_to_string(file)?, "current");
         drop(prev);
+        // Deleted in the background.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while history.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(!history.exists());
         Ok(())
     }
