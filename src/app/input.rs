@@ -4,7 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 #[derive(Default, Clone, Debug)]
 pub struct Input {
     pub text: String,
-    /// Caret, a byte offset on a char boundary.
+    /// Caret, a byte offset on a grapheme-cluster boundary.
     pub cursor: usize,
 }
 
@@ -18,18 +18,16 @@ impl Input {
     }
 
     fn prev(&self) -> usize {
-        self.text[..self.cursor]
-            .char_indices()
-            .next_back()
+        crate::text::graphemes(&self.text)
+            .take_while(|&(i, _)| i < self.cursor)
+            .last()
             .map_or(0, |(i, _)| i)
     }
 
     fn next(&self) -> usize {
-        self.cursor
-            + self.text[self.cursor..]
-                .chars()
-                .next()
-                .map_or(0, char::len_utf8)
+        crate::text::graphemes(&self.text)
+            .find(|&(i, g)| i + g.len() > self.cursor)
+            .map_or(self.text.len(), |(i, g)| i + g.len())
     }
 
     /// Applies an editing key. Chars typed with CONTROL, ALT or SUPER are not
@@ -108,5 +106,28 @@ mod tests {
         input.key(&key(KeyCode::End, none));
         input.key(&key(KeyCode::Backspace, none));
         assert_eq!((input.text.as_str(), input.cursor), ("é", 2));
+    }
+
+    #[test]
+    fn caret_and_deletion_step_by_grapheme_clusters() {
+        let none = KeyModifiers::NONE;
+        // Variation-selector emoji, decomposed accent, and ZWJ family emoji.
+        let mut input = Input::new("a❤️e\u{0301}👨‍👩‍👧b".into());
+        input.key(&key(KeyCode::Left, none)); // before 'b'
+        input.key(&key(KeyCode::Backspace, none)); // removes whole family emoji
+        assert_eq!(input.text, "a❤️e\u{0301}b");
+        input.key(&key(KeyCode::Backspace, none)); // removes whole decomposed é
+        assert_eq!(input.text, "a❤️b");
+        input.key(&key(KeyCode::Backspace, none)); // removes whole ❤️ (not just VS16)
+        assert_eq!(input.text, "ab");
+
+        let mut input = Input::new("❤️b".into());
+        input.key(&key(KeyCode::Home, none));
+        input.key(&key(KeyCode::Right, none));
+        assert_eq!(input.cursor, "❤️".len());
+        input.key(&key(KeyCode::Left, none));
+        assert_eq!(input.cursor, 0);
+        input.key(&key(KeyCode::Delete, none));
+        assert_eq!(input.text, "b");
     }
 }

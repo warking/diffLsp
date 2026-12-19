@@ -69,7 +69,7 @@ impl Document {
     }
     pub fn set(&mut self, row: usize, col: usize) {
         self.row = row.min(self.len().saturating_sub(1));
-        self.col = col.min(self.cursor_line().chars().count().saturating_sub(1));
+        self.col = crate::text::cluster_start(self.cursor_line(), col);
     }
     pub fn jump(&mut self, row: usize, utf16: usize) {
         let mut units = 0;

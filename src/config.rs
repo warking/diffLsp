@@ -64,7 +64,8 @@ impl PopupSize {
         Ok(())
     }
 
-    pub fn resize(&mut self, action: Action) -> anyhow::Result<()> {
+    /// Adjusts width or height by one step; returns whether the size changed.
+    pub fn step(&mut self, action: Action) -> bool {
         let (axis, delta) = match action {
             Action::PopupWider => (&mut self.width, 5),
             Action::PopupNarrower => (&mut self.width, -5),
@@ -76,12 +77,20 @@ impl PopupSize {
             .saturating_add_signed(delta)
             .clamp(Self::MIN, Self::MAX);
         if next == *axis {
-            return Ok(());
+            return false;
         }
         *axis = next;
-        let path = Config::path().context("Cannot save popup size: no config directory")?;
+        true
+    }
+
+    pub fn save_config(self, path: Option<&Path>) -> anyhow::Result<PathBuf> {
+        let path = match path {
+            Some(path) => path.to_owned(),
+            None => Config::path().context("Cannot save popup size: no config directory")?,
+        };
         self.save(&path)
-            .with_context(|| format!("Saving popup size to {}", path.display()))
+            .with_context(|| format!("Saving popup size to {}", path.display()))?;
+        Ok(path)
     }
 
     fn save(self, path: &std::path::Path) -> anyhow::Result<()> {

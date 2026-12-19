@@ -32,10 +32,10 @@ const GROUPS: &[(&str, &[Entry])] = &[
         "Search & jumps",
         &[
             (&[Bound(Action::Search)], "Find text in current file"),
-            (&[Fixed("Enter")], "Next search match"),
-            (&[Fixed("Esc")], "Close search"),
-            (&[Bound(Action::SearchNext)], "Next match after closing"),
-            (&[Bound(Action::SearchPrev)], "Prior match after closing"),
+            (&[Fixed("Enter")], "Find match and close"),
+            (&[Fixed("Esc")], "Cancel search"),
+            (&[Bound(Action::SearchNext)], "Next match"),
+            (&[Bound(Action::SearchPrev)], "Previous match"),
             (&[Bound(Action::GotoLine)], "Go to line"),
             (
                 &[Bound(Action::PrevHunk), Bound(Action::NextHunk)],

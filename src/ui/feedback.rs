@@ -42,7 +42,7 @@ pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
             ])
             .areas(inner);
             f.render_widget(
-                Paragraph::new(location.as_str())
+                Paragraph::new(text::sanitize(location).into_owned())
                     .fg(palette().added)
                     .bg(palette().bar),
                 loc,
@@ -151,8 +151,8 @@ fn card<'a>(
         Line::from(vec![
             bar(),
             format!("{:>2}  ", index + 1).fg(palette().dim),
-            note.location.as_str().bold(),
-            format!("  {}", note.comparison()).fg(palette().dim),
+            text::sanitize(&note.location).into_owned().bold(),
+            format!("  {}", text::sanitize(&note.comparison())).fg(palette().dim),
         ])
         .style(if active {
             Style::new().bg(palette().active).fg(palette().bright)
@@ -172,11 +172,7 @@ fn card<'a>(
         out.push(Line::from(vec![
             bar(),
             format!("{number} │ ").fg(palette().dim),
-            if text.contains('\t') {
-                text.replace('\t', text::TAB).fg(color)
-            } else {
-                text.fg(color)
-            },
+            text::sanitize_code(text).into_owned().fg(color),
         ]));
     }
     if note.numbers.len() > MAX_CODE_LINES {

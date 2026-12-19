@@ -135,7 +135,8 @@ fn files(f: &mut Frame, a: &App, area: Rect) {
         let color = status_color(file.status);
         let opened = a.tabs().iter().any(|t| t.file.path == file.path);
         // Reserve 3 cells for the open-tab marker, status letter and space.
-        let path = clip_left(&file.path, (row.width as usize).saturating_sub(3));
+        let clean = text::sanitize(&file.path);
+        let path = clip_left(&clean, (row.width as usize).saturating_sub(3)).into_owned();
         let line = Line::from(vec![
             if opened {
                 "●".fg(palette().accent)
@@ -984,7 +985,7 @@ fn reference_spans(line: &str, symbol: std::ops::Range<usize>, width: usize) -> 
     let symbol = &symbol[..symbol_end];
     let after = &line[end..];
     let after = &after[..fit(after, width.saturating_sub(used + symbol_cells)).0];
-    let expand = |s: &str| s.replace('\t', text::TAB);
+    let expand = |s: &str| text::sanitize_code(s).into_owned();
     [
         ellipsis.fg(palette().dim),
         Span::raw(expand(before)),
@@ -1284,7 +1285,7 @@ fn fit_hint_bar(
 }
 
 /// A one-line prompt: the input with its caret, then the confirm/cancel hint.
-fn prompt(f: &mut Frame, title: &str, input: &Input) {
+fn prompt(f: &mut Frame, title: &str, input: &Input, hint: &str) {
     let rect = popup(f, 74, 4);
     let inner = panel(f, rect, title, true);
     let mut rows = inner.rows();
@@ -1296,7 +1297,7 @@ fn prompt(f: &mut Frame, title: &str, input: &Input) {
         field(f, row, input);
     }
     if let Some(row) = rows.next() {
-        f.render_widget("  Enter confirm    Esc cancel".fg(palette().dim), row);
+        f.render_widget(hint.fg(palette().dim), row);
     }
 }
 
@@ -1327,7 +1328,7 @@ fn commit_lines(c: &crate::git::Commit, width: usize) -> Vec<Line<'_>> {
     lines.push(Line::default());
     lines.push(Line::from(vec![
         " ".into(),
-        c.author.as_str().fg(palette().added),
+        text::sanitize(&c.author).into_owned().fg(palette().added),
         format!("  {}", c.date).fg(palette().dim),
     ]));
     lines.push(Line::default());
@@ -1341,7 +1342,7 @@ fn commit_lines(c: &crate::git::Commit, width: usize) -> Vec<Line<'_>> {
     for change in &c.files {
         lines.push(Line::from(vec![
             format!(" {} ", change.status).fg(status_color(change.status)),
-            change.path.as_str().fg(palette().text),
+            text::sanitize(&change.path).into_owned().fg(palette().text),
         ]));
     }
     lines
@@ -1522,17 +1523,18 @@ fn picker(f: &mut Frame, p: &crate::app::Picker, keys: &crate::config::Keymap) {
         let (label, choice) = &p.items[item];
         let style = selected(start + i == p.selected);
         // Without room for the details panel, keep the subject in the row.
+        let clean_label = text::sanitize(label);
         let line = if let Some(c) = choice.commit().filter(|_| !side) {
-            Line::from(format!("{label}  {}", c.subject()))
+            Line::from(format!("{clean_label}  {}", text::sanitize(c.subject())))
         } else if p.branch_filter == Some(crate::app::BranchFilter::Both) {
             let kind = if choice.is_remote_branch() {
                 " remote  ".fg(palette().accent)
             } else {
                 " local   ".fg(palette().added)
             };
-            Line::from(vec![kind, label.as_str().into()])
+            Line::from(vec![kind, clean_label.into_owned().into()])
         } else {
-            Line::from(label.as_str())
+            Line::from(clean_label.into_owned())
         };
         f.render_widget(Paragraph::new(line).style(style), row);
     }
@@ -1561,8 +1563,17 @@ fn modal(f: &mut Frame, a: &App, m: &Modal) {
         }
         Modal::Comments(p) => feedback::draw(f, a, p),
         Modal::Pick(p) => picker(f, p, &a.keys),
-        Modal::Search(input) => prompt(f, "Find in file", input),
-        Modal::Line(input) => prompt(f, "Go to line", input),
+        Modal::Search(input) => {
+            let next = a.keys.label(Action::SearchNext);
+            let prev = a.keys.label(Action::SearchPrev);
+            let hint = if !next.is_empty() && !prev.is_empty() {
+                format!("  Enter find · {next}/{prev} next/previous · Esc cancel")
+            } else {
+                "  Enter find · Esc cancel".into()
+            };
+            prompt(f, "Find in file", input, &hint);
+        }
+        Modal::Line(input) => prompt(f, "Go to line", input, "  Enter confirm    Esc cancel"),
         Modal::Commit(input) | Modal::Committing(input, _) => {
             let title = if matches!(m, Modal::Committing(..)) {
                 "Committing… · running git commit and its hooks".into()
@@ -1682,7 +1693,8 @@ fn review_areas(a: &App, body: Rect) -> [Rect; 4] {
         diff_height(a, main.height)
     };
     // Leave room for the source borders and at least one line of code.
-    let header = path_rows(a.loaded_path().unwrap_or_default(), main.width)
+    let loaded = text::sanitize(a.loaded_path().unwrap_or_default());
+    let header = path_rows(&loaded, main.width)
         .take(main.height.saturating_sub(patch + 3 + extra) as usize)
         .count();
     let [path, sources, patch] = Layout::vertical([
@@ -1822,10 +1834,11 @@ fn draw_app(f: &mut Frame, a: &App) {
         f.render_widget(Paragraph::new(text).centered().fg(palette().dim), sources);
     } else {
         if let Some(name) = a.loaded_path() {
+            let clean = text::sanitize(name);
             f.buffer_mut()
                 .set_style(path, Style::new().bg(palette().bar).fg(palette().text));
-            let mut remaining = name;
-            for (row, part) in path.rows().zip(path_rows(name, path.width)) {
+            let mut remaining = clean.as_ref();
+            for (row, part) in path.rows().zip(path_rows(&clean, path.width)) {
                 if row.bottom() == path.bottom() && remaining.len() > part.len() {
                     // Too tall even when wrapped: preserve the filename at the end.
                     f.buffer_mut()[(row.x, row.y)].set_char('…');
@@ -1889,7 +1902,7 @@ fn draw_footer(f: &mut Frame, a: &App, mut area: Rect) {
         && a.notice.is_empty()
     {
         f.render_widget(
-            format!("Loading {}", file.path)
+            format!("Loading {}", text::sanitize(&file.path))
                 .fg(palette().text)
                 .bg(palette().bar),
             area,
@@ -1918,7 +1931,7 @@ fn draw_footer(f: &mut Frame, a: &App, mut area: Rect) {
         f.render_widget(hints(a, area.width as usize).fg(palette().accent), area);
     } else if !a.notice.contains('\n') && text::str_width(&a.notice) <= area.width as usize {
         f.render_widget(
-            Paragraph::new(a.notice.as_str())
+            Paragraph::new(text::sanitize(&a.notice).into_owned())
                 .fg(palette().warning)
                 .bg(palette().bar),
             area,
@@ -3034,6 +3047,34 @@ mod tests {
             text.lines().last().unwrap().trim_end().ends_with('…'),
             "{text}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn comment_cards_and_file_paths_never_emit_raw_control_characters() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = crate::git::Repo::from_root(dir.path().into());
+        repo.run(&["init", "-q"])?;
+        // Include ESC and form feed in file content; tab in filename (on unix).
+        let name = if cfg!(unix) { "a\tb.txt" } else { "ab.txt" };
+        std::fs::write(dir.path().join(name), "hello\x1b[31m\x0cworld\n")?;
+        let mut a = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        a.key(crossterm::event::KeyCode::Enter.into())?;
+        a.key(crossterm::event::KeyCode::Char('a').into())?;
+        a.paste("note");
+        a.key(crossterm::event::KeyCode::Enter.into())?;
+        a.key(crossterm::event::KeyCode::Char('C').into())?;
+        let mut terminal = Terminal::new(TestBackend::new(80, 20))?;
+        let frame = terminal.draw(|f| draw(f, &a))?;
+        for cell in &frame.buffer.content {
+            assert!(
+                !cell.symbol().chars().any(char::is_control),
+                "raw control char in cell: {:?}",
+                cell.symbol()
+            );
+        }
+        let text = screen(&frame);
+        assert!(text.contains('\u{FFFD}'), "{text}");
         Ok(())
     }
 }

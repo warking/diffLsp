@@ -160,6 +160,10 @@ pub struct App {
     pub keys: Keymap,
     preferences: config::View,
     pub popup: config::PopupSize,
+    /// Set while a resizable popup changed size; saved once when it closes.
+    popup_dirty: bool,
+    /// Optional override for where popup dimensions are saved (used by tests).
+    popup_path: Option<std::path::PathBuf>,
 }
 
 impl App {
@@ -215,6 +219,8 @@ impl App {
             keys: config.keys,
             preferences: config.view,
             popup: config.popup,
+            popup_dirty: false,
+            popup_path: None,
         };
         let mut files = a.repo.files(&a.mode)?;
         if matches!(a.mode, Mode::Working) && files.is_empty() {
@@ -865,7 +871,37 @@ impl App {
         }
         true
     }
+    fn flush_popup_size(&mut self) {
+        if !self.popup_dirty {
+            return;
+        }
+        self.popup_dirty = false;
+        match self.popup.save_config(self.popup_path.as_deref()) {
+            Ok(path) => {
+                if self.notice.is_empty() {
+                    self.notice = format!(
+                        "Saved popup size {}% × {}% to {}",
+                        self.popup.width,
+                        self.popup.height,
+                        path.display()
+                    );
+                }
+            }
+            Err(error) => self.notice = format!("{error:#}"),
+        }
+    }
     pub fn key(&mut self, event: KeyEvent) -> Result<bool> {
+        let result = self.handle_key(event);
+        let resizable = matches!(
+            self.modal,
+            Some(Modal::Peek(_) | Modal::Comments(Panel::List(_)))
+        );
+        if self.popup_dirty && (!resizable || matches!(result, Ok(true))) {
+            self.flush_popup_size();
+        }
+        result
+    }
+    fn handle_key(&mut self, event: KeyEvent) -> Result<bool> {
         let key = event.code;
         self.notice.clear();
         // Any other key disarms a pending discard.
@@ -875,8 +911,13 @@ impl App {
             Some(Modal::Peek(_) | Modal::Comments(Panel::List(_)))
         ) && let Some(action) = self.keys.action(config::Context::Popup, &event)
         {
-            self.popup.resize(action)?;
-            self.notice = format!("Popup: {}% × {}%", self.popup.width, self.popup.height);
+            if self.popup.step(action) {
+                self.popup_dirty = true;
+            }
+            self.notice = format!(
+                "Popup: {}% × {}% (saves on close)",
+                self.popup.width, self.popup.height
+            );
             return Ok(false);
         }
         let interrupt = key == Char('c') && event.modifiers == Mod::CONTROL;
@@ -983,7 +1024,7 @@ impl App {
             Action::Symbols => self.request(Request::Symbols)?,
             Action::Search => {
                 self.focus_source()?;
-                self.modal = Some(Modal::Search(Input::default()));
+                self.modal = Some(Modal::Search(Input::new(self.search.clone())));
             }
             Action::GotoLine => {
                 self.focus_source()?;
@@ -1883,6 +1924,58 @@ mod tests {
         app.key(Char('Y').into())?;
         assert_eq!(app.semantic.trust, Some(true));
         assert!(app.modal.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_search_prefills_last_query() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        std::fs::write(dir.path().join("a.txt"), "foo\nfor\nfoo\n")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        app.key(Enter.into())?;
+        app.key(KeyEvent::new(Char('f'), Mod::CONTROL))?;
+        type_text(&mut app, "foo")?;
+        app.key(Enter.into())?;
+        assert_eq!(app.review.docs[1].row, 0);
+
+        // Reopen search: previous query is pre-filled so fixing a typo takes one Backspace.
+        app.key(KeyEvent::new(Char('f'), Mod::CONTROL))?;
+        assert!(matches!(&app.modal, Some(Modal::Search(q)) if q.text == "foo"));
+        app.key(Backspace.into())?;
+        app.key(Char('r').into())?;
+        app.key(Enter.into())?;
+        assert_eq!(app.review.docs[1].row, 1);
+        assert_eq!(app.search, "for");
+        Ok(())
+    }
+
+    #[test]
+    fn popup_resize_saves_once_when_closed_and_reports_path() -> Result<()> {
+        let (dir, mut app) = commit_app()?;
+        let cfg = dir.path().join("config.toml");
+        app.popup_path = Some(cfg.clone());
+        app.modal = Some(Modal::Comments(Panel::List(0)));
+
+        // Multiple resizes update memory and notice without touching disk yet.
+        app.key(KeyEvent::new(Right, Mod::ALT))?;
+        app.key(KeyEvent::new(Right, Mod::ALT))?;
+        assert_eq!(app.popup.width, 80);
+        assert!(!cfg.exists());
+        assert!(app.notice.contains("saves on close"), "{}", app.notice);
+
+        // Closing saves once and names the saved path.
+        app.key(Esc.into())?;
+        assert!(app.modal.is_none());
+        assert!(cfg.exists());
+        let saved = std::fs::read_to_string(&cfg)?;
+        assert!(saved.contains("width = 80"), "{saved}");
+        assert!(
+            app.notice.contains("Saved popup size") && app.notice.contains("config.toml"),
+            "{}",
+            app.notice
+        );
         Ok(())
     }
 }

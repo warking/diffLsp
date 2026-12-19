@@ -446,8 +446,14 @@ pub fn vertical_step(action: Action, page: isize, half: isize) -> isize {
 
 pub fn move_cursor(doc: &mut Document, action: Action, page: isize) -> bool {
     match action {
-        Action::Left => doc.set(doc.row, doc.col.saturating_sub(1)),
-        Action::Right => doc.set(doc.row, doc.col + 1),
+        Action::Left => doc.set(
+            doc.row,
+            crate::text::prev_cluster(doc.cursor_line(), doc.col),
+        ),
+        Action::Right => doc.set(
+            doc.row,
+            crate::text::next_cluster(doc.cursor_line(), doc.col),
+        ),
         Action::LineStart => doc.set(doc.row, 0),
         Action::LineEnd => doc.set(doc.row, usize::MAX),
         Action::NextWord | Action::PrevWord => doc.word(action == Action::NextWord),
@@ -493,7 +499,10 @@ pub fn find(doc: &mut Document, query: &str, forward: bool, include_cursor: bool
         let text = doc.line(row);
         let at = if forward {
             let start = if step == 0 && !include_cursor {
-                offset + line[offset..].chars().next().map_or(0, char::len_utf8)
+                offset
+                    + crate::text::graphemes(&line[offset..])
+                        .next()
+                        .map_or(0, |(_, g)| g.len())
             } else if step == 0 {
                 offset
             } else {
@@ -745,5 +754,24 @@ mod tests {
         }
         assert!(!find(&mut d, "missing", true, false));
         assert_eq!((d.row, d.col), (2, 0));
+    }
+
+    #[test]
+    fn horizontal_cursor_motion_steps_by_grapheme_cluster() {
+        let mut d = Document::new(Some("a❤️e\u{0301}👨‍👩‍👧b".into()));
+        let mut cols = vec![d.col];
+        for _ in 0..4 {
+            move_cursor(&mut d, Action::Right, 10);
+            cols.push(d.col);
+        }
+        assert_eq!(cols, [0, 1, 3, 5, 10]);
+        move_cursor(&mut d, Action::Left, 10);
+        assert_eq!(d.col, 5);
+        move_cursor(&mut d, Action::Left, 10);
+        assert_eq!(d.col, 3);
+        move_cursor(&mut d, Action::Left, 10);
+        assert_eq!(d.col, 1);
+        move_cursor(&mut d, Action::LineEnd, 10);
+        assert_eq!(d.col, 10);
     }
 }

@@ -4,12 +4,15 @@
 //! measures cell symbols: a base char with its combining marks or variation
 //! selector (`❤️` is two cells, though `❤` alone is one) shares one symbol.
 
+use std::borrow::Cow;
 use unicode_segmentation::{GraphemeIndices, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
 /// Cells a tab occupies everywhere: rendering, guides and wrapping.
 pub const TAB: &str = "    ";
 const TAB_WIDTH: usize = TAB.len();
+/// Visible placeholder for raw control characters in non-code UI strings.
+const REPLACEMENT: char = '\u{FFFD}';
 
 /// The grapheme clusters of `text` with their byte offsets.
 pub fn graphemes(text: &str) -> GraphemeIndices<'_> {
@@ -31,6 +34,85 @@ pub fn width(grapheme: &str) -> usize {
 /// Whether a cluster is a control char (or CR LF), which draws no symbol.
 pub fn is_control(grapheme: &str) -> bool {
     grapheme.starts_with(char::is_control)
+}
+
+/// Replaces every control character (including tabs and newlines) with a
+/// visible placeholder so raw paths, notices and titles can't corrupt the screen.
+pub fn sanitize(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        out.push(if c.is_control() { REPLACEMENT } else { c });
+    }
+    Cow::Owned(out)
+}
+
+/// Expands tabs to `TAB` and replaces other control characters with a visible
+/// placeholder for quoted code lines.
+pub fn sanitize_code(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '\t' {
+            out.push_str(TAB);
+        } else if c.is_control() {
+            out.push(REPLACEMENT);
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Char index of the start of the grapheme cluster containing `col` (or the
+/// last cluster's start when `col` is past the end; `0` for an empty line).
+pub fn cluster_start(line: &str, col: usize) -> usize {
+    let mut start = 0;
+    let mut seen = 0;
+    for grapheme in line.graphemes(true) {
+        let len = grapheme.chars().count();
+        if col < seen + len {
+            return seen;
+        }
+        start = seen;
+        seen += len;
+    }
+    start
+}
+
+/// Char index of the start of the grapheme cluster before `col`.
+pub fn prev_cluster(line: &str, col: usize) -> usize {
+    let at = cluster_start(line, col);
+    let mut prev = 0;
+    let mut seen = 0;
+    for grapheme in line.graphemes(true) {
+        if seen >= at {
+            break;
+        }
+        prev = seen;
+        seen += grapheme.chars().count();
+    }
+    prev
+}
+
+/// Char index of the start of the grapheme cluster after `col` (staying on the
+/// last cluster when already there).
+pub fn next_cluster(line: &str, col: usize) -> usize {
+    let mut seen = 0;
+    let mut last = 0;
+    for grapheme in line.graphemes(true) {
+        let len = grapheme.chars().count();
+        if seen > col {
+            return seen;
+        }
+        last = seen;
+        seen += len;
+    }
+    last
 }
 
 /// Cells taken by `text`.
@@ -98,6 +180,8 @@ pub fn wrap(text: &str, width: usize, max_rows: usize) -> Vec<String> {
                 }
                 if grapheme == "\t" {
                     row.push_str(TAB);
+                } else if is_control(grapheme) {
+                    row.push(REPLACEMENT);
                 } else {
                     row.push_str(grapheme);
                 }
@@ -142,5 +226,41 @@ mod tests {
         assert_eq!(cells("❤\u{fe0f}a", 2), 2);
         assert_eq!(cells("e\u{301}x", 2), 1);
         assert_eq!(wrap("ab❤\u{fe0f}", 3, usize::MAX), ["ab", "❤\u{fe0f}"]);
+    }
+
+    #[test]
+    fn cluster_stepping_skips_combining_marks_and_emoji_joiners() {
+        let line = "a❤️e\u{0301}👨‍👩‍👧b";
+        let stops = [0, 1, 3, 5, 10];
+        let mut col = 0;
+        let mut forward = vec![col];
+        for _ in 0..4 {
+            col = next_cluster(line, col);
+            forward.push(col);
+        }
+        assert_eq!(forward, stops);
+        // Past the end snaps to the start of the last cluster.
+        assert_eq!(cluster_start("a❤️", usize::MAX), 1);
+        assert_eq!(prev_cluster(line, 10), 5);
+        assert_eq!(prev_cluster(line, 5), 3);
+        assert_eq!(prev_cluster(line, 3), 1);
+        assert_eq!(prev_cluster(line, 1), 0);
+        assert_eq!(prev_cluster(line, 0), 0);
+    }
+
+    #[test]
+    fn sanitize_and_wrap_replace_raw_control_characters() {
+        assert_eq!(
+            sanitize("a\tb\x1b[31m\x0c"),
+            "a\u{FFFD}b\u{FFFD}[31m\u{FFFD}"
+        );
+        assert_eq!(
+            sanitize_code("\ta\x1b\x0c"),
+            format!("{TAB}a\u{FFFD}\u{FFFD}")
+        );
+        assert_eq!(
+            wrap("a\x1b\x0cb\tc", 20, usize::MAX),
+            [format!("a\u{FFFD}\u{FFFD}b{TAB}c")]
+        );
     }
 }

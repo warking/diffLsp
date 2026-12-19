@@ -39,14 +39,15 @@ pub(super) fn draw(
     row.width -= width;
     f.render_widget(counter, Rect::new(row.right(), row.y, width, 1));
     if let Some(path) = preview {
-        let name = clip_left(path, row.width as usize).into_owned();
+        let clean = text::sanitize(path);
+        let name = clip_left(&clean, row.width as usize).into_owned();
         f.render_widget(name.fg(palette().accent).bold(), row);
         return;
     }
 
     // Only measure neighbours as far as the viewport can reach. Grow the
     // window backwards first, so stepping past the right edge scrolls by one tab.
-    let tab = |i| Span::styled(label(tabs, i), selected(active == Some(i)));
+    let tab = |i| Span::styled(text::sanitize(label(tabs, i)), selected(active == Some(i)));
     let current = tab(anchor);
     if current.width() > row.width as usize {
         f.render_widget(Line::from(current).right_aligned(), row);
