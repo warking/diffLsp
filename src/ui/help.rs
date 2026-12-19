@@ -136,6 +136,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
             ),
             (&[Bound(Action::Stage)], "Apply marked lines"),
             (&[Bound(Action::Commit)], "Commit staged changes"),
+            (&[Bound(Action::CommentNewline)], "Insert newline"),
             (&[Fixed("Enter")], "Confirm commit message"),
         ],
     ),

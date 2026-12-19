@@ -496,6 +496,31 @@ pub(crate) fn command(root: &Path) -> Command {
     cmd
 }
 
+/// Keeps the meaningful lines of git's output, dropping blank lines and
+/// trailing `hint:` advice when there is an actual error line to show.
+fn error_text(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.rsplit('\r').next().unwrap_or(line).trim_end())
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let without_hints: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| !line.trim_start().starts_with("hint:"))
+        .collect();
+    let kept = if without_hints.is_empty() {
+        lines
+    } else {
+        without_hints
+    };
+    kept.join("\n")
+}
+
 /// Stdout of a finished git process, or its stderr as the error. Some failures
 /// (`git commit` with nothing staged, many hook runners) explain themselves on
 /// stdout instead, so an empty stderr falls back to it.
@@ -503,13 +528,13 @@ pub(crate) fn check(output: Output) -> Result<Vec<u8>> {
     if output.status.success() {
         return Ok(output.stdout);
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let reason = [stderr.trim(), stdout.trim()]
+    let reason = [error_text(&output.stderr), error_text(&output.stdout)]
         .into_iter()
-        .find(|s| !s.is_empty())
-        .unwrap_or_default();
-    bail!("git ({}): {reason}", output.status)
+        .find(|s| !s.is_empty());
+    match reason {
+        Some(reason) => bail!("git: {reason}"),
+        None => bail!("git failed ({})", output.status),
+    }
 }
 
 impl Repo {
@@ -1229,8 +1254,9 @@ mod tests {
     fn errors_fall_back_to_stdout_when_stderr_is_empty() -> Result<()> {
         let (_dir, repo) = setup()?;
         // `git commit` explains an empty index on stdout only.
-        let err = repo
-            .run(&[
+        let err = format!(
+            "{:#}",
+            repo.run(&[
                 "-c",
                 "user.name=Test",
                 "-c",
@@ -1240,11 +1266,24 @@ mod tests {
                 "-m",
                 "empty",
             ])
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("nothing to commit"), "{err:#}");
-        // stderr still wins when git writes there.
-        let err = repo.run(&["rev-parse", "--verify", "missing"]).unwrap_err();
-        assert!(format!("{err:#}").contains("fatal"), "{err:#}");
+            .unwrap_err()
+        );
+        assert!(
+            err.starts_with("git: ") && !err.contains("exit status"),
+            "{err}"
+        );
+        assert!(err.contains("nothing to commit"), "{err}");
+        // stderr still wins when git writes there, without the exit-status prefix.
+        let err = format!(
+            "{:#}",
+            repo.run(&["rev-parse", "--verify", "missing"]).unwrap_err()
+        );
+        assert!(err.starts_with("git: ") && err.contains("fatal"), "{err}");
+        // `hint:` advice lines are stripped when a real error line is present.
+        assert_eq!(
+            error_text(b"error: failed\nhint: some advice\n\nerror: second line\n"),
+            "error: failed\nerror: second line"
+        );
         Ok(())
     }
 

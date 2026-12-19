@@ -134,6 +134,8 @@ fn files(f: &mut Frame, a: &App, area: Rect) {
         let file = &a.files[i];
         let color = status_color(file.status);
         let opened = a.tabs().iter().any(|t| t.file.path == file.path);
+        // Reserve 3 cells for the open-tab marker, status letter and space.
+        let path = clip_left(&file.path, (row.width as usize).saturating_sub(3));
         let line = Line::from(vec![
             if opened {
                 "●".fg(palette().accent)
@@ -141,7 +143,7 @@ fn files(f: &mut Frame, a: &App, area: Rect) {
                 " ".into()
             },
             format!("{} ", file.status).fg(color),
-            file.path.as_str().into(),
+            path.into(),
         ]);
         let selected_file = if a.focus == Focus::Files {
             i == a.index
@@ -1011,6 +1013,25 @@ fn clip_left(text: &str, cells: usize) -> std::borrow::Cow<'_, str> {
     format!("…{}", &text[start..]).into()
 }
 
+/// `text` within `cells` columns, clipped from the right with `…`.
+fn clip_right(text: &str, cells: usize) -> String {
+    if text::str_width(text) <= cells {
+        return text.to_owned();
+    }
+    let Some(mut free) = cells.checked_sub(1) else {
+        return String::new();
+    };
+    let mut end = 0;
+    for (i, g) in graphemes(text) {
+        let Some(rest) = free.checked_sub(width(g)) else {
+            break;
+        };
+        free = rest;
+        end = i + g.len();
+    }
+    format!("{}…", &text[..end])
+}
+
 fn peek(
     f: &mut Frame,
     rect: Rect,
@@ -1199,24 +1220,66 @@ fn peek(
 }
 
 /// Footer hints with the first configured key of each action; unbound actions are omitted.
-fn hint_bar(keys: &crate::config::Keymap, items: &[(Option<Action>, &str)]) -> String {
-    let mut out = String::new();
-    for &(action, text) in items {
-        let label = match action {
-            Some(action) => match keys.labels(action).first() {
-                Some(label) => label.as_str(),
-                None => continue,
-            },
-            None => "",
-        };
-        out.push_str("  ");
-        if !label.is_empty() {
-            out.push_str(label);
-            out.push(' ');
-        }
-        out.push_str(text);
+fn format_hint(keys: &crate::config::Keymap, action: Option<Action>, text: &str) -> Option<String> {
+    let label = match action {
+        Some(action) => keys.labels(action).first()?.as_str(),
+        None => "",
+    };
+    let mut out = String::from("  ");
+    if !label.is_empty() {
+        out.push_str(label);
         out.push(' ');
     }
+    out.push_str(text);
+    out.push(' ');
+    Some(out)
+}
+
+fn hint_bar(keys: &crate::config::Keymap, items: &[(Option<Action>, &str)]) -> String {
+    items
+        .iter()
+        .filter_map(|&(action, text)| format_hint(keys, action, text))
+        .collect()
+}
+
+/// Joins whole hints that fit within `width` cells, ending with `…` instead of
+/// cutting a hint mid-word.
+fn fit_hint_bar(
+    keys: &crate::config::Keymap,
+    items: &[(Option<Action>, &str)],
+    width: usize,
+) -> String {
+    let parts: Vec<String> = items
+        .iter()
+        .filter_map(|&(action, text)| format_hint(keys, action, text))
+        .collect();
+    let total: usize = parts.iter().map(|p| text::str_width(p)).sum();
+    if total <= width {
+        return parts.concat();
+    }
+    let suffix = " …";
+    let budget = width.saturating_sub(text::str_width(suffix));
+    let mut out = String::new();
+    let mut used = 0;
+    for part in &parts {
+        let w = text::str_width(part);
+        if used + w > budget {
+            break;
+        }
+        out.push_str(part);
+        used += w;
+    }
+    if out.is_empty() {
+        if let Some(first) = parts.first() {
+            return if text::str_width(first) <= width {
+                first.clone()
+            } else {
+                clip_right(first.trim_start(), width)
+            };
+        }
+        return String::new();
+    }
+    out.push_str(suffix);
     out
 }
 
@@ -1502,13 +1565,15 @@ fn modal(f: &mut Frame, a: &App, m: &Modal) {
         Modal::Line(input) => prompt(f, "Go to line", input),
         Modal::Commit(input) | Modal::Committing(input, _) => {
             let title = if matches!(m, Modal::Committing(..)) {
-                "Committing… · running git commit and its hooks"
+                "Committing… · running git commit and its hooks".into()
+            } else if let Some(newline) = a.keys.labels(Action::CommentNewline).first() {
+                format!("Commit staged · Enter confirm · {newline} newline · Esc cancel")
             } else {
-                "Commit staged · Enter confirm · Esc cancel"
+                "Commit staged · Enter confirm · Esc cancel".into()
             };
             let rect = popup(f, 74, 6);
             let editor = EditorRows::new(input, rect.width.saturating_sub(2));
-            let inner = panel(f, rect, title, true);
+            let inner = panel(f, rect, &title, true);
             let (first, max) = editor.draw(f, inner);
             scrollbar(f, rect.inner(Margin::new(0, 1)), first, max);
         }
@@ -1518,7 +1583,7 @@ fn modal(f: &mut Frame, a: &App, m: &Modal) {
                 f,
                 rect,
                 "Trust both revisions?",
-                "Language servers may run code from this repository and its history. Allow them for this session?  y yes  /  n no",
+                "Language servers may run code from this repository and its history. Allow them for this session?  y yes  /  n no  /  Esc later",
                 palette().text,
             )
         }
@@ -1840,39 +1905,73 @@ fn draw_footer(f: &mut Frame, a: &App, mut area: Rect) {
             None => format!(" {total} hunks "),
         };
         let width = position.len() as u16;
-        // Give a long notice the full row instead of cutting off its end.
-        if Span::raw(a.notice.as_str()).width() + position.len() <= area.width as usize {
+        // Give a long or multi-line notice the full width instead of cutting it off.
+        if !a.notice.contains('\n')
+            && text::str_width(&a.notice) + position.len() <= area.width as usize
+        {
             let counter = Rect::new(area.right() - width, area.y, width, 1);
             f.render_widget(position.fg(palette().text).bg(palette().bar), counter);
             area.width -= width;
         }
     }
     if a.notice.is_empty() {
-        f.render_widget(hints(a).fg(palette().accent), area);
-    } else {
+        f.render_widget(hints(a, area.width as usize).fg(palette().accent), area);
+    } else if !a.notice.contains('\n') && text::str_width(&a.notice) <= area.width as usize {
         f.render_widget(
             Paragraph::new(a.notice.as_str())
                 .fg(palette().warning)
                 .bg(palette().bar),
             area,
         );
+    } else {
+        let full = f.area();
+        let width = full.width as usize;
+        let max_rows = (full.height / 3).clamp(1, 6).min(full.height) as usize;
+        let mut rows = text::wrap(&a.notice, width, max_rows + 1);
+        let truncated = rows.len() > max_rows;
+        rows.truncate(max_rows);
+        if truncated && let Some(last) = rows.last_mut() {
+            let base = clip_right(last, width.saturating_sub(1));
+            *last = if base.ends_with('…') {
+                base
+            } else if width > 0 {
+                format!("{base}…")
+            } else {
+                String::new()
+            };
+        }
+        let height = rows.len().max(1) as u16;
+        let banner = Rect::new(
+            full.x,
+            full.bottom().saturating_sub(height),
+            full.width,
+            height,
+        );
+        f.render_widget(Clear, banner);
+        for (line, row) in rows.into_iter().zip(banner.rows()) {
+            f.render_widget(
+                Paragraph::new(line).fg(palette().warning).bg(palette().bar),
+                row,
+            );
+        }
     }
 }
 
 /// The footer: shortcuts for the selection, the file list, or source panes.
-fn hints(a: &App) -> String {
+fn hints(a: &App, width: usize) -> String {
     if a.comments.mark.is_some() || a.review.mark.is_some() {
-        hint_bar(
+        fit_hint_bar(
             &a.keys,
             &[
+                (Some(Action::Help), "keys"),
                 (Some(Action::Comment), "comment on selection"),
                 (None, "Esc clear"),
                 (Some(Action::Comments), "comments"),
-                (Some(Action::Help), "keys"),
             ],
+            width,
         )
     } else if a.focus == Focus::Files {
-        hint_bar(
+        fit_hint_bar(
             &a.keys,
             &[
                 (Some(Action::Help), "keys"),
@@ -1892,9 +1991,10 @@ fn hints(a: &App) -> String {
                 (Some(Action::ToggleDiff), "diff"),
                 (Some(Action::Quit), "quit"),
             ],
+            width,
         )
     } else {
-        hint_bar(
+        fit_hint_bar(
             &a.keys,
             &[
                 (Some(Action::Help), "keys"),
@@ -1908,6 +2008,7 @@ fn hints(a: &App) -> String {
                 (Some(Action::PeekDefinition), "peek"),
                 (Some(Action::References), "refs"),
             ],
+            width,
         )
     }
 }
@@ -2815,9 +2916,10 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(42, 11))?;
         let frame = terminal.draw(|f| draw(f, &a))?;
         let text = screen(&frame);
-        assert!(text.contains("b.txt"), "{text}");
+        let strip = text.lines().nth(2).unwrap_or_default();
+        assert!(strip.contains("b.txt"), "{text}");
         // The strip doesn't present the open tab as the loaded file.
-        assert!(!text.contains("a.txt"), "{text}");
+        assert!(!strip.contains("a.txt"), "{text}");
         Ok(())
     }
 
@@ -2858,5 +2960,80 @@ mod tests {
                 .iter()
                 .all(|s| s.style != selected(true))
         );
+    }
+
+    #[test]
+    fn file_list_clips_long_paths_from_the_left() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = crate::git::Repo::from_root(dir.path().into());
+        repo.run(&["init", "-q"])?;
+        let nested = dir.path().join("very/deeply/nested/directory/tree");
+        std::fs::create_dir_all(&nested)?;
+        std::fs::write(nested.join("alpha.rs"), "fn alpha() {}\n")?;
+        std::fs::write(nested.join("beta.rs"), "fn beta() {}\n")?;
+        let a = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        let mut terminal = Terminal::new(TestBackend::new(80, 20))?;
+        let frame = terminal.draw(|f| draw(f, &a))?;
+        let text = screen(&frame);
+        assert!(text.contains("…") && text.contains("alpha.rs"), "{text}");
+        assert!(text.contains("beta.rs"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn footer_hints_fit_without_cutting_words_and_keep_help() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = crate::git::Repo::from_root(dir.path().into());
+        repo.run(&["init", "-q"])?;
+        std::fs::write(dir.path().join("a.rs"), "old\n")?;
+        repo.run(&["add", "a.rs"])?;
+        std::fs::write(dir.path().join("a.rs"), "new\n")?;
+        let mut a = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        a.key(crossterm::event::KeyCode::Enter.into())?;
+        let mut terminal = Terminal::new(TestBackend::new(80, 20))?;
+        let frame = terminal.draw(|f| draw(f, &a))?;
+        let text = screen(&frame);
+        let footer = text.lines().last().unwrap();
+        assert!(footer.contains("? keys"), "{footer:?}");
+        assert!(footer.contains(" … "), "{footer:?}");
+        assert!(footer.ends_with(" Hunk 1 of 1 "), "{footer:?}");
+        // No truncated hint fragments next to the ellipsis.
+        let before_ellipsis = footer.split('…').next().unwrap().trim_end();
+        assert!(
+            before_ellipsis.ends_with("find")
+                || before_ellipsis.ends_with("line")
+                || before_ellipsis.ends_with("comments"),
+            "{footer:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn long_and_multiline_notices_wrap_across_bottom_rows() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = crate::git::Repo::from_root(dir.path().into());
+        repo.run(&["init", "-q"])?;
+        std::fs::write(dir.path().join("a.rs"), "line\n")?;
+        let mut a = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        a.notice = "git: error: patch failed: a.rs:1\nerror: a.rs: patch does not apply".into();
+        let mut terminal = Terminal::new(TestBackend::new(60, 20))?;
+        let frame = terminal.draw(|f| draw(f, &a))?;
+        let text = screen(&frame);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[18].contains("patch failed: a.rs:1"), "{text}");
+        assert!(lines[19].contains("patch does not apply"), "{text}");
+
+        // Overlong multi-line notices cap cleanly with an ellipsis.
+        a.notice = (1..=20)
+            .map(|i| format!("error line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let frame = terminal.draw(|f| draw(f, &a))?;
+        let text = screen(&frame);
+        assert!(
+            text.lines().last().unwrap().trim_end().ends_with('…'),
+            "{text}"
+        );
+        Ok(())
     }
 }

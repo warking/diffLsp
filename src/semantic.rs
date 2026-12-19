@@ -106,6 +106,9 @@ impl Semantic {
             ..Self::default()
         }
     }
+    pub fn enabled(&self) -> bool {
+        self.lsp.enabled
+    }
     /// Whether workspaces are set up (by `reset` or `resume`).
     pub fn ready(&self) -> bool {
         self.workspaces.is_some()

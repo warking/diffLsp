@@ -155,6 +155,8 @@ pub struct App {
     commit_draft: Input,
     /// The discarding key pressed just before, so pressing it again confirms.
     armed: Option<Discard>,
+    /// Whether focusing a source pane has already offered the trust prompt.
+    trust_prompted: bool,
     pub keys: Keymap,
     preferences: config::View,
     pub popup: config::PopupSize,
@@ -209,6 +211,7 @@ impl App {
             },
             commit_draft: Input::default(),
             armed: None,
+            trust_prompted: false,
             keys: config.keys,
             preferences: config.view,
             popup: config.popup,
@@ -417,7 +420,10 @@ impl App {
         // Comment panels handle Esc themselves; a running commit can't be cancelled.
         if key == Esc && !matches!(modal, Modal::Comments(_) | Modal::Committing(..)) {
             match modal {
-                Modal::Trust(_) => self.focus = Focus::Files,
+                Modal::Trust(_) => {
+                    self.trust_prompted = true;
+                    self.notice = "Language servers skipped · LSP actions will ask again".into();
+                }
                 Modal::Commit(msg) if !msg.text.trim().is_empty() => {
                     self.commit_draft = msg;
                     self.notice = "Commit message kept for the next commit".into();
@@ -507,6 +513,12 @@ impl App {
                         self.modal = Some(Modal::Committing(msg, job));
                         return Ok(false);
                     }
+                    Enter => self.notice = "Enter a commit message".into(),
+                    _ if self.keys.action(config::Context::CommentEditor, event)
+                        == Some(Action::CommentNewline) =>
+                    {
+                        msg.paste("\n")
+                    }
                     _ => {
                         msg.key(event);
                     }
@@ -529,14 +541,21 @@ impl App {
                 }
             }
             Modal::Trust(action) => match key {
-                Char('y') => {
+                Char('y' | 'Y') => {
                     self.semantic.trust = Some(true);
                     if let Some(action) = action {
                         self.request(action)?;
                     }
                 }
-                Char('n') => self.semantic.trust = Some(false),
-                _ => self.modal = Some(Modal::Trust(action)),
+                Char('n' | 'N') => {
+                    self.semantic.trust = Some(false);
+                    self.notice =
+                        "Language servers disabled · restart with --trust to enable".into();
+                }
+                _ => {
+                    self.notice = "Press y to allow, n to disable, or Esc to skip for now".into();
+                    self.modal = Some(Modal::Trust(action));
+                }
             },
             m @ Modal::Waiting(..) => self.modal = Some(m),
         }
@@ -733,11 +752,15 @@ impl App {
     }
     fn request(&mut self, action: Request) -> Result<()> {
         self.focus_source()?;
-        ensure!(
-            self.semantic.trust != Some(false),
-            "Language servers disabled"
-        );
+        if self.semantic.trust == Some(false) {
+            anyhow::bail!(if self.semantic.enabled() {
+                "Language servers disabled · restart with --trust to enable"
+            } else {
+                "Language servers disabled in config (lsp.enabled = false)"
+            });
+        }
         if self.semantic.trust.is_none() {
+            self.trust_prompted = true;
             self.modal = Some(Modal::Trust(Some(action)));
             return Ok(());
         }
@@ -947,8 +970,10 @@ impl App {
         }
         if self.modal.is_none()
             && self.semantic.trust.is_none()
+            && !self.trust_prompted
             && matches!(self.focus, Focus::Old | Focus::New)
         {
+            self.trust_prompted = true;
             self.modal = Some(Modal::Trust(None));
         }
         Ok(false)
@@ -1024,8 +1049,10 @@ impl App {
                 let mode = self.mode.clone();
                 self.restart_servers(&mode);
             }
-            Action::Commit if matches!(self.mode, Mode::Working | Mode::Staged) => {
-                if self.repo.files(&Mode::Staged)?.is_empty() {
+            Action::Commit => {
+                if !matches!(self.mode, Mode::Working | Mode::Staged) {
+                    self.notice = "Revision comparisons are read-only".into();
+                } else if self.repo.files(&Mode::Staged)?.is_empty() {
                     self.notice = format!(
                         "Nothing staged to commit · {} stages the selected change",
                         self.keys.label(Action::Stage)
@@ -1768,6 +1795,94 @@ mod tests {
         }));
         app.key(Esc.into())?;
         assert!(matches!(app.modal, Some(Modal::Comments(Panel::List(0)))));
+        Ok(())
+    }
+
+    #[test]
+    fn commit_supports_newlines_and_explains_empty_or_readonly_state() -> Result<()> {
+        let (_dir, mut app) = commit_app()?;
+        app.repo.run(&["add", "a.txt"])?;
+        app.key(Char('c').into())?;
+        // Empty Enter explains what is missing.
+        app.key(Enter.into())?;
+        assert!(matches!(app.modal, Some(Modal::Commit(_))));
+        assert_eq!(app.notice, "Enter a commit message");
+
+        // The commit title advertises the newline binding and Ctrl+N inserts one.
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20))?;
+        let frame = terminal.draw(|f| crate::ui::draw(f, &app))?;
+        let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("Ctrl+N newline"), "{text}");
+
+        type_text(&mut app, "subject")?;
+        app.key(KeyEvent::new(Char('n'), Mod::CONTROL))?;
+        app.key(KeyEvent::new(Char('n'), Mod::CONTROL))?;
+        type_text(&mut app, "body line")?;
+        app.key(Enter.into())?;
+        finish_commit(&mut app);
+        assert_eq!(
+            app.repo.run(&["log", "-1", "--format=%B"])?.trim(),
+            "subject\n\nbody line"
+        );
+
+        // `c` in a revision comparison explains that it is read-only.
+        let head = app.repo.resolve("HEAD", "commit")?;
+        app.refresh(Mode::Base(head), None)?;
+        app.key(Char('c').into())?;
+        assert!(app.modal.is_none());
+        assert_eq!(app.notice, "Revision comparisons are read-only");
+        Ok(())
+    }
+
+    #[test]
+    fn trust_prompt_defers_on_esc_accepts_uppercase_and_mentions_flag() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        std::fs::write(dir.path().join("a.rs"), "fn main() {}\n")?;
+        let config = config::Config::parse("[view]\nwatch_interval_ms=0")?;
+        let mut app = App::new(repo, Mode::Working, true, None, config)?;
+
+        // Focusing a source pane asks once.
+        app.key(Enter.into())?;
+        assert_eq!(app.focus, Focus::New);
+        assert!(matches!(app.modal, Some(Modal::Trust(None))));
+
+        // Unrecognized keys explain the valid options instead of silently ignoring.
+        app.key(Char('x').into())?;
+        assert!(matches!(app.modal, Some(Modal::Trust(None))));
+        assert!(app.notice.contains("Esc"), "{}", app.notice);
+
+        // Esc means "ask later" without yanking focus back to the file list.
+        app.key(Esc.into())?;
+        assert!(app.modal.is_none());
+        assert_eq!(app.focus, Focus::New);
+        assert_eq!(app.semantic.trust, None);
+
+        // Moving around or re-entering a source pane does not nag again.
+        app.key(Char('j').into())?;
+        assert!(app.modal.is_none());
+        app.key(Esc.into())?;
+        assert_eq!(app.focus, Focus::Files);
+        app.key(Enter.into())?;
+        assert_eq!(app.focus, Focus::New);
+        assert!(app.modal.is_none());
+
+        // An explicit LSP action asks again, and uppercase N disables with a `--trust` hint.
+        app.key(F(12).into())?;
+        assert!(matches!(app.modal, Some(Modal::Trust(Some(_)))));
+        app.key(Char('N').into())?;
+        assert_eq!(app.semantic.trust, Some(false));
+        assert!(app.notice.contains("--trust"), "{}", app.notice);
+        let err = format!("{:#}", app.key(F(12).into()).unwrap_err());
+        assert!(err.contains("--trust"), "{err}");
+
+        // Uppercase Y grants trust.
+        app.semantic.trust = None;
+        app.modal = Some(Modal::Trust(None));
+        app.key(Char('Y').into())?;
+        assert_eq!(app.semantic.trust, Some(true));
+        assert!(app.modal.is_none());
         Ok(())
     }
 }
