@@ -523,6 +523,11 @@ fn entries_sharing_a_path_open_and_refresh_as_themselves() -> Result<()> {
     let mode = Mode::Base(base);
     let mut app = App::new(repo, mode.clone(), true, Some(false), Default::default())?;
     let added = app.files.iter().position(|f| f.status == '?').unwrap();
+    app.index = added;
+    app.load();
+    app.refresh(mode.clone(), None)?;
+    assert_eq!(app.files[app.index].status, '?');
+    assert_eq!(app.review.docs[1].line(0), "new");
     app.open_file(added)?;
     assert_eq!((app.focus, app.review.docs[1].line(0)), (Focus::New, "new"));
     app.refresh(mode, None)?;
@@ -612,12 +617,59 @@ fn returning_to_a_tab_through_the_list_is_recorded() -> Result<()> {
         fs::write(repo.root.join(name), "two\n")?;
     }
     let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
-    for key in [Enter, Esc, Down, Enter, Esc, Up, Enter] {
+    for key in [Enter, Esc, Down, Enter] {
         app.key(key.into())?;
     }
+    for key in [
+        Enter.into(),
+        Tab.into(),
+        KeyEvent::new(BackTab, Mod::SHIFT),
+        KeyEvent::new(Char('b'), Mod::SUPER),
+    ] {
+        app.key(Esc.into())?;
+        app.key(Up.into())?;
+        app.key(key)?;
+        assert_eq!(app.loaded_path(), Some("a"));
+        assert_ne!(app.focus, Focus::Files);
+        app.key(KeyEvent::new(Char('o'), Mod::CONTROL))?;
+        assert_eq!(app.loaded_path(), Some("b"), "{key:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn back_from_a_preview_keeps_forward_history_after_reentering_the_tab() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for name in ["a", "b", "c"] {
+        fs::write(repo.root.join(name), "one\n")?;
+    }
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.open_file(0)?;
+    app.open_file(1)?;
+    app.key(Esc.into())?;
+    app.index = 2;
+    app.load();
+    app.traverse(false)?;
     assert_eq!(app.loaded_path(), Some("a"));
-    app.key(KeyEvent::new(Char('o'), Mod::CONTROL))?;
+    app.key(Esc.into())?;
+    app.key(Enter.into())?;
+    app.traverse(true)?;
     assert_eq!(app.loaded_path(), Some("b"));
+    Ok(())
+}
+
+#[test]
+fn lookup_opens_a_new_worktree_file_as_the_same_tab_as_the_picker() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    fs::write(repo.root.join("a"), "one\n")?;
+    commit(&repo)?;
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    fs::write(app.repo.root.join("new"), "fresh\n")?;
+    lookup(&mut app, 1, "new", 0, 0)?;
+    assert_eq!(app.current_file().unwrap().status, '?');
+    assert_eq!(app.loaded_path(), Some("new"));
+    app.open_path("new")?;
+    assert_eq!(app.tabs().len(), 1);
     Ok(())
 }
 

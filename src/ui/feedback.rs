@@ -3,19 +3,12 @@ use crate::app::comments::Panel;
 
 pub(super) fn draw(f: &mut Frame, a: &App, p: &Panel) {
     let rect = match p {
-        Panel::Quit | Panel::Delete(_) => popup(f, 100, 7),
+        Panel::Delete(_) => popup(f, 100, 7),
         Panel::Edit { .. } => popup(f, 100, 12),
         Panel::List(_) => shared_bounds(f.area(), a.popup),
     };
     let items = &a.comments.items;
     match p {
-        Panel::Quit => message(
-            f,
-            rect,
-            "Uncopied comments",
-            &a.quit_prompt(),
-            palette().text,
-        ),
         Panel::Delete(i) => message(
             f,
             rect,

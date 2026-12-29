@@ -32,7 +32,6 @@ pub enum Panel {
         /// Where the comment applies, computed when the editor opens.
         location: String,
     },
-    Quit,
 }
 
 fn lines(start: usize, end: usize) -> String {
@@ -94,11 +93,22 @@ impl App {
         hints.push_str("Esc close");
         hints
     }
+    pub(super) fn editing_draft(&self) -> bool {
+        matches!(
+            self.modal,
+            Some(Modal::Commit(_) | Modal::Comments(Panel::Edit { .. }))
+        )
+    }
     pub fn quit_prompt(&self) -> String {
+        let quit = self.keys.label(Action::Quit);
+        if self.editing_draft() {
+            return format!(
+                "Your draft and uncopied comments will be lost.\nEsc resume editing · {quit} discard and quit"
+            );
+        }
         format!(
-            "Comments only live in this session.\n{} review and copy · {} discard and quit · Esc cancel",
+            "Comments only live in this session.\n{} review and copy · {quit} discard and quit · Esc cancel",
             self.keys.label(Action::Comments),
-            self.keys.label(Action::Quit),
         )
     }
     pub fn comment_range(&self) -> (usize, usize) {
@@ -250,17 +260,12 @@ impl App {
         self.modal = None;
         Ok(())
     }
-    /// Handles a key for the (taken) comment panel; returns whether to quit.
-    pub(super) fn comment_key(&mut self, panel: Panel, event: &KeyEvent) -> Result<bool> {
+    /// Handles a key for the (taken) comment panel.
+    pub(super) fn comment_key(&mut self, panel: Panel, event: &KeyEvent) -> Result<()> {
         let key = event.code;
         let count = self.comments.items.len();
         let normal = self.keys.action(config::Context::Normal, event);
         let next = match panel {
-            Panel::Quit => match normal {
-                Some(Action::Quit) => return Ok(true),
-                Some(Action::Comments) => Panel::List(0),
-                _ => return Ok(false),
-            },
             Panel::Delete(i) => {
                 if key == Char('y') {
                     self.comments.items.remove(i);
@@ -288,15 +293,15 @@ impl App {
                     self.modal = Some(Modal::Comments(Panel::List(i)));
                     let route = self.comments.copy()?;
                     self.notice = format!("Copied {count} review comments for agent via {route}");
-                    return Ok(false);
+                    return Ok(());
                 }
-                (Esc, ..) | (_, _, Some(Action::Comments | Action::Quit)) => return Ok(false),
+                (Esc, ..) | (_, _, Some(Action::Comments | Action::Quit)) => return Ok(()),
                 (_, _, Some(Action::Up)) => Panel::List(i.saturating_sub(1)),
                 (_, _, Some(Action::Down)) => Panel::List((i + 1).min(count.saturating_sub(1))),
                 (Enter, ..) if count > 0 => {
                     self.modal = Some(Modal::Comments(Panel::List(i)));
                     self.jump_comment(i)?;
-                    return Ok(false);
+                    return Ok(());
                 }
                 _ => Panel::List(i),
             },
@@ -308,7 +313,7 @@ impl App {
                 match key {
                     Esc => {
                         self.modal = index.map(|i| Modal::Comments(Panel::List(i)));
-                        return Ok(false);
+                        return Ok(());
                     }
                     Enter if !input.text.trim().is_empty() => {
                         if let Some(i) = index {
@@ -318,7 +323,7 @@ impl App {
                             self.save_comment(input.text, location);
                         }
                         self.comments.dirty = true;
-                        return Ok(false);
+                        return Ok(());
                     }
                     Enter => self.notice = "Enter a comment before saving".into(),
                     _ if self.keys.action(config::Context::CommentEditor, event)
@@ -338,13 +343,19 @@ impl App {
             }
         };
         self.modal = Some(Modal::Comments(next));
-        Ok(false)
+        Ok(())
     }
     pub fn paste(&mut self, text: &str) {
+        if self.confirming_quit {
+            return;
+        }
+        if self.armed.take().is_some() {
+            self.notice.clear();
+        }
         match &mut self.modal {
             Some(Modal::Comments(Panel::Edit { input, .. })) => input.paste(&editor_text(text)),
             Some(Modal::Commit(input)) => input.paste(&editor_text(text.trim_end())),
-            Some(Modal::Search(input)) => input.paste(text.trim_end()),
+            Some(Modal::Search(input)) => input.paste_line(text),
             Some(Modal::Line(input)) => input.paste(&digits(text)),
             Some(Modal::Pick(p)) => p.paste(text),
             _ => {}

@@ -342,11 +342,21 @@ impl App {
                 }
             })
             .unwrap_or_default();
+        // A preview has no saved tab state. Only keep focus on the same
+        // file and pane, so a hunk command cannot move to the next file.
+        if self.group.active.is_none()
+            && (self.loaded_path() != file.as_ref().map(|f| f.path.as_str())
+                || match self.focus {
+                    Focus::Old | Focus::New => !review.docs[review.side(self.focus)].present,
+                    Focus::Diff => review.rows.is_empty(),
+                    Focus::Files => false,
+                })
+        {
+            self.focus = Focus::Files;
+        }
         self.display(file, review, origin);
         if let Some(i) = self.group.active {
             self.restore_tab(i);
-        } else if !self.review.docs.iter().any(|d| d.present) {
-            self.focus = Focus::Files;
         }
     }
 

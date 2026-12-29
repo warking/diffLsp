@@ -223,6 +223,7 @@ fn code(
     let (mut x, mut unit, mut chars) = (0, 0, 0);
     // The last drawn cell, which zero-width clusters (a lone ZWSP) join.
     let mut last = None;
+    let mut orphan_caret = None;
     let mut ranges = paint.ranges;
     let mut matches = line.match_indices(paint.search).peekable();
     // One cell symbol per cluster, measured as ratatui's diff measures it.
@@ -243,6 +244,9 @@ fn code(
                 if caret {
                     cell.set_style(caret_style());
                 }
+            } else if caret && (scroll..right).contains(&x) {
+                // No base cell, e.g. a leading BOM. Paint after the next glyph.
+                orphan_caret = Some((area.x + (x - scroll) as u16, area.y));
             }
             unit += units;
             continue;
@@ -327,6 +331,9 @@ fn code(
         x += w;
         unit += units;
     }
+    if let Some(pos) = orphan_caret {
+        buf[pos].set_style(caret_style());
+    }
     // A caret past the last char (or on an empty line) takes the next free cell.
     if cursor.is_some_and(|cursor| cursor >= chars) && x >= scroll && x < right {
         buf[(area.x + (x - scroll) as u16, area.y)].set_style(caret_style());
@@ -337,7 +344,10 @@ fn code(
 /// sets the row's base style.
 fn field(f: &mut Frame, area: Rect, input: &Input) {
     let cursor = input.text[..input.cursor].chars().count();
-    let scroll = hscroll(text::cells(&input.text, cursor), area.width, 1);
+    let margin = graphemes(&input.text[input.cursor..])
+        .next()
+        .map_or(1, |(_, g)| width(g).max(1) as u16);
+    let scroll = hscroll(text::cells(&input.text, cursor), area.width, margin);
     code(f, area, &input.text, scroll, Some(cursor), Paint::default());
 }
 
@@ -354,7 +364,7 @@ impl EditorRows {
         let mut caret = (0, 0);
         let mut rows = vec![String::new()];
         // The caret after the text takes a cell of its own.
-        let end = std::iter::once((input.text.len(), " "));
+        let end = (input.cursor == input.text.len()).then_some((input.cursor, " "));
         for (i, g) in graphemes(&input.text).chain(end) {
             let newline = g.ends_with('\n');
             // Other control chars are neither drawn nor given a cell.
@@ -363,13 +373,14 @@ impl EditorRows {
             } else {
                 width(g)
             };
-            // A caret on a zero-width cluster needs a cell in the row too.
-            if x > 0 && x + cw.max(1) > columns as usize && !newline {
+            // Even a newline needs a visible cell when the caret is on it.
+            let here = (i..i + g.len()).contains(&input.cursor);
+            if x > 0 && x + cw.max(usize::from(here)) > columns as usize {
                 rows.push(String::new());
                 x = 0;
                 y += 1;
             }
-            if (i..i + g.len()).contains(&input.cursor) {
+            if here {
                 caret = (x, y);
             }
             if newline {
@@ -702,7 +713,8 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
         let (first, last) = a.comment_range();
         first..=last
     });
-    if let Some(path) = a.loaded_path() {
+    if let Some(file) = a.current_file() {
+        let path = if diff { &file.path } else { file.side_path(s) };
         for note in &a.comments.items {
             if note.side != focus || note.mode != a.mode || note.file != path {
                 continue;
@@ -1915,7 +1927,16 @@ fn draw_app(f: &mut Frame, a: &App) {
         }
     }
     draw_footer(f, a, footer);
-    if let Some(m) = &a.modal {
+    if a.confirming_quit {
+        let rect = popup(f, 100, 7);
+        message(
+            f,
+            rect,
+            "Uncopied comments",
+            &a.quit_prompt(),
+            palette().text,
+        );
+    } else if let Some(m) = &a.modal {
         modal(f, a, m);
     } else if let Some(input) = a.committing() {
         commit_editor(f, "Committing… · running git commit and its hooks", input);
@@ -2456,6 +2477,29 @@ mod tests {
     }
 
     #[test]
+    fn caret_without_a_base_cell_survives_the_following_glyph() {
+        for (line, cursor, x) in [("\u{feff}a", 0, 0), ("\t\u{200b}a", 1, 4)] {
+            let cells = render(line, Some(cursor));
+            assert_eq!(cells[x].0, "a");
+            assert_eq!(cells[x].1, Some(palette().accent));
+        }
+    }
+
+    #[test]
+    fn field_scrolls_to_fit_the_whole_caret_cluster() {
+        let mut terminal = Terminal::new(TestBackend::new(4, 1)).unwrap();
+        for glyph in ["中", "❤️"] {
+            let input = Input {
+                text: format!("abc{glyph}d"),
+                cursor: 3,
+            };
+            let frame = terminal.draw(|f| field(f, f.area(), &input)).unwrap();
+            assert_eq!(frame.buffer[(2, 0)].symbol(), glyph);
+            assert_eq!(frame.buffer[(2, 0)].bg, palette().accent);
+        }
+    }
+
+    #[test]
     fn signature_rows_break_between_chars() {
         let summary = crate::lsp::Summary {
             code: "ab中cd".into(),
@@ -2491,6 +2535,26 @@ mod tests {
     }
 
     #[test]
+    fn editor_shows_the_caret_on_a_newline_after_a_full_row() {
+        let mut terminal = Terminal::new(TestBackend::new(4, 3)).unwrap();
+        let mut input = Input {
+            text: "ab中\nnext".into(),
+            cursor: "ab中".len(),
+        };
+        let frame = terminal
+            .draw(|f| {
+                EditorRows::new(&input, 4).draw(f, f.area());
+            })
+            .unwrap();
+        assert_eq!(frame.buffer[(0, 1)].bg, palette().accent);
+        assert_eq!(frame.buffer[(0, 2)].symbol(), "n");
+        input.cursor += 1;
+        let rows = EditorRows::new(&input, 4);
+        assert_eq!(rows.caret, (0, 1));
+        assert_eq!(rows.rows, ["ab中", "next"]);
+    }
+
+    #[test]
     fn editor_keeps_marks_with_their_base_and_skips_control_chars() {
         let layout = |text: &str, cursor| {
             let editor = EditorRows::new(
@@ -2503,9 +2567,8 @@ mod tests {
             (editor.rows, editor.caret)
         };
         // A caret on a mark after a full row stays on its base's cell.
+        assert_eq!(layout("ab\u{301}", 2), (vec!["ab\u{301}".into()], (1, 0)));
         // The caret after the text keeps its blank cell.
-        let rows = vec!["ab\u{301}".into(), " ".into()];
-        assert_eq!(layout("ab\u{301}", 2), (rows, (1, 0)));
         assert_eq!(layout("a\x1bb", 3), (vec!["ab".into(), " ".into()], (0, 1)));
         let mut terminal = Terminal::new(TestBackend::new(2, 1)).unwrap();
         let input = Input {
@@ -3074,6 +3137,40 @@ mod tests {
             text.lines().last().unwrap().trim_end().ends_with('…'),
             "{text}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn renamed_file_comments_mark_only_the_commented_side() -> anyhow::Result<()> {
+        use crossterm::event::KeyCode::{Char, Enter};
+        let dir = tempfile::tempdir()?;
+        let repo = crate::git::Repo::from_root(dir.path().into());
+        repo.run(&["init", "-q"])?;
+        std::fs::write(dir.path().join("old"), "first\nsecond\n")?;
+        repo.run(&["add", "old"])?;
+        repo.run(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "base",
+        ])?;
+        repo.run(&["mv", "old", "new"])?;
+        let mut app = App::new(repo, Mode::Staged, true, Some(false), Default::default())?;
+        app.focus = Focus::Old;
+        app.key(Char('a').into())?;
+        app.paste("note");
+        app.key(Enter.into())?;
+        let mut terminal = Terminal::new(TestBackend::new(30, 5))?;
+        for (focus, marked) in [(Focus::Old, true), (Focus::New, false)] {
+            let frame = terminal.draw(|f| pane(f, &app, f.area(), focus, "source"))?;
+            assert_eq!(frame.buffer[(0, 1)].symbol() == "●", marked);
+        }
         Ok(())
     }
 

@@ -419,7 +419,7 @@ impl Picker {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
-        self.query.paste(text.trim_end());
+        self.query.paste_line(text);
         self.refilter();
     }
 

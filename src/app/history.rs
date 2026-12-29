@@ -156,6 +156,7 @@ impl App {
         // A location whose file is gone must not block the ones before it.
         from.pop();
         result.context("Skipped an unavailable location")?;
+        h.left = None;
         if let Some(start) = start {
             push(other, start);
         }
@@ -192,7 +193,15 @@ impl App {
             && source.is_file()
             && self.comparison(&self.mode.clone(), &file).is_err()
         {
-            path = source.to_str().context("Non-UTF-8 source path")?;
+            // A new worktree file can reach the server before the next scan.
+            // Only pay for another Git listing on the external fallback path.
+            let in_worktree = side == 1 && matches!(self.mode, Mode::Working | Mode::Base(_));
+            if in_worktree {
+                self.sync_files()?;
+            }
+            if !in_worktree || File::resolve(&self.files, path, Some(side))?.status == '=' {
+                path = source.to_str().context("Non-UTF-8 source path")?;
+            }
         }
         let jump = Jump {
             focus: Focus::source(side),

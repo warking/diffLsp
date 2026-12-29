@@ -72,6 +72,8 @@ pub(super) struct Watch {
     interval: Duration,
     next: Instant,
     pending: Option<JoinHandle<Result<Scan>>>,
+    /// A dialog or synchronous listing superseded the in-flight scan.
+    stale: bool,
 }
 
 impl Watch {
@@ -87,6 +89,7 @@ impl Watch {
             interval,
             next: Instant::now() + interval,
             pending: None,
+            stale: false,
         })
     }
 
@@ -107,13 +110,27 @@ impl Watch {
         changed
     }
 
+    pub(super) fn invalidate(&mut self) {
+        self.stale = self.pending.is_some();
+    }
+
+    /// A synchronous listing counts as this interval's scan. A dialog alone
+    /// invalidates the result but leaves the deadline due when it closes.
+    pub(super) fn listed(&mut self) {
+        self.invalidate();
+        self.next = Instant::now() + self.interval;
+    }
+
     fn poll(&mut self, repo: &Repo) -> Option<Result<Scan>> {
         if let Some(job) = &self.pending {
             if !job.is_finished() {
                 return None;
             }
-            self.next = Instant::now() + self.interval;
-            return self.pending.take()?.join().ok();
+            let result = self.pending.take()?.join().ok();
+            if !std::mem::take(&mut self.stale) {
+                self.next = Instant::now() + self.interval;
+                return result;
+            }
         }
         if Instant::now() >= self.next {
             let repo = repo.clone();
@@ -246,6 +263,80 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+    /// Hold a completed listing until after the next user action.
+    fn pending_scan(app: &mut App) -> Result<()> {
+        let scan = Scan {
+            files: app.repo.files(&app.mode)?,
+            branch: app.repo.head_name()?,
+        };
+        let job = thread::spawn(move || Ok(scan));
+        while !job.is_finished() {
+            thread::yield_now();
+        }
+        app.watch.as_mut().unwrap().pending = Some(job);
+        Ok(())
+    }
+
+    #[test]
+    fn a_scan_from_before_a_dialog_cannot_replace_the_preview() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = committed(dir.path(), &[("a", "one\n")])?;
+        let path = dir.path().join("a");
+        fs::write(&path, "two\n")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        fs::write(&path, "one\n")?;
+        pending_scan(&mut app)?;
+        app.key(KeyCode::Char('?').into())?;
+        fs::write(&path, "two\n")?;
+        app.key(KeyCode::Esc.into())?;
+        app.poll_worktree();
+        assert_eq!(app.loaded_path(), Some("a"));
+        assert_eq!(app.review.docs[1].line(0), "two");
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_scan_cannot_downgrade_a_newly_opened_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = committed(dir.path(), &[("a", "one\n")])?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        pending_scan(&mut app)?;
+        // In production the pending job was started at an expired deadline.
+        let watch = app.watch.as_mut().unwrap();
+        watch.next = Instant::now();
+        watch.interval = Duration::from_secs(60);
+        fs::write(dir.path().join("b"), "new\n")?;
+        app.open_path("b")?;
+        app.poll_worktree();
+        assert!(
+            app.watch.as_ref().unwrap().pending.is_none(),
+            "opening b already listed the worktree, so no second scan is due"
+        );
+        assert_eq!(app.current_file().unwrap().status, '?');
+        assert_eq!(app.focus, Focus::New);
+        assert_eq!(app.review.docs[1].line(0), "new");
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_leaves_a_missing_preview_side_or_a_replaced_diff() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = committed(dir.path(), &[("a", "one\n"), ("b", "one\n")])?;
+        for name in ["a", "b"] {
+            fs::write(dir.path().join(name), "two\n")?;
+        }
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        app.focus = Focus::New;
+        fs::remove_file(dir.path().join("a"))?;
+        app.key(KeyCode::Char('r').into())?;
+        assert_eq!((app.loaded_path(), app.focus), (Some("a"), Focus::Files));
+        app.focus = Focus::Diff;
+        app.repo.run(&["add", "a"])?;
+        app.key(KeyCode::Char('r').into())?;
+        assert_eq!((app.loaded_path(), app.focus), (Some("b"), Focus::Files));
+        Ok(())
+    }
+
     #[test]
     fn unrelated_worktree_changes_keep_the_open_tab_and_its_selection() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -376,7 +467,10 @@ mod tests {
         assert_eq!(app.review.mark, Some(row));
         app.key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))?;
         let staged = app.repo.run(&["diff", "--cached", "--", "a"])?;
-        assert!(staged.contains("+B1\n") && !staged.contains("+B2"), "{staged}");
+        assert!(
+            staged.contains("+B1\n") && !staged.contains("+B2"),
+            "{staged}"
+        );
         Ok(())
     }
 

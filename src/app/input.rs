@@ -60,6 +60,22 @@ impl Input {
         true
     }
 
+    /// Keep a pasted query on one line, treating CRLF as one separator.
+    pub(super) fn paste_line(&mut self, text: &str) {
+        let text = text.trim_end();
+        if !text.contains(char::is_control) {
+            return self.paste(text);
+        }
+        let mut line = String::with_capacity(text.len());
+        for (_, cluster) in crate::text::graphemes(text) {
+            match cluster {
+                "\r\n" | "\r" | "\n" | "\t" => line.push(' '),
+                g if crate::text::is_control(g) => {}
+                g => line.push_str(g),
+            }
+        }
+        self.paste(&line);
+    }
     /// Inserts at the caret.
     pub fn paste(&mut self, text: &str) {
         self.text.insert_str(self.cursor, text);

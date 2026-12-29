@@ -1136,6 +1136,49 @@ mod tests {
     }
 
     #[test]
+    fn quit_prompt_keeps_the_peek_reader_until_switching_to_comments() -> Result<()> {
+        use crossterm::event::{KeyCode::*, KeyEvent, KeyModifiers};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let repo = Repo::from_root(root.into());
+        repo.run(&["init", "-q"])?;
+        std::fs::write(root.join("a.rs"), "fn a() {}\n")?;
+        std::fs::write(root.join("b.rs"), "fn b() {}\n")?;
+        let mut app =
+            crate::app::App::new(repo, Mode::Working, true, Some(true), Default::default())?;
+        app.key(Enter.into())?;
+        app.key(Char('a').into())?;
+        app.paste("note");
+        app.key(Enter.into())?;
+        let warm = app.semantic.serving(1, "a.rs");
+        app.semantic.parked[1].push(warm);
+        let item = Location {
+            path: root.join("b.rs"),
+            line: 0,
+            column: 3,
+            end: None,
+        };
+        let peek = Peek::new(
+            Request::Lookup(Lookup::References),
+            1,
+            vec![item],
+            root.into(),
+        );
+        app.modal = Some(Modal::Peek(Box::new(peek)));
+        app.key(Enter.into())?;
+        let interrupt = KeyEvent::new(Char('c'), KeyModifiers::CONTROL);
+        assert!(!app.key(interrupt)?);
+        app.key(Esc.into())?;
+        assert!(matches!(&app.modal, Some(Modal::Peek(p)) if p.expanded.is_some()));
+        assert!(app.semantic.parked[1].is_empty());
+        assert!(!app.key(interrupt)?);
+        app.key(Char('C').into())?;
+        assert!(matches!(app.modal, Some(Modal::Comments(_))));
+        assert_eq!(app.semantic.parked[1].len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn reader_takes_warm_servers_and_parks_them_on_release() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().to_path_buf();

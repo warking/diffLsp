@@ -154,6 +154,8 @@ pub struct App {
     pub diff_height: Option<u16>,
     pub notice: String,
     pub modal: Option<Modal>,
+    /// The quit prompt covers the active dialog until the user decides.
+    pub confirming_quit: bool,
     pub semantic: Semantic,
     pub search: String,
     pub comments: Comments,
@@ -215,6 +217,7 @@ impl App {
             diff_height: config.view.diff_height,
             notice: String::new(),
             modal: None,
+            confirming_quit: false,
             semantic: Semantic::new(trust, config.lsp),
             search: String::new(),
             comments: Comments {
@@ -291,11 +294,16 @@ impl App {
         Ok(())
     }
     fn selection_in(&self, files: &[File]) -> usize {
-        let selected = self.files.get(self.index).map(|f| &f.path);
-        files
-            .iter()
-            .position(|f| Some(&f.path) == selected)
-            .unwrap_or(self.index.min(files.len().saturating_sub(1)))
+        if let Some(selected) = self.files.get(self.index) {
+            // A deletion and an untracked replacement can share a path.
+            if let Some(i) = files.iter().position(|f| f == selected) {
+                return i;
+            }
+            if let Some(i) = files.iter().position(|f| f.path == selected.path) {
+                return i;
+            }
+        }
+        self.index.min(files.len().saturating_sub(1))
     }
     /// Path of the file currently loaded in `review`, if any.
     pub fn loaded_path(&self) -> Option<&str> {
@@ -310,7 +318,7 @@ impl App {
     /// Next poll duration so deferred file loads fire promptly without extra lag.
     pub fn poll_timeout(&self) -> Duration {
         let max = Duration::from_millis(50);
-        match self.load_due {
+        match self.load_due.filter(|_| !self.confirming_quit) {
             Some(due) => due.saturating_duration_since(Instant::now()).min(max),
             None => max,
         }
@@ -433,8 +441,8 @@ impl App {
         };
         Ok(Picker::new(title, items))
     }
-    /// Handles a key for the open modal; returns whether to quit.
-    fn modal_key(&mut self, event: &KeyEvent) -> Result<bool> {
+    /// Handles a key for the open modal after global quit handling.
+    fn modal_key(&mut self, event: &KeyEvent) -> Result<()> {
         let key = event.code;
         let modal = self.modal.take().unwrap();
         // Comment panels handle Esc themselves.
@@ -447,19 +455,19 @@ impl App {
                 Modal::Commit(msg) if !msg.text.trim().is_empty() => {
                     self.commit_draft = msg;
                     self.notice = "Commit message kept for the next commit".into();
-                    return Ok(false);
+                    return Ok(());
                 }
                 _ => {}
             }
             self.drop_modal(modal);
-            return Ok(false);
+            return Ok(());
         }
         match modal {
             Modal::Comments(panel) => return self.comment_key(panel, event),
             Modal::Help(scroll) => {
                 self.modal = Some(Modal::Help(scroll));
                 let Some(action) = self.keys.action(config::Context::Normal, event) else {
-                    return Ok(false);
+                    return Ok(());
                 };
                 let (w, h) = crossterm::terminal::size()?;
                 let area = ratatui::layout::Rect::new(0, 0, w, h);
@@ -479,7 +487,7 @@ impl App {
                         return Err(error);
                     }
                     self.drop_modal(Modal::Peek(peek));
-                    return Ok(false);
+                    return Ok(());
                 }
                 let result = self.peek_key(&mut peek, event);
                 self.modal = Some(Modal::Peek(peek));
@@ -492,8 +500,7 @@ impl App {
                     if !query.is_empty() {
                         self.search = query;
                     }
-                    self.find(true, !repeat)?;
-                    return Ok(false);
+                    return self.find(true, !repeat);
                 }
                 query.key(event);
                 self.modal = Some(Modal::Search(query));
@@ -506,13 +513,11 @@ impl App {
                         let doc = &self.review.docs[s];
                         let line = number.text.parse::<usize>().unwrap_or(0);
                         if (1..=doc.len()).contains(&line) {
-                            return self
-                                .recorded(|app| {
-                                    app.review.docs[s].set(line - 1, 0);
-                                    app.finish_source_move(s);
-                                    Ok(())
-                                })
-                                .map(|()| false);
+                            return self.recorded(|app| {
+                                app.review.docs[s].set(line - 1, 0);
+                                app.finish_source_move(s);
+                                Ok(())
+                            });
                         }
                         self.notice = format!("Enter a line from 1 to {}", doc.len());
                     }
@@ -530,7 +535,7 @@ impl App {
                         let text = msg.text.clone();
                         let job = thread::spawn(move || repo.commit(&text));
                         self.pending_commit = Some(PendingCommit { message: msg, job });
-                        return Ok(false);
+                        return Ok(());
                     }
                     Enter => self.notice = "Enter a commit message".into(),
                     _ if self.keys.action(config::Context::CommentEditor, event)
@@ -588,7 +593,7 @@ impl App {
             },
             m @ Modal::Waiting(..) => self.modal = Some(m),
         }
-        Ok(false)
+        Ok(())
     }
     fn stage(&mut self) -> Result<()> {
         ensure!(
@@ -815,6 +820,10 @@ impl App {
         Ok(())
     }
     pub fn tick(&mut self) -> bool {
+        // Leave pending commit and lookup results queued for the covered dialog.
+        if self.confirming_quit {
+            return false;
+        }
         let mut dirty = if self.pending_commit.is_some() {
             self.poll_commit()
         } else {
@@ -858,9 +867,8 @@ impl App {
     /// What `discard` would lose, as the notice asking to press it again.
     fn discard_warning(&self, discard: Discard) -> Option<String> {
         let draft = match &self.modal {
-            None if self.pending_commit.is_some() => {
-                return (discard == Discard::Quit)
-                    .then(|| "Commit still running · Ctrl+C again to quit anyway".into());
+            _ if discard == Discard::Quit && self.pending_commit.is_some() => {
+                return Some("Commit still running · Ctrl+C again to quit anyway".into());
             }
             Some(Modal::Comments(Panel::Edit { index, input, .. })) => {
                 let changed = match index {
@@ -940,6 +948,11 @@ impl App {
     }
     pub fn key(&mut self, event: KeyEvent) -> Result<bool> {
         let result = self.handle_key(event);
+        if (self.modal.is_some() || self.confirming_quit)
+            && let Some(watch) = &mut self.watch
+        {
+            watch.invalidate();
+        }
         let resizable = matches!(
             self.modal,
             Some(Modal::Peek(_) | Modal::Comments(Panel::List(_)))
@@ -954,6 +967,23 @@ impl App {
         self.notice.clear();
         // Any other key disarms a pending discard.
         let armed = self.armed.take();
+        let interrupt = key == Char('c') && event.modifiers == Mod::CONTROL;
+        if self.confirming_quit {
+            let action = self.keys.action(config::Context::Normal, &event);
+            if interrupt || action == Some(Action::Quit) {
+                return Ok(true);
+            }
+            if key == Esc {
+                self.confirming_quit = false;
+            } else if action == Some(Action::Comments) && !self.editing_draft() {
+                self.confirming_quit = false;
+                if let Some(modal) = self.modal.take() {
+                    self.drop_modal(modal);
+                }
+                self.modal = Some(Modal::Comments(Panel::List(0)));
+            }
+            return Ok(false);
+        }
         if matches!(
             self.modal,
             Some(Modal::Peek(_) | Modal::Comments(Panel::List(_)))
@@ -968,7 +998,6 @@ impl App {
             );
             return Ok(false);
         }
-        let interrupt = key == Char('c') && event.modifiers == Mod::CONTROL;
         // Losing a draft or leaving a running commit takes a second press.
         let discard = match key {
             _ if interrupt => Some(Discard::Quit),
@@ -983,14 +1012,6 @@ impl App {
             self.notice = warning;
             return Ok(false);
         }
-        // Ctrl+C quits from anywhere; a second press on the uncopied warning confirms.
-        if interrupt && matches!(self.modal, Some(Modal::Comments(Panel::Quit))) {
-            return Ok(true);
-        }
-        // Comment panels resolve their own keys, including Quit.
-        if !interrupt && matches!(self.modal, Some(Modal::Comments(_))) {
-            return self.modal_key(&event);
-        }
         // Esc, Enter and Ctrl+C are reserved, so they never resolve to an action.
         let action = self.keys.action(config::Context::Normal, &event);
         if !interrupt && self.pending_commit.is_some() && self.modal.is_none() {
@@ -998,7 +1019,7 @@ impl App {
         }
         if interrupt || (action == Some(Action::Quit) && self.modal.is_none()) {
             if self.comments.dirty {
-                self.modal = Some(Modal::Comments(Panel::Quit));
+                self.confirming_quit = true;
                 return Ok(false);
             }
             return Ok(true);
@@ -1010,7 +1031,8 @@ impl App {
             return Ok(false);
         }
         if self.modal.is_some() {
-            return self.modal_key(&event);
+            self.modal_key(&event)?;
+            return Ok(false);
         }
         // Only list movement can skip the preview. All other commands see the
         // selected file, even if the timer hasn't fired yet.
@@ -1168,6 +1190,9 @@ impl App {
                 self.show_diff = !self.show_diff;
             }
             Action::NextPane | Action::PrevPane => {
+                if self.focus == Focus::Files && self.active_tab().is_some() {
+                    self.commit_left();
+                }
                 self.save_tab();
                 self.comments.mark = None;
                 self.cycle(action == Action::NextPane);
@@ -1185,7 +1210,10 @@ impl App {
                     && self.review.docs.iter().any(|d| d.present)
                 {
                     match self.active_tab() {
-                        Some(i) => self.restore_tab(i),
+                        Some(i) => {
+                            self.commit_left();
+                            self.restore_tab(i);
+                        }
                         None => self.enter_from_files()?,
                     }
                 }
@@ -1902,9 +1930,9 @@ mod tests {
         app.key(Enter.into())?;
         assert!(!app.key(ctrl_c())?);
         assert!(!app.key(ctrl_c())?);
-        assert!(matches!(app.modal, Some(Modal::Comments(Panel::Quit))));
+        assert!(app.confirming_quit);
         app.tick();
-        assert!(matches!(app.modal, Some(Modal::Comments(Panel::Quit))));
+        assert!(app.confirming_quit);
         app.key(Esc.into())?;
         finish_commit(&mut app);
         assert_eq!(app.notice, "Committed staged changes");
@@ -1999,6 +2027,91 @@ mod tests {
         }));
         app.key(Esc.into())?;
         assert!(matches!(app.modal, Some(Modal::Comments(Panel::List(0)))));
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_quit_restores_comment_and_commit_drafts() -> Result<()> {
+        let (_dir, mut app) = commit_app()?;
+        app.key(Enter.into())?;
+        app.key(Char('a').into())?;
+        app.paste("saved");
+        app.key(Enter.into())?;
+        app.key(Char('C').into())?;
+        app.key(Char('e').into())?;
+        app.paste(" edit");
+        app.key(Left.into())?;
+        for commit in [false, true] {
+            if commit {
+                app.repo.run(&["add", "a.txt"])?;
+                app.key(Char('c').into())?;
+                app.paste("commit draft");
+            }
+            assert!(!app.key(ctrl_c())?);
+            assert!(!app.key(ctrl_c())?);
+            assert!(app.confirming_quit);
+            app.paste("ignored");
+            app.key(Char('C').into())?;
+            app.key(Enter.into())?;
+            assert!(app.confirming_quit);
+            app.key(Esc.into())?;
+            if commit {
+                assert!(matches!(&app.modal, Some(Modal::Commit(m)) if m.text == "commit draft"));
+            } else {
+                app.key(Char('!').into())?;
+                app.key(Enter.into())?;
+                assert_eq!(app.comments.items[0].text, "saved edi!t");
+                app.key(Esc.into())?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_commit_still_warns_from_the_comments_list() -> Result<()> {
+        let (_dir, mut app) = commit_app()?;
+        app.repo.run(&["add", "a.txt"])?;
+        app.key(Char('c').into())?;
+        app.paste("first");
+        app.key(Enter.into())?;
+        app.modal = Some(Modal::Comments(Panel::List(0)));
+        assert!(!app.key(ctrl_c())?);
+        assert!(app.notice.contains("Commit still running"));
+        app.key(Esc.into())?;
+        finish_commit(&mut app);
+        assert_eq!(app.notice, "Committed staged changes");
+        Ok(())
+    }
+
+    #[test]
+    fn pasting_after_a_discard_warning_requires_fresh_confirmation() -> Result<()> {
+        let (_dir, mut app) = commit_app()?;
+        app.key(Enter.into())?;
+        app.key(Char('a').into())?;
+        app.paste("draft");
+        app.key(Esc.into())?;
+        app.paste(" plus paste");
+        assert!(app.notice.is_empty());
+        app.key(Esc.into())?;
+        assert!(app.notice.contains("Esc again"));
+        app.key(Enter.into())?;
+        assert_eq!(app.comments.items[0].text, "draft plus paste");
+        Ok(())
+    }
+
+    #[test]
+    fn pasted_queries_match_one_line_in_search_and_pickers() -> Result<()> {
+        let (dir, mut app) = commit_app()?;
+        std::fs::write(dir.path().join("two words"), "one\ntwo words\n")?;
+        app.key(KeyEvent::new(Char('p'), Mod::CONTROL))?;
+        app.paste("two\r\nwo\x1brds\n");
+        app.key(Enter.into())?;
+        assert_eq!(app.loaded_path(), Some("two words"));
+        app.key(KeyEvent::new(Char('f'), Mod::CONTROL))?;
+        app.paste("two\two\x00rds\r\n");
+        app.key(Enter.into())?;
+        assert_eq!(app.search, "two words");
+        assert_eq!(app.review.docs[1].row, 1);
         Ok(())
     }
 

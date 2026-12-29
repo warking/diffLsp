@@ -301,11 +301,14 @@ impl App {
     }
 
     /// Relists a live comparison's changes now, without waiting for the watcher.
-    fn sync_files(&mut self) -> Result<()> {
+    pub(super) fn sync_files(&mut self) -> Result<()> {
         if matches!(self.mode, Mode::Between(..)) {
             return Ok(());
         }
         let files = self.repo.files(&self.mode)?;
+        if let Some(watch) = &mut self.watch {
+            watch.listed();
+        }
         if files != self.files {
             self.index = self.selection_in(&files);
             self.files = files;

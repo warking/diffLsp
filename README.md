@@ -164,7 +164,7 @@ If a lookup fails or you cancel a search or line jump, your marked diff lines st
 
 Commented lines get a green `●` in the gutter. The comments list shows each comment under the code it refers to: `Enter` jumps to the code, `e` edits, `x` deletes, `y` copies everything to the clipboard.
 
-The copied Markdown lists each comment with its file, line range, revision and quoted code, ready to paste into a coding agent. Comments live only for the session and are never written to the repository; quitting with uncopied comments asks for confirmation.
+The copied Markdown lists each comment with its file, line range, revision and quoted code, ready to paste into a coding agent. Comments live only for the session and are never written to the repository. Quitting with uncopied comments asks for confirmation. Press `Esc` at that prompt to return to your draft or lookup. While editing a draft, finish or cancel the edit before opening the comments list.
 
 The `clipboard` setting chooses where the copy goes:
 
