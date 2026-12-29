@@ -93,7 +93,8 @@ impl Group {
     /// are different tabs.
     pub(super) fn find(&self, file: &File) -> Option<usize> {
         self.tabs.iter().position(|t| {
-            t.file.path == file.path
+            file.valid_path
+                && t.file.path == file.path
                 && t.file.external_side() == file.external_side()
                 && (t.file.status == 'D') == (file.status == 'D')
         })
@@ -281,7 +282,11 @@ impl App {
         self.sync_files()?;
         let result =
             self.recorded(|app| app.open_target(app.mode.clone(), Target::Path(path, None), None));
-        match self.files.iter().position(|f| f.path == path) {
+        match self
+            .files
+            .iter()
+            .position(|f| f.valid_path && f.path == path)
+        {
             Some(i) => self.after_failed_open(result, i),
             None => result,
         }

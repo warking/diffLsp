@@ -212,6 +212,9 @@ struct Paint<'a> {
     search: &'a str,
 }
 
+/// Bytes a cell's symbol may grow to by joining zero-width clusters.
+const MAX_SYMBOL: usize = 64;
+
 // Tokens use UTF-8 bytes, cursor Rust chars, LSP UTF-16 and scrolling terminal cells.
 fn code(
     f: &mut Frame,
@@ -271,8 +274,10 @@ fn code(
         if w == 0 {
             if let Some(pos) = last {
                 let cell: &mut ratatui::buffer::Cell = &mut buf[pos];
-                let symbol = format!("{}{g}", cell.symbol());
-                cell.set_symbol(&symbol);
+                if cell.symbol().len() < MAX_SYMBOL {
+                    let symbol = format!("{}{g}", cell.symbol());
+                    cell.set_symbol(&symbol);
+                }
                 if caret {
                     cell.set_style(caret_style());
                 }
@@ -775,6 +780,7 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
         first..=last
     });
     if let Some(file) = a.current_file() {
+        // As comments name it: a rename's Previous side has the old path.
         let path = if diff { &file.path } else { file.side_path(s) };
         for note in &a.comments.items {
             if note.side != focus || note.mode != a.mode || note.file != path {
@@ -2155,7 +2161,7 @@ fn hints(a: &App, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::Mode;
+    use crate::git::{Mode, Repo};
     use ratatui::{backend::TestBackend, buffer::Cell};
 
     #[test]
@@ -2575,6 +2581,42 @@ mod tests {
             assert_eq!(frame.buffer[(2, 0)].symbol(), glyph);
             assert_eq!(frame.buffer[(2, 0)].bg, palette().accent);
         }
+    }
+
+    #[test]
+    fn zero_width_runs_are_bounded_and_never_hide_the_caret() {
+        let cells = render(&format!("a{}b", "\u{200b}".repeat(1000)), None);
+        assert!(cells[0].0.len() < MAX_SYMBOL + 4);
+        assert_eq!(cells[1].0, "b");
+        // A byte-order mark has no cell of its own.
+        let caret = caret_style().bg;
+        assert_eq!(render("\u{feff}ab", Some(0))[0].1, caret);
+        assert_eq!(render("\u{feff}", Some(0))[0].1, caret);
+        assert_ne!(render("\u{feff}ab", Some(2))[0].1, caret);
+    }
+
+    #[test]
+    fn previous_side_comments_on_a_renamed_file_mark_the_gutter() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        std::fs::write(dir.path().join("old"), "1\n2\n3\n4\n5\n6\n")?;
+        repo.run(&["add", "old"])?;
+        let tree = repo.run(&["write-tree"])?.trim().to_owned();
+        repo.run(&["mv", "old", "new"])?;
+        let renamed = repo.run(&["write-tree"])?.trim().to_owned();
+        let mode = Mode::Between(tree, renamed);
+        let mut app = App::new(repo, mode, true, Some(false), Default::default())?;
+        for (pane, dots) in [(Focus::Old, 1), (Focus::New, 2)] {
+            app.focus = pane;
+            app.key(crossterm::event::KeyCode::Char('a').into())?;
+            app.paste("note");
+            app.key(crossterm::event::KeyCode::Enter.into())?;
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24))?;
+            let text = screen(&terminal.draw(|f| draw(f, &app))?);
+            assert_eq!(text.matches('●').count(), dots);
+        }
+        Ok(())
     }
 
     #[test]

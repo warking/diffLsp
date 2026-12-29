@@ -3,14 +3,34 @@
 //! otherwise; the backend swaps those for the real sequences. Being part of the
 //! cell style, they take part in ratatui's diffing, so a cell redraws when one
 //! appears or goes.
+//!
+//! The backend is also where repository text meets the terminal: control chars
+//! in a cell are replaced here, whichever widget drew them.
 
+use crossterm::{
+    event::{
+        DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    },
+    execute,
+    terminal::{EnterAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
 use ratatui::{
     backend::{ClearType, CrosstermBackend, WindowSize},
     buffer::Cell,
     layout::{Position, Size},
     style::Modifier,
 };
-use std::io::{self, Stdout, Write};
+use std::{
+    borrow::Cow,
+    io::{self, Stdout, Write},
+    panic,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU8, Ordering},
+    },
+    thread,
+};
 
 /// A line along the top of the cell.
 pub const OVERLINE: Modifier = Modifier::RAPID_BLINK;
@@ -20,13 +40,96 @@ const EXTRA: Modifier = OVERLINE.union(DOUBLE_UNDERLINE);
 
 pub type Terminal = ratatui::Terminal<Backend<Stdout>>;
 
-/// Enters raw mode and the alternate screen; `ratatui::restore` (also run on
-/// panic) leaves them.
-pub fn init() -> io::Result<Terminal> {
-    // try_init sets up the screen and installs the restoring panic hook; its
-    // default terminal is replaced by one on this backend.
-    drop(ratatui::try_init()?);
-    ratatui::Terminal::new(Backend(CrosstermBackend::new(io::stdout())))
+/// Only undo modes that were successfully enabled, even on partial startup.
+static ACTIVE: AtomicU8 = AtomicU8::new(0);
+const RAW: u8 = 1;
+const ALTERNATE: u8 = 2;
+const KEYBOARD: u8 = 4;
+const PASTE: u8 = 8;
+/// Panics of worker threads, reported once the screen is the shell's again.
+static WORKER_PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Gives the terminal back to the shell when dropped (normal exit or error).
+pub struct Session;
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        restore();
+        let mut panics = WORKER_PANICS.lock().unwrap_or_else(PoisonError::into_inner);
+        for panic in panics.drain(..) {
+            eprintln!("{panic}");
+        }
+    }
+}
+
+/// Leaves the app's modes, once. The keyboard flags belong to the alternate
+/// screen, so they go before it does.
+fn restore() {
+    let modes = ACTIVE.swap(0, Ordering::Relaxed);
+    if modes & PASTE != 0 {
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
+    }
+    if modes & KEYBOARD != 0 {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    }
+    if modes & ALTERNATE != 0 {
+        ratatui::restore();
+    } else if modes & RAW != 0 {
+        let _ = disable_raw_mode();
+    }
+}
+
+/// Enters raw mode, the alternate screen and the app's input modes, until the
+/// session drops or the calling thread panics. The app survives a panic in
+/// another thread, so that must not touch the screen.
+pub fn init() -> io::Result<(Terminal, Session)> {
+    let ui = thread::current().id();
+    let hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        if thread::current().id() == ui {
+            restore();
+            hook(info);
+        } else {
+            WORKER_PANICS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(info.to_string());
+        }
+    }));
+    let session = Session;
+    enable_raw_mode()?;
+    ACTIVE.store(RAW, Ordering::Relaxed);
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    ACTIVE.fetch_or(ALTERNATE, Ordering::Relaxed);
+    // Kitty disambiguation makes Super+R distinguishable from plain 'r'.
+    if execute!(
+        io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+    .is_ok()
+    {
+        ACTIVE.fetch_or(KEYBOARD, Ordering::Relaxed);
+    }
+    if execute!(io::stdout(), EnableBracketedPaste).is_ok() {
+        ACTIVE.fetch_or(PASTE, Ordering::Relaxed);
+    }
+    let terminal = ratatui::Terminal::new(Backend(CrosstermBackend::new(io::stdout())))?;
+    Ok((terminal, session))
+}
+
+/// `cell` with a visible one-cell symbol instead of a control char: names,
+/// messages and sources must not send the terminal commands.
+fn visible(cell: &Cell) -> Cow<'_, Cell> {
+    let Some(control) = cell.symbol().chars().find(|c| c.is_control()) else {
+        return Cow::Borrowed(cell);
+    };
+    let mut cell = cell.clone();
+    cell.set_char(match control {
+        '\0'..='\x1f' => char::from_u32(0x2400 + control as u32).unwrap(),
+        '\x7f' => '␡',
+        _ => char::REPLACEMENT_CHARACTER,
+    });
+    Cow::Owned(cell)
 }
 
 pub struct Backend<W: Write>(CrosstermBackend<W>);
@@ -36,13 +139,14 @@ impl<W: Write> ratatui::backend::Backend for Backend<W> {
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
-        let cells: Vec<_> = content.collect();
+        let cells: Vec<_> = content.map(|(x, y, cell)| (x, y, visible(cell))).collect();
         // Crossterm's draw assumes no attributes on entry and resets them on
         // exit, so an extra style set before a run lasts exactly that run.
         for run in cells.chunk_by(|a, b| a.2.modifier & EXTRA == b.2.modifier & EXTRA) {
             let extra = run[0].2.modifier & EXTRA;
             if extra.is_empty() {
-                self.0.draw(run.iter().copied())?;
+                self.0
+                    .draw(run.iter().map(|(x, y, cell)| (*x, *y, &**cell)))?;
                 continue;
             }
             if extra.contains(OVERLINE) {
@@ -57,7 +161,7 @@ impl<W: Write> ratatui::backend::Backend for Backend<W> {
             let plain: Vec<Cell> = run
                 .iter()
                 .map(|(_, _, cell)| {
-                    let mut cell = (*cell).clone();
+                    let mut cell = Cell::clone(cell);
                     cell.modifier.remove(strip);
                     cell
                 })
@@ -65,7 +169,7 @@ impl<W: Write> ratatui::backend::Backend for Backend<W> {
             self.0.draw(
                 run.iter()
                     .zip(&plain)
-                    .map(|(&(x, y, _), cell)| (x, y, cell)),
+                    .map(|((x, y, _), cell)| (*x, *y, cell)),
             )?;
         }
         Ok(())
@@ -135,6 +239,22 @@ mod tests {
         let mut cell = Cell::new(symbol);
         cell.modifier = modifier;
         cell
+    }
+
+    #[test]
+    fn control_chars_never_reach_the_terminal() {
+        for modifier in [Modifier::empty(), OVERLINE] {
+            let out = output(&[
+                (0, cell("\x1b", modifier)),
+                (1, cell("]", modifier)),
+                (2, cell("\x07", modifier)),
+                (3, cell("\u{9b}", modifier)),
+                (4, cell("\t", modifier)),
+                (5, cell("\x7f", modifier)),
+            ]);
+            assert!(out.contains("␛]␇\u{fffd}␉␡"), "{out:?}");
+            assert!(!out.contains("\x1b]"), "{out:?}");
+        }
     }
 
     #[test]

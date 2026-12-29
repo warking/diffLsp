@@ -133,7 +133,7 @@ Vertical movement keeps your screen column across short or empty lines. Moving s
 
 Lookup jumps stay on the originating revision. Previous and Current results for a renamed file open the same tab on different sides. In the diff, removed lines use Previous; added and context lines use Current. Unchanged files still have both language-server contexts. External files, such as dependency sources, open read-only and can't be staged; lookups there use that side's language server for the same language. So do ignored files inside the repository, such as `node_modules` or `.venv` sources.
 
-Language servers stay running while you move between files of the same language, project and tools, so following references doesn't restart them. Reading another file in a lookup popup reuses them too. The servers of the two comparisons you left most recently stay warm for a return, up to six server processes in all, lookup readers included; worktree and staged ones restart if the index (or, for staged, HEAD) changed since they started. Staging restarts only the side read from the index; `r` restarts them all.
+Language servers stay running while you move between files of the same language, project and tools, so following references doesn't restart them. TypeScript and JavaScript share one, as do C, C++ and Objective-C. Reading another file in a lookup popup reuses them too. The servers of the two comparisons you left most recently stay warm for a return, up to six server processes in all, lookup readers included; worktree and staged ones restart if the index (or, for staged, HEAD) changed since they started. Staging restarts only the side read from the index; `r` restarts them all.
 
 Symbols start in File order (line, then column). Name sorts alphabetically. Type groups classes, structs, interfaces and enums first, then functions, constructors, methods, operators and local functions. Each group follows file order. The symbol order and branch filter are remembered independently until you quit.
 
@@ -155,6 +155,8 @@ Revision comparisons are read-only. Resolve unmerged files and stage them outsid
 
 If a lookup fails or you cancel a search or line jump, your marked diff lines stay selected. Cancelling a quit prompt while a commit runs keeps the commit running and shows its result when you return.
 
+Staging a hunk of a previewed file opens it in a tab. If a Git clean filter changes which lines a file has, the Current pane shows the filtered text, as it would be staged. File names that aren't UTF-8 are listed with `�`, but can't be opened or staged.
+
 ### Review comments
 
 | Key | Action |
@@ -166,7 +168,7 @@ If a lookup fails or you cancel a search or line jump, your marked diff lines st
 
 Commented lines get a green `●` in the gutter. The comments list shows each comment under the code it refers to: `Enter` jumps to the code, `e` edits, `x` deletes, `y` copies everything to the clipboard.
 
-The copied Markdown lists each comment with its file, line range, revision and quoted code, ready to paste into a coding agent. Comments live only for the session and are never written to the repository. Quitting with uncopied comments asks for confirmation. Press `Esc` at that prompt to return to your draft or lookup. While editing a draft, finish or cancel the edit before opening the comments list.
+The copied Markdown lists each comment with its file, line range, revision and quoted code, ready to paste into a coding agent. Comments live only for the session and are never written to the repository. Quitting with uncopied comments or an unsaved comment or commit message asks for confirmation. Press `Esc` at that prompt to return to your draft or lookup. While editing a draft, finish or cancel the edit before opening the comments list.
 
 The `clipboard` setting chooses where the copy goes:
 
@@ -314,7 +316,7 @@ Snapshots are removed when no longer needed. If diffLsp crashes or is force-quit
 | Terraform | `terraform-ls` |
 | Gleam | `gleam lsp` |
 
-Servers are looked up on `PATH`, then in the repository's `node_modules/.bin`, `.venv/bin`, `vendor/bin` and `bin` directories from the file's folder up to the root. For JavaScript and TypeScript projects without a language server installed, diffLsp uses the project's own TypeScript: the native `tsc --lsp` of TypeScript 7, or `tsserver.js` of TypeScript 5–6 (which needs Node.js on `PATH` or in the repository). Deno projects are detected from `deno.json`/`deno.jsonc`.
+Servers are looked up on `PATH`, then in the repository's `node_modules/.bin`, `.venv/bin`, `vendor/bin` and `bin` directories from the file's folder up to the root. JavaScript and TypeScript projects that depend on TypeScript 7 always use its native `tsc --lsp`. Those on TypeScript 5–6 without a language server installed use the project's `tsserver.js` (which needs Node.js on `PATH` or in the repository). Deno projects are detected from `deno.json`/`deno.jsonc`.
 
 If you manage tools with mise, launch with `mise exec -- difflsp` so project-pinned servers are on `PATH`. diffLsp resolves mise shims in the checkout and skips tools unavailable in the active version.
 

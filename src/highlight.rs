@@ -9,6 +9,10 @@ use syntect::{easy::HighlightLines, highlighting::FontStyle, parsing::SyntaxSet}
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 
+/// Longer lines (minified bundles) stay uncoloured: highlighting one can't be
+/// interrupted, and would keep a thread busy long after its file was left.
+const MAX_LINE: usize = 16 * 1024;
+
 pub struct Token {
     pub end: usize,
     pub color: Color,
@@ -16,10 +20,6 @@ pub struct Token {
 }
 
 type Batch = Vec<Vec<Token>>;
-
-/// Longer lines (minified bundles) stay uncoloured: syntect takes seconds per
-/// such line, and a closed file's worker only stops between batches.
-const MAX_LINE: usize = 20_000;
 
 fn find_syntax(path: &Path, text: &str) -> Option<&'static syntect::parsing::SyntaxReference> {
     [path.file_name(), path.extension()]
@@ -36,6 +36,9 @@ fn parser(syntax: &syntect::parsing::SyntaxReference) -> HighlightLines<'static>
 
 fn line_tokens(parser: &mut HighlightLines<'_>, line: &str) -> Vec<Token> {
     let mut tokens: Vec<Token> = Vec::new();
+    if line.len() > MAX_LINE {
+        return tokens;
+    }
     let mut end = 0;
     if let Ok(parts) = parser.highlight_line(line, &SYNTAXES) {
         for (style, part) in parts {
@@ -87,6 +90,8 @@ pub fn snippet(path: &str, text: &str) -> Batch {
 pub struct Syntax {
     lines: Batch,
     pending: Option<mpsc::Receiver<Batch>>,
+    /// The worker stops once this is gone.
+    _alive: Arc<()>,
 }
 
 impl Syntax {
@@ -96,8 +101,10 @@ impl Syntax {
         }
         let path = path.to_owned();
         let (send, pending) = mpsc::sync_channel(4);
-        // Each immutable revision owns its receiver. Switching files drops it,
-        // cancelling the old worker at the next batch and excluding stale colors.
+        let alive = Arc::new(());
+        let wanted = Arc::downgrade(&alive);
+        // Each immutable revision owns its receiver. Switching files drops both,
+        // cancelling the old worker at the next line and excluding stale colors.
         thread::spawn(move || {
             let Some(syntax) = find_syntax(Path::new(&path), &text) else {
                 return;
@@ -105,11 +112,10 @@ impl Syntax {
             let mut parser = parser(syntax);
             let mut batch = Vec::new();
             for line in text.split_inclusive('\n') {
-                batch.push(if line.len() > MAX_LINE {
-                    Vec::new()
-                } else {
-                    line_tokens(&mut parser, line)
-                });
+                if wanted.strong_count() == 0 {
+                    return;
+                }
+                batch.push(line_tokens(&mut parser, line));
                 if batch.len() == 128 && send.send(std::mem::take(&mut batch)).is_err() {
                     return;
                 }
@@ -120,6 +126,7 @@ impl Syntax {
         });
         Self {
             pending: Some(pending),
+            _alive: alive,
             ..Self::default()
         }
     }
@@ -178,7 +185,7 @@ mod tests {
 
     #[test]
     fn rust_tokens_use_cursor_dark_modern_colors() {
-        let line = &snippet("a.rs", "// note\nfn main() {}\n");
+        let line = &snippet("a.rs", "// note\nfn main() {}\nreturn\n");
         let rgb = |hex: u32| {
             let [_, r, g, b] = hex.to_be_bytes();
             Color::Rgb(r, g, b)
@@ -187,5 +194,14 @@ mod tests {
         assert_eq!(line[1][0].color, rgb(0x569CD6), "`fn` storage");
         let main = line[1].iter().find(|t| t.end > 3).unwrap();
         assert_eq!(main.color, rgb(0xDCDCAA), "function name");
+        assert_eq!(line[2][0].color, rgb(0xC586C0), "control keyword");
+    }
+
+    #[test]
+    fn overlong_lines_stay_plain_without_affecting_the_rest() {
+        let long = format!("let a = \"{}\";\n", "x".repeat(MAX_LINE));
+        let lines = snippet("a.rs", &format!("{long}// note\n"));
+        assert!(lines[0].is_empty());
+        assert!(!lines[1].is_empty());
     }
 }

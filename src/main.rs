@@ -15,15 +15,9 @@ mod ui;
 mod workspace;
 
 use anyhow::{Context, Result, bail};
-use crossterm::{
-    event::{
-        self, Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
-    },
-    execute,
-};
+use crossterm::event::{self, Event, KeyEventKind};
 use git::{Mode, Repo};
-use std::{env, io, path::PathBuf};
+use std::{env, path::PathBuf};
 
 const USAGE: &str = "difflsp [-C DIR] [--staged | BASE TIP] [--no-diff] [--no-lsp | --trust]
 difflsp --version
@@ -35,14 +29,18 @@ repository bin directories and can use the local TypeScript SDK.
 Press ? for keys. Cmd+R requires terminal Super-key forwarding; Ctrl+R also works.";
 
 fn main() -> Result<()> {
-    let mut args = env::args().skip(1);
+    // Paths need not be UTF-8; options and revisions must be.
+    let mut args = env::args_os().skip(1);
     let mut root = PathBuf::from(".");
     let mut revisions = vec![];
     let mut staged = false;
     let mut show_diff = true;
     let mut trust = None;
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        let Some(arg) = arg.to_str() else {
+            bail!("Not UTF-8: {}\n{USAGE}", arg.to_string_lossy());
+        };
+        match arg {
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -58,7 +56,7 @@ fn main() -> Result<()> {
             "--trust" => trust = trust.or(Some(true)),
             "--no-lsp" => trust = Some(false),
             _ if arg.starts_with('-') => bail!("Unknown option: {arg}\n{USAGE}"),
-            _ => revisions.push(arg),
+            _ => revisions.push(arg.to_owned()),
         }
     }
     let repo = Repo::open(&root)?;
@@ -77,42 +75,8 @@ fn main() -> Result<()> {
     // Dropped after `app`, whose language servers release the snapshots.
     let _deletions = workspace::Deletions;
     let mut app = app::App::new(repo, mode, show_diff, trust, config)?;
-    // try_init's panic hook restores the screen; this guard's Drop also runs
-    // while unwinding, so the shell gets its keyboard and paste modes back.
-    let mut terminal = term::init()?;
-    let _modes = Modes::enable();
+    let (mut terminal, _session) = term::init()?;
     run(&mut terminal, &mut app)
-}
-
-/// Terminal input modes, disabled again on drop (normal exit or panic).
-struct Modes {
-    enhanced: bool,
-    paste: bool,
-}
-
-impl Modes {
-    fn enable() -> Self {
-        // Kitty disambiguation makes Super+R distinguishable from plain 'r'.
-        let enhanced = execute!(
-            io::stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )
-        .is_ok();
-        let paste = execute!(io::stdout(), event::EnableBracketedPaste).is_ok();
-        Self { enhanced, paste }
-    }
-}
-
-impl Drop for Modes {
-    fn drop(&mut self) {
-        if self.paste {
-            let _ = execute!(io::stdout(), event::DisableBracketedPaste);
-        }
-        if self.enhanced {
-            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
-        }
-        ratatui::restore();
-    }
 }
 
 fn handle_event(event: Event, app: &mut app::App, dirty: &mut bool) -> bool {

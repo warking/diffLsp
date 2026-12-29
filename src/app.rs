@@ -93,8 +93,10 @@ struct PendingCommit {
 enum Discard {
     /// Esc in the comment editor.
     Close,
-    /// Ctrl+C with a draft open or a commit running.
+    /// Ctrl+C with a draft or a commit running.
     Quit,
+    /// The configured quit key with a retained commit message.
+    QuitKey,
 }
 
 /// Keep history anchored at the selected tip even when browsing older commits.
@@ -164,6 +166,9 @@ pub struct App {
     pending_commit: Option<PendingCommit>,
     /// The discarding key pressed just before, so pressing it again confirms.
     armed: Option<Discard>,
+    /// A hunk disappeared and focus fell back to the list. Ignore repeated
+    /// stage keys until the user has had a chance to choose a new target.
+    stage_blocked: bool,
     /// Whether focusing a source pane has already offered the trust prompt.
     trust_prompted: bool,
     pub keys: Keymap,
@@ -227,6 +232,7 @@ impl App {
             commit_draft: Input::default(),
             pending_commit: None,
             armed: None,
+            stage_blocked: false,
             trust_prompted: false,
             keys: config.keys,
             preferences: config.view,
@@ -264,6 +270,15 @@ impl App {
         }
         Ok(())
     }
+    /// Opens the previewed file in a tab, so that staging its last hunk leaves
+    /// it shown: a repeated stage key must not reach the next file.
+    fn pin_preview(&mut self) {
+        if self.active_tab().is_none()
+            && let Some(file) = &self.loaded
+        {
+            self.group.activate(file);
+        }
+    }
     /// Closes a modal; a peek reader's server goes back to the warm pool.
     fn drop_modal(&mut self, modal: Modal) {
         if let Modal::Peek(mut peek) = modal
@@ -299,7 +314,10 @@ impl App {
             if let Some(i) = files.iter().position(|f| f == selected) {
                 return i;
             }
-            if let Some(i) = files.iter().position(|f| f.path == selected.path) {
+            if let Some(i) = files
+                .iter()
+                .position(|f| f.valid_path == selected.valid_path && f.path == selected.path)
+            {
                 return i;
             }
         }
@@ -616,7 +634,8 @@ impl App {
                 .load(&self.mode, file)
                 .is_ok_and(|c| r.matches(&c))
             {
-                self.refresh_after_staging()?;
+                self.pin_preview();
+                self.refresh(self.mode.clone(), self.view)?;
                 anyhow::bail!("Source changed · review the refreshed patch before staging");
             }
             if let Some(range) = r.selected() {
@@ -637,19 +656,10 @@ impl App {
                     reverse,
                 )?;
             }
+            self.pin_preview();
         }
-        self.refresh_after_staging()?;
-        self.notice = if reverse { "Unstaged" } else { "Staged" }.into();
-        Ok(())
-    }
-    /// A hunk action never carries over to another file: when the shown one
-    /// left the list (its last hunk staged), the file list takes focus.
-    fn refresh_after_staging(&mut self) -> Result<()> {
-        let shown = self.loaded_path().map(str::to_owned);
         self.refresh(self.mode.clone(), self.view)?;
-        if self.loaded_path() != shown.as_deref() {
-            self.focus = Focus::Files;
-        }
+        self.notice = if reverse { "Unstaged" } else { "Staged" }.into();
         Ok(())
     }
     fn cycle(&mut self, forward: bool) {
@@ -685,8 +695,10 @@ impl App {
                 self.semantic.release_reader(reader.client, peek.side);
                 peek.select(peek.index);
             } else {
+                let item = &peek.items[peek.index].path;
+                let path = self.document_path(peek.side, &peek.root, item)?.to_owned();
                 let file = self.loaded.as_ref().context("No file selected")?;
-                self.semantic.expand(peek, file, &mut self.notice)?;
+                self.semantic.expand(peek, file, &path, &mut self.notice)?;
             }
             return Ok(());
         }
@@ -860,6 +872,7 @@ impl App {
     }
     /// What `discard` would lose, as the notice asking to press it again.
     fn discard_warning(&self, discard: Discard) -> Option<String> {
+        let retained = discard != Discard::Close && !self.commit_draft.text.is_empty();
         let draft = match &self.modal {
             _ if discard == Discard::Quit && self.pending_commit.is_some() => {
                 return Some("Commit still running · Ctrl+C again to quit anyway".into());
@@ -873,7 +886,12 @@ impl App {
                         .is_some_and(|c| c.text != input.text),
                     None => !input.text.trim().is_empty(),
                 };
-                changed.then_some("comment")?
+                match (changed, retained) {
+                    (true, true) => "comment and commit message",
+                    (true, false) => "comment",
+                    (false, true) => "commit message",
+                    (false, false) => return None,
+                }
             }
             // Esc keeps a commit message for the next commit; quitting can't.
             Some(Modal::Commit(input))
@@ -881,11 +899,16 @@ impl App {
             {
                 "commit message"
             }
+            _ if retained => "commit message",
             _ => return None,
         };
         Some(match discard {
             Discard::Close => format!("Unsaved {draft} · Esc again to discard · Enter save"),
             Discard::Quit => format!("Unsaved {draft} · Ctrl+C again to discard and quit"),
+            Discard::QuitKey => format!(
+                "Unsaved {draft} · {} again to discard and quit",
+                self.keys.label(Action::Quit)
+            ),
         })
     }
     pub fn committing(&self) -> Option<&Input> {
@@ -961,6 +984,13 @@ impl App {
         self.notice.clear();
         // Any other key disarms a pending discard.
         let armed = self.armed.take();
+        if self.stage_blocked {
+            ensure!(
+                self.keys.action(config::Context::Normal, &event) != Some(Action::Stage),
+                "File left the comparison · move or press Esc before staging another file"
+            );
+            self.stage_blocked = false;
+        }
         let interrupt = key == Char('c') && event.modifiers == Mod::CONTROL;
         if self.confirming_quit {
             let action = self.keys.action(config::Context::Normal, &event);
@@ -992,9 +1022,16 @@ impl App {
             );
             return Ok(false);
         }
+        // Esc, Enter and Ctrl+C are reserved, so they never resolve to an action.
+        let action = self.keys.action(config::Context::Normal, &event);
+        if !interrupt && self.pending_commit.is_some() && self.modal.is_none() {
+            return Ok(false);
+        }
+        let quit_key = action == Some(Action::Quit) && self.modal.is_none();
         // Losing a draft or leaving a running commit takes a second press.
         let discard = match key {
             _ if interrupt => Some(Discard::Quit),
+            _ if quit_key => Some(Discard::QuitKey),
             Esc => Some(Discard::Close),
             _ => None,
         };
@@ -1006,12 +1043,7 @@ impl App {
             self.notice = warning;
             return Ok(false);
         }
-        // Esc, Enter and Ctrl+C are reserved, so they never resolve to an action.
-        let action = self.keys.action(config::Context::Normal, &event);
-        if !interrupt && self.pending_commit.is_some() && self.modal.is_none() {
-            return Ok(false);
-        }
-        if interrupt || (action == Some(Action::Quit) && self.modal.is_none()) {
+        if interrupt || quit_key {
             if self.comments.dirty {
                 self.confirming_quit = true;
                 return Ok(false);
@@ -1176,7 +1208,12 @@ impl App {
                     self.keys.label(Action::Comment)
                 )
             }
-            Action::Stage => self.stage()?,
+            Action::Stage => {
+                let hunk = self.focus != Focus::Files;
+                let result = self.stage();
+                self.stage_blocked = hunk && self.focus == Focus::Files;
+                result?;
+            }
             Action::ToggleDiff => {
                 if self.focus == Focus::Diff {
                     self.focus_source()?;
@@ -1908,6 +1945,25 @@ mod tests {
         assert_eq!(app.notice, "Committed staged changes");
         assert!(app.modal.is_none() && app.commit_draft.text.is_empty());
         assert_eq!(app.repo.run(&["log", "-1", "--format=%s"])?.trim(), "first");
+        Ok(())
+    }
+
+    #[test]
+    fn retained_commit_messages_need_confirmation_before_quit() -> Result<()> {
+        for quit in [Char('q').into(), ctrl_c()] {
+            let (_dir, mut app) = commit_app()?;
+            app.repo.run(&["add", "a.txt"])?;
+            app.key(Char('c').into())?;
+            app.paste("message");
+            app.key(Esc.into())?;
+            assert!(!app.key(quit)?);
+            assert!(app.notice.contains("commit message"));
+            app.key(Char('c').into())?;
+            assert!(matches!(&app.modal, Some(Modal::Commit(m)) if m.text == "message"));
+            app.key(Esc.into())?;
+            assert!(!app.key(quit)?);
+            assert!(app.key(quit)?);
+        }
         Ok(())
     }
 

@@ -45,6 +45,7 @@ const NO_PARENT: u32 = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LineComment {
+    None,
     Slash,
     Hash,
     /// `#` only at a word start (shell).
@@ -105,9 +106,13 @@ struct Lang {
     block: Option<BlockComment>,
     single_quote: SingleQuote,
     backtick: Backtick,
+    /// Whether `"` starts a string.
+    dquote: bool,
     /// `"` strings may span lines without a trailing backslash.
     multiline_dquote: bool,
     triple_quotes: bool,
+    /// `\` escapes nothing in `"""` strings, which may end in more quotes.
+    raw_triple: bool,
     rust_raw: bool,
     lua_long: bool,
 }
@@ -121,10 +126,21 @@ impl Lang {
         block: Some(BlockComment::C),
         single_quote: SingleQuote::CharLit,
         backtick: Backtick::Ordinary,
+        dquote: true,
         multiline_dquote: false,
         triple_quotes: false,
+        raw_triple: false,
         rust_raw: false,
         lua_long: false,
+    };
+
+    /// Prose: apostrophes, URLs and globs are no strings or comments.
+    const PLAIN: Lang = Lang {
+        line_comment: LineComment::None,
+        block: None,
+        single_quote: SingleQuote::Ordinary,
+        dquote: false,
+        ..Lang::C
     };
 
     const fn hash(single_quote: SingleQuote) -> Lang {
@@ -157,12 +173,39 @@ impl Lang {
             },
         ),
         (
-            &["swift", "kt", "kts", "scala", "dart"],
+            &["swift"],
             Lang {
                 block: Some(BlockComment::C_NESTED),
+                triple_quotes: true,
                 ..Lang::C
             },
         ),
+        (
+            &["kt", "kts", "scala"],
+            Lang {
+                block: Some(BlockComment::C_NESTED),
+                triple_quotes: true,
+                raw_triple: true,
+                ..Lang::C
+            },
+        ),
+        (
+            &["dart"],
+            Lang {
+                block: Some(BlockComment::C_NESTED),
+                single_quote: ESCAPED,
+                triple_quotes: true,
+                ..Lang::C
+            },
+        ),
+        (
+            &["java"],
+            Lang {
+                triple_quotes: true,
+                ..Lang::C
+            },
+        ),
+        (&["md", "markdown", "mdx", "txt", "rst"], Lang::PLAIN),
         (
             &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"],
             Lang {
@@ -220,7 +263,13 @@ impl Lang {
                 ..Lang::dash(ESCAPED)
             },
         ),
-        (&["sql"], Lang::dash(RAW)),
+        (
+            &["sql"],
+            Lang {
+                block: Some(BlockComment::C),
+                ..Lang::dash(RAW)
+            },
+        ),
         (
             &["hs"],
             Lang {
@@ -379,7 +428,8 @@ impl Brackets {
                             i += 2;
                         } else if matches_at(&chars, i, &[q, q, q]) {
                             state = State::Code;
-                            i += 3;
+                            // Quotes before the closing three belong to a raw string.
+                            i += if escapes { 3 } else { run_len(&chars, i, q) };
                         } else {
                             i += 1;
                         }
@@ -465,12 +515,16 @@ impl Brackets {
                     '"' | '\'' if lang.triple_quotes && matches_at(&chars, i, &[c, c, c]) => {
                         state = State::Triple {
                             quote: c,
-                            escapes: c == '"' || lang.single_quote_escapes(),
+                            escapes: if c == '"' {
+                                !lang.raw_triple
+                            } else {
+                                lang.single_quote_escapes()
+                            },
                         };
                         i += 3;
                         continue;
                     }
-                    '"' => {
+                    '"' if lang.dquote => {
                         state = State::Str {
                             close: '"',
                             escapes: true,
@@ -729,6 +783,34 @@ mod tests {
             vec![pair((0, 1), (0, 7)), pair((0, 4), (0, 6))]
         );
         assert_eq!(pairs("a.go", "f(`\n(`)"), vec![pair((0, 1), (1, 2))]);
+    }
+
+    #[test]
+    fn multiline_strings_and_sql_block_comments_hide_brackets() {
+        for ext in ["kt", "swift", "scala", "dart", "java"] {
+            let b = Brackets::scan(&format!("a.{ext}"), "f {\n\"\"\"\n } \"q\"\n\"\"\"\n}\n");
+            assert_eq!(b.by_open, [pair((0, 2), (4, 0))], "{ext}");
+        }
+        // A raw string may end in a backslash or in a quote of its own.
+        for text in [r#"("""C:\""")"#, r#"("""say "x"""")"#] {
+            let end = text.chars().count() - 1;
+            assert_eq!(pairs("a.kt", text), [pair((0, 0), (0, end))], "{text}");
+        }
+        assert_eq!(pairs("a.sql", "( /* ( */\n)"), [pair((0, 0), (1, 0))]);
+        assert_eq!(pairs("a.dart", "('it (')"), [pair((0, 0), (0, 7))]);
+    }
+
+    #[test]
+    fn prose_has_no_strings_or_comments() {
+        let text = "[docs](https://x) don't 5\" tests/*.py (a)\n1)\n";
+        assert_eq!(
+            pairs("README.md", text),
+            [
+                pair((0, 0), (0, 5)),
+                pair((0, 6), (0, 16)),
+                pair((0, 38), (0, 40))
+            ]
+        );
     }
 
     #[test]

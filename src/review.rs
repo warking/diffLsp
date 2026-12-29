@@ -214,7 +214,7 @@ fn changed_spans(old: &str, new: &str) -> [Vec<Range<usize>>; 2] {
 
 /// The zero-based first rows and the line counts of both sides of a hunk
 /// header `@@ -start,count +start,count @@` (a missing count is one).
-fn header(line: &str) -> Option<[[usize; 2]; 2]> {
+pub(crate) fn header(line: &str) -> Option<[[usize; 2]; 2]> {
     let mut parts = line.strip_prefix("@@ -")?.split_whitespace();
     let range = |s: &str| -> Option<[usize; 2]> {
         let (start, count) = s.split_once(',').unwrap_or((s, "1"));

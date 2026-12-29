@@ -99,6 +99,9 @@ const SNAPSHOT_BUDGET: usize = 64 << 20;
 /// Parked files that keep their preview colours. An unfinished highlighter
 /// waits on its channel, so this also bounds idle highlighting threads.
 const PARKED_COLOURS: usize = 16;
+/// List rows keep only their lines of a larger file: every visible file must
+/// fit the budget, or each frame would read the evicted ones again.
+const LISTED_WHOLE: usize = 1 << 20;
 /// How often list rows of unselected files look for edits.
 const RECHECK: Duration = Duration::from_secs(1);
 
@@ -111,6 +114,8 @@ struct Snapshot {
     group: usize,
     stamp: Option<Stamp>,
     text: Option<Arc<str>>,
+    /// `text` holds the locations' lines only: enough for the list, not to read.
+    excerpt: bool,
     /// Per location in the group: its line's and its symbol's byte ranges.
     items: Vec<Option<(Range<usize>, Range<usize>)>>,
 }
@@ -263,8 +268,29 @@ impl Snapshot {
             group,
             stamp,
             text: Some(text.into()),
+            excerpt: false,
             items: found,
         }
+    }
+    /// Without the lines that hold no location.
+    fn excerpt(mut self) -> Self {
+        let Some(text) = self.text.take() else {
+            return self;
+        };
+        let mut lines = String::new();
+        // The last line kept: where it was and where it is now.
+        let mut kept = (0..0, 0..0);
+        for (line, _) in self.items.iter_mut().flatten() {
+            if *line != kept.0 {
+                let start = lines.len();
+                lines.push_str(&text[line.clone()]);
+                kept = (line.clone(), start..lines.len());
+            }
+            *line = kept.1.clone();
+        }
+        self.text = Some(lines.into());
+        self.excerpt = true;
+        self
     }
 }
 
@@ -314,7 +340,9 @@ impl Peek {
             // shown, else reuses its colours too.
             let (snapshot, syntax) = match self.unpark(group) {
                 Some(parked)
-                    if parked.snapshot.text.is_some() && parked.snapshot.stamp == stamp(path) =>
+                    if parked.snapshot.text.is_some()
+                        && !parked.snapshot.excerpt
+                        && parked.snapshot.stamp == stamp(path) =>
                 {
                     (parked.snapshot, parked.syntax)
                 }
@@ -367,7 +395,15 @@ impl Peek {
             cache.remove(i);
         }
         drop(cache);
-        let snapshot = Rc::new(Snapshot::load(group, items));
+        let mut snapshot = Snapshot::load(group, items);
+        if snapshot
+            .text
+            .as_ref()
+            .is_some_and(|t| t.len() > LISTED_WHOLE)
+        {
+            snapshot = snapshot.excerpt();
+        }
+        let snapshot = Rc::new(snapshot);
         self.park(Parked::new(Rc::clone(&snapshot), None));
         snapshot
     }
@@ -699,6 +735,23 @@ mod tests {
             .collect();
         assert_eq!(groups, [1, 0]);
         assert!(Rc::ptr_eq(&b.snapshot, &p.reference(1).unwrap().snapshot));
+    }
+
+    #[test]
+    fn rows_of_large_files_stay_cached_and_selecting_one_reads_it_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("first\n{}", "filler\n".repeat(LISTED_WHOLE / 7 + 1));
+        let mut p = peek_files(dir.path(), "", &[text.as_bytes(); 4]);
+        p.budget = 2 * LISTED_WHOLE;
+        let rows = |p: &Peek| [1, 2, 3].map(|i| p.reference(i).unwrap());
+        let first = rows(&p);
+        for (a, b) in first.iter().zip(&rows(&p)) {
+            assert_eq!(&a.line()[a.symbol()], "first");
+            assert!(Rc::ptr_eq(&a.snapshot, &b.snapshot));
+        }
+        p.select(2);
+        assert_eq!(p.source.text.len(), text.len());
+        assert_eq!(p.reference(2).unwrap().line(), "first");
     }
 
     #[test]

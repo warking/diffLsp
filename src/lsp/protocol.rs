@@ -184,6 +184,15 @@ fn locations(raw: &Value) -> Vec<Location> {
     }))
 }
 
+/// Whether a reported URI names the same file as `uri`: servers may escape
+/// other characters (`[`, `+`, `@`) than we do.
+fn same_file(reported: &Value, uri: &str) -> bool {
+    let path = |uri: &str| Url::parse(uri).ok()?.to_file_path().ok();
+    reported.as_str().is_some_and(|reported| {
+        reported == uri || path(reported).is_some_and(|file| path(uri) == Some(file))
+    })
+}
+
 fn ranges(raw: &Value, uri: &str, references: bool) -> Vec<Range> {
     raw.as_array()
         .into_iter()
@@ -191,7 +200,7 @@ fn ranges(raw: &Value, uri: &str, references: bool) -> Vec<Range> {
         .filter_map(|item| {
             // documentHighlight is local by definition. Locations, in contrast,
             // must explicitly identify this document; never assume a missing URI.
-            if (references || item.get("uri").is_some()) && item["uri"] != uri {
+            if (references || item.get("uri").is_some()) && !same_file(&item["uri"], uri) {
                 return None;
             }
             let range = &item["range"];
@@ -218,7 +227,7 @@ fn symbol(item: &Value, uri: &str) -> Option<Symbol> {
     };
     let name = item["name"].as_str().filter(|s| !s.is_empty())?;
     let location = &item["location"];
-    if location.get("uri").is_some() && location["uri"] != uri {
+    if location.get("uri").is_some() && !same_file(&location["uri"], uri) {
         return None;
     }
     let (line, column) = position(&location["range"]["start"])
@@ -501,6 +510,21 @@ mod tests {
             .map(|r| r.write)
             .collect();
         assert_eq!(writes, [false, false, true, false]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uris_match_however_the_server_escapes_them() {
+        let range = json!({"start":{"line":1,"character":0},"end":{"line":1,"character":2}});
+        let item = |uri: &str| json!([{"uri":uri, "range":range}]);
+        let uri = "file:///r/[slug]/+page.ts";
+        for (reported, hits) in [
+            (uri, 1),
+            ("file:///r/%5Bslug%5D/%2Bpage.ts", 1),
+            ("file:///r/slug/+page.ts", 0),
+        ] {
+            assert_eq!(ranges(&item(reported), uri, true).len(), hits, "{reported}");
+        }
     }
 
     #[test]

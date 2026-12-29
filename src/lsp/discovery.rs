@@ -12,7 +12,8 @@ use anyhow::{Context, Result, bail, ensure};
 
 pub(super) struct Language {
     pub id: &'static str,
-    /// The servers that read it, shared by related languages (TS and TSX).
+    /// The servers for it, best first. Languages with the same ones (TypeScript
+    /// and JSX, C and C++) can be read by one server.
     pub commands: &'static [&'static str],
 }
 

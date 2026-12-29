@@ -2,7 +2,7 @@ use crate::{
     app::{Modal, Picker, SymbolOrder},
     config::lsp::Lsp,
     git::{File, Mode, Repo},
-    lsp::{Client, Location, Lookup, Range, Reaper, Reply, Summary, Symbol},
+    lsp::{Client, Location, Lookup, Range, Reaper, Reply, Summary, Symbol, same_server},
     navigation::{Hover, Peek, ReaderClient, Request},
     review::{Document, Focus, Review},
     workspace::Workspace,
@@ -214,8 +214,9 @@ impl Semantic {
         }
     }
     /// A parked client of side `s` that accepts `path`, now reading `text`,
-    /// or a new one. Paths outside the workspace (absolute) are never started.
-    fn acquire(&mut self, path: &str, text: &Arc<str>, s: usize) -> Result<Client> {
+    /// or a new one. An absolute path has no project of its own: its server is
+    /// started for that of `near`, unless that is outside the workspace too.
+    fn acquire(&mut self, path: &str, near: &str, text: &Arc<str>, s: usize) -> Result<Client> {
         let parked = &mut self.parked[s];
         parked.retain(|client| !client.failed());
         let file = Path::new(path);
@@ -225,20 +226,25 @@ impl Semantic {
             return Ok(client);
         }
         let workspace = &self.workspaces.as_ref().unwrap()[s];
-        Client::start(
+        let first = if file.is_absolute() { near } else { path };
+        let client = Client::start(
             workspace.clone(),
-            path,
+            first,
             text.clone(),
             &self.reaper,
             &self.lsp,
-        )
+        )?;
+        if first != path {
+            client.open(file, text.clone());
+        }
+        Ok(client)
     }
     /// The client for `path` on side `s` (see `acquire`).
     fn client(&mut self, path: &str, doc: &Document, s: usize) -> Result<&Client> {
         ensure!(doc.present, "No source on this side");
         if self.clients[s].is_none() {
             let client = self
-                .acquire(path, &doc.text, s)
+                .acquire(path, path, &doc.text, s)
                 .map_err(|e| format!("{e:#}"));
             self.clients[s] = Some(client);
         }
@@ -299,9 +305,16 @@ impl Semantic {
         Ok(result)
     }
 
-    /// Opens the selected result in the reader. Another file than the loaded
-    /// one gets its own client: a warm one that accepts it, else a new one.
-    pub fn expand(&mut self, peek: &mut Peek, file: &File, notice: &mut String) -> Result<()> {
+    /// Opens the selected result, named `path` (see `App::document_path`), in
+    /// the reader. Another file than the loaded one gets its own client: a
+    /// warm one that accepts it, else a new one.
+    pub fn expand(
+        &mut self,
+        peek: &mut Peek,
+        file: &File,
+        path: &str,
+        notice: &mut String,
+    ) -> Result<()> {
         let item = &peek.items[peek.index];
         let doc = &peek.source;
         ensure!(
@@ -309,12 +322,19 @@ impl Semantic {
             "Source preview unavailable"
         );
         // The loaded file may be absolute (external or ignored, read-only).
-        let loaded = peek.root.join(file.side_path(peek.side));
-        let name = peek.relative(&item.path).to_string_lossy();
-        let client = if item.path == loaded {
+        let loaded = Path::new(file.side_path(peek.side));
+        let client = if item.path == peek.root.join(loaded) {
             ReaderClient::Review
         } else if self.trust == Some(true) && self.workspaces.is_some() {
-            match self.acquire(&name, &doc.text, peek.side) {
+            // An ignored file (node_modules) is read by the loaded file's project.
+            let inside = peek.relative(&item.path);
+            let near =
+                if inside.is_relative() && loaded.is_relative() && same_server(loaded, inside) {
+                    loaded
+                } else {
+                    inside
+                };
+            match self.acquire(path, &near.to_string_lossy(), &doc.text, peek.side) {
                 Ok(client) => ReaderClient::Dedicated(client),
                 Err(e) => {
                     *notice = lsp_notice(&e);
@@ -327,7 +347,7 @@ impl Semantic {
         peek.expanded = Some(crate::navigation::Expanded {
             // The list preview already coloured this file.
             syntax: std::mem::take(&mut peek.syntax),
-            brackets: crate::brackets::Brackets::scan(&name, &doc.text),
+            brackets: crate::brackets::Brackets::scan(path, &doc.text),
             highlights: Highlights::default(),
             client,
         });
@@ -659,7 +679,10 @@ mod tests {
         };
         let action = Request::Lookup(Lookup::References);
         let mut peek = Peek::new(action, side, vec![item], root.into());
-        state.expand(&mut peek, file, &mut String::new()).unwrap();
+        let name = path.strip_prefix(root).unwrap_or(path).to_str().unwrap();
+        state
+            .expand(&mut peek, file, name, &mut String::new())
+            .unwrap();
         peek.expanded.unwrap().client
     }
 
@@ -1208,7 +1231,8 @@ mod tests {
             };
             let action = Request::Lookup(Lookup::References);
             let mut peek = Peek::new(action, 1, vec![item], root.clone());
-            state.expand(&mut peek, &file, &mut notice).unwrap();
+            let name = path.strip_prefix(&root).unwrap_or(path).to_str().unwrap();
+            state.expand(&mut peek, &file, name, &mut notice).unwrap();
             peek.expanded.unwrap().client
         };
 
@@ -1233,6 +1257,35 @@ mod tests {
         state.release_reader(reader, 1);
         assert_eq!(state.parked.each_ref().map(Vec::len), [0, 1]);
         assert_eq!(notice, "LSP: Open a repository file in this language first");
+        Ok(())
+    }
+
+    #[test]
+    fn reader_of_an_ignored_file_takes_the_warm_server_of_the_language() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let dependency = root.join("node_modules/dep/index.ts");
+        std::fs::create_dir_all(dependency.parent().unwrap())?;
+        // A project of its own, were it part of the comparison.
+        std::fs::write(root.join("node_modules/dep/package.json"), "{}")?;
+        std::fs::write(&dependency, "export const dep = 1;\n")?;
+        let mut state = offline(&Repo::from_root(root.clone()));
+        let warm = state.serving(1, "main.tsx");
+        state.parked[1].push(warm);
+        let item = Location {
+            path: dependency.clone(),
+            line: 0,
+            column: 0,
+            end: None,
+        };
+        let mut peek = Peek::new(Request::Lookup(Lookup::References), 1, vec![item], root);
+        let file = File::resolve(&[], "main.tsx", None)?;
+        let name = dependency.to_str().unwrap();
+        state.expand(&mut peek, &file, name, &mut String::new())?;
+        let ReaderClient::Dedicated(client) = peek.expanded.unwrap().client else {
+            panic!("the warm server was not used")
+        };
+        assert_eq!(client.queued(), Some(dependency));
         Ok(())
     }
 

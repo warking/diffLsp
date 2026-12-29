@@ -238,7 +238,7 @@ impl App {
                     Some((s, line)) if line < r.docs[s].len() => {
                         r.docs[s].set(line, 0);
                         r.sync(s);
-                        r.patch.set(r.patch.row, col);
+                        r.goto_patch(r.patch.row, col);
                     }
                     _ => r.goto_patch(row, col),
                 },
@@ -355,6 +355,14 @@ mod tests {
         assert_eq!(app.files.len(), 2);
         assert_eq!(app.review.mark, Some(1));
         assert!(std::sync::Arc::ptr_eq(&app.review.docs[1].text, &text));
+        // Staging another file rewrites the index, but nothing shown changes.
+        app.repo.run(&["add", "other"])?;
+        assert!(rescan(&mut app)?);
+        assert_eq!((app.focus, app.review.mark), (Focus::Diff, Some(1)));
+        // An edit of the shown file does drop the selection.
+        fs::write(dir.path().join("a"), "1\n2\nthree\nfour\n")?;
+        assert!(rescan(&mut app)?);
+        assert_eq!(app.review.mark, None);
         Ok(())
     }
 
@@ -475,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn staging_a_previews_last_hunk_hands_focus_to_the_file_list() -> Result<()> {
+    fn staging_a_previews_last_hunk_keeps_the_diff_on_the_same_file() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let repo = committed(dir.path(), &[("a", "one\n"), ("b", "one\n")])?;
         fs::write(dir.path().join("a"), "two\n")?;
@@ -484,8 +492,11 @@ mod tests {
         assert_eq!((app.active_tab(), app.loaded_path()), (None, Some("a")));
         app.focus = Focus::Diff;
         app.key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))?;
-        assert_eq!(app.loaded_path(), Some("b"));
-        assert_eq!(app.focus, Focus::Files);
+        assert_eq!(app.loaded_path(), Some("a"));
+        assert!(app.active_tab().is_some());
+        assert!(app.review.rows.is_empty());
+        assert!(app.key(KeyCode::Char(' ').into()).is_err());
+        assert_eq!(app.repo.run(&["show", ":b"])?, "one\n");
         Ok(())
     }
 

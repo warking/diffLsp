@@ -216,6 +216,14 @@ fn inside(path: &Path) -> bool {
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
+/// Whether one server can read both files, going by their languages.
+pub fn same_server(a: &Path, b: &Path) -> bool {
+    matches!(
+        (discovery::language(a), discovery::language(b)),
+        (Ok(a), Ok(b)) if a.commands == b.commands
+    )
+}
+
 fn file_uri(path: &Path) -> Result<String> {
     Url::from_file_path(path)
         .ok()
@@ -327,8 +335,8 @@ impl Client {
         self.workspace == workspace.id()
     }
 
-    /// Whether `path` may be opened in this server: a document in the same
-    /// language and, inside the workspace, in the same project with the same
+    /// Whether `path` may be opened in this server: a document in a language
+    /// it reads and, inside the workspace, in the same project with the same
     /// tools (discovery would pick this server for it). A path outside the
     /// workspace (absolute) only needs the language.
     pub fn accepts(&self, path: &Path) -> bool {
@@ -1052,6 +1060,22 @@ while True:
         let starting = Client::serving(&workspace, "src/main.rs");
         starting.mailbox.lock().unwrap().served = None;
         assert!(!starting.accepts(Path::new("/elsewhere/lib.rs")));
+    }
+
+    #[test]
+    fn languages_of_one_server_share_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = workspace(tmp.path());
+        for (served, others) in [
+            ("app.ts", &["app.tsx", "app.js", "app.mjs", "app.jsx"][..]),
+            ("a.cpp", &["a.h", "a.c", "a.mm"]),
+        ] {
+            let client = Client::serving(&workspace, served);
+            for other in others {
+                assert!(client.accepts(Path::new(other)), "{served} {other}");
+            }
+            assert!(!client.accepts(Path::new("a.rs")));
+        }
     }
 
     #[test]

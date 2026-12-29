@@ -423,6 +423,111 @@ fn switching_tabs_keeps_unchanged_reviews_and_records_navigation() -> Result<()>
     Ok(())
 }
 #[test]
+fn repeated_staging_from_a_preview_stays_on_its_file() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for name in ["a", "b"] {
+        fs::write(repo.root.join(name), "one\n")?;
+    }
+    commit(&repo)?;
+    for name in ["a", "b"] {
+        fs::write(repo.root.join(name), "two\n")?;
+    }
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.key(Tab.into())?;
+    assert_eq!((app.active_tab(), app.loaded_path()), (None, Some("a")));
+    app.key(Char(' ').into())?;
+    assert_eq!(app.loaded_path(), Some("a"));
+    assert!(app.key(Char(' ').into()).is_err());
+    let staged = app.repo.files(&Mode::Staged)?;
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].path, "a");
+    // A preview that vanishes on refresh hands its pane's keys to nobody.
+    app.close_current()?;
+    app.focus = Focus::New;
+    assert_eq!((app.active_tab(), app.loaded_path()), (None, Some("b")));
+    fs::write(app.repo.root.join("b"), "one\n")?;
+    fs::write(app.repo.root.join("c"), "new\n")?;
+    app.key(Char('r').into())?;
+    assert_eq!(app.loaded_path(), Some("c"));
+    assert_eq!(app.focus, Focus::Files);
+    Ok(())
+}
+
+#[test]
+fn losing_the_last_side_never_changes_the_next_file_on_repeat() -> Result<()> {
+    for mode in [Mode::Working, Mode::Staged] {
+        let (_dir, repo) = fixture()?;
+        if mode == Mode::Working {
+            fs::write(repo.root.join("a"), "one\n")?;
+        }
+        fs::write(repo.root.join("b"), "one\n")?;
+        commit(&repo)?;
+        fs::write(repo.root.join("b"), "two\n")?;
+        if mode == Mode::Working {
+            fs::remove_file(repo.root.join("a"))?;
+        } else {
+            fs::write(repo.root.join("a"), "new\n")?;
+            repo.run(&["add", "a", "b"])?;
+        }
+        let before = repo.run(&["show", ":b"])?;
+        let mut app = App::new(repo, mode, true, Some(false), Default::default())?;
+        assert_eq!(app.loaded_path(), Some("a"));
+        app.focus = Focus::Diff;
+        app.key(Char(' ').into())?;
+        assert_eq!(app.files[app.index].path, "b");
+        for _ in 0..2 {
+            assert!(app.key(Char(' ').into()).is_err());
+            assert_eq!(app.repo.run(&["show", ":b"])?, before);
+        }
+        app.key(Esc.into())?;
+        app.key(Char(' ').into())?;
+        assert_ne!(app.repo.run(&["show", ":b"])?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupting_a_dialog_never_loses_typed_text() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    fs::write(repo.root.join("a"), "one\n")?;
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    let interrupt = KeyEvent::new(Char('c'), Mod::CONTROL);
+    app.open_path("a")?;
+    // An empty editor has nothing to lose.
+    app.key(Char('a').into())?;
+    assert!(app.key(interrupt)?);
+    app.paste("draft");
+    for uncopied in [false, true] {
+        app.comments.dirty = uncopied;
+        assert!(!app.key(interrupt)?);
+        // Editing continues after a discard warning, even with uncopied comments.
+        app.key(Char('C').into())?;
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Comments(comments::Panel::Edit { input, .. })) if input.text == "draftC"
+        ));
+        app.key(Backspace.into())?;
+    }
+    // Discarding a draft and losing uncopied comments each require confirmation.
+    assert!(!app.key(interrupt)?);
+    assert!(!app.key(interrupt)?);
+    assert!(app.confirming_quit);
+    assert!(app.key(interrupt)?);
+    app.key(Esc.into())?;
+    app.key(Enter.into())?;
+    assert_eq!(app.comments.items[0].text, "draft");
+    // Cancelling the uncopied-comments prompt returns to the commit editor.
+    app.modal = Some(Modal::Commit(Input::default()));
+    app.paste("message");
+    assert!(!app.key(interrupt)?);
+    assert!(!app.key(interrupt)?);
+    assert!(app.confirming_quit);
+    app.key(Esc.into())?;
+    assert!(matches!(&app.modal, Some(Modal::Commit(input)) if input.text == "message"));
+    Ok(())
+}
+
+#[test]
 fn whole_file_staging_from_the_list_keeps_the_list_focused() -> Result<()> {
     let (_dir, repo) = fixture()?;
     for name in ["a", "b"] {
@@ -465,6 +570,14 @@ fn ignored_dependency_results_open_read_only() -> Result<()> {
         app.review.docs[1].cursor_line(),
         "declare function use(): void;"
     );
+    // The lookup reader names it the same way, a tracked file by its path.
+    let root = app.repo.root.clone();
+    let ignored = root.join("node_modules/lib/index.d.ts");
+    assert_eq!(
+        app.document_path(1, &root, &ignored)?,
+        ignored.to_str().unwrap()
+    );
+    assert_eq!(app.document_path(1, &root, &root.join("app.ts"))?, "app.ts");
     Ok(())
 }
 

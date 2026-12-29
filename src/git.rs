@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::review;
+
 pub struct Repo {
     pub root: PathBuf,
     batch: Mutex<BatchState>,
@@ -183,11 +185,27 @@ pub struct File {
     pub path: String,
     pub old_path: String,
     pub status: char,
+    /// A lossy display name must never be used to open or stage another file.
+    pub valid_path: bool,
     // An MM file otherwise has identical entries in both views.
     staged: bool,
 }
 
 impl File {
+    fn listed(path: &[u8], old: &[u8], status: char, staged: bool) -> Self {
+        let path = String::from_utf8_lossy(path);
+        let old = String::from_utf8_lossy(old);
+        let valid_path = matches!(path, std::borrow::Cow::Borrowed(_))
+            && matches!(old, std::borrow::Cow::Borrowed(_));
+        Self {
+            path: path.into_owned(),
+            old_path: old.into_owned(),
+            status,
+            valid_path,
+            staged,
+        }
+    }
+
     /// Resolve a lookup in its originating revision, or a picker entry by name.
     pub fn resolve(files: &[File], path: &str, side: Option<usize>) -> Result<Self> {
         ensure!(side.is_none_or(|s| s < 2), "Invalid file side");
@@ -216,6 +234,7 @@ impl File {
                     String::new()
                 },
                 status: 'E',
+                valid_path: true,
                 staged: false,
             });
         }
@@ -223,17 +242,24 @@ impl File {
         let found = match side {
             // A copy's source remains a separate file in the comparison.
             Some(s) => files.iter().find(|f| {
-                f.side_path(s) == path && !matches!((s, f.status), (0, 'A' | '?' | 'C') | (1, 'D'))
+                f.valid_path
+                    && f.side_path(s) == path
+                    && !matches!((s, f.status), (0, 'A' | '?' | 'C') | (1, 'D'))
             }),
             None => files
                 .iter()
-                .find(|f| f.path == path)
-                .or_else(|| files.iter().find(|f| f.status == 'R' && f.old_path == path)),
+                .find(|f| f.valid_path && f.path == path)
+                .or_else(|| {
+                    files
+                        .iter()
+                        .find(|f| f.valid_path && f.status == 'R' && f.old_path == path)
+                }),
         };
         Ok(found.cloned().unwrap_or_else(|| Self {
             path: path.into(),
             old_path: path.into(),
             status: '=',
+            valid_path: true,
             staged: false,
         }))
     }
@@ -242,6 +268,7 @@ impl File {
     /// share a path (a deletion and a new file), so the side this one has
     /// content on decides; a status change (deleted, staged) still finds it.
     pub fn refind(&self, files: &[File]) -> Result<Self> {
+        ensure!(self.valid_path, "Non-UTF-8 Git path");
         if self.external_side().is_some() {
             return Ok(self.clone());
         }
@@ -317,55 +344,59 @@ pub struct Change {
     pub path: String,
 }
 
-/// Parses `git log -z --name-status` with `LOG_FORMAT`: each record starts with
-/// 0x1E, its header ends at the first NUL, then NUL-separated status and path
-/// fields follow (two paths for renames and copies).
+/// Parses `git log -z --name-status` with `LOG_FORMAT`: NUL-separated fields,
+/// where a header starts with 0x1E and is followed by its status and path fields
+/// (two paths for renames and copies). Messages and paths may hold any byte but
+/// NUL, so only a field's position tells what it is.
 fn parse_log(log: &str) -> Vec<Commit> {
-    log.split('\x1e')
-        .filter_map(|record| {
-            let (header, rest) = record.split_once('\0').unwrap_or((record, ""));
-            let mut fields = header.splitn(7, '\t');
-            let mut next = || fields.next().map(str::to_owned);
-            let id = next()?;
-            let parent = next()?
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_owned();
-            let (short, age, date, author) = (next()?, next()?, next()?, next()?);
-            let message = next()?.trim_end().to_owned();
-            let mut tokens = rest
-                .trim_start_matches('\n')
-                .split('\0')
-                .filter(|t| !t.is_empty());
-            let mut files = Vec::new();
-            while let Some(status) = tokens.next() {
-                let letter = status.chars().next().unwrap_or('?');
-                let Some(path) = tokens.next() else { break };
-                let path = if matches!(letter, 'R' | 'C')
-                    && let Some(new) = tokens.next()
-                {
-                    format!("{path} → {new}")
-                } else {
-                    path.to_owned()
-                };
-                files.push(Change {
-                    status: letter,
-                    path,
-                });
-            }
-            Some(Commit {
-                id,
-                parent,
-                short,
-                age,
-                date,
-                author,
-                message,
-                files,
-            })
-        })
-        .collect()
+    let mut commits: Vec<Commit> = Vec::new();
+    let mut fields = log.split('\0');
+    while let Some(field) = fields.next() {
+        let field = field.trim_start_matches('\n');
+        if let Some(header) = field.strip_prefix('\x1e') {
+            commits.extend(parse_header(header));
+            continue;
+        }
+        let (Some(status), Some(commit)) = (field.chars().next(), commits.last_mut()) else {
+            continue;
+        };
+        let Some(path) = fields.next() else { break };
+        let path = if matches!(status, 'R' | 'C')
+            && let Some(new) = fields.next()
+        {
+            format!("{path} → {new}")
+        } else {
+            path.to_owned()
+        };
+        commit.files.push(Change { status, path });
+    }
+    commits
+}
+
+/// A commit without its files. The ids become git arguments: only hex may pass.
+fn parse_header(header: &str) -> Option<Commit> {
+    let hex = |id: &str| id.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut fields = header.splitn(7, '\t');
+    let mut next = || fields.next().map(str::to_owned);
+    let id = next().filter(|id| !id.is_empty() && hex(id))?;
+    let parent = next()?
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    if !hex(&parent) {
+        return None;
+    }
+    Some(Commit {
+        id,
+        parent,
+        short: next()?,
+        age: next()?,
+        date: next()?,
+        author: next()?,
+        message: next()?.trim_end().to_owned(),
+        files: Vec::new(),
+    })
 }
 
 /// The first 8 bytes of a hex object id, or the whole id if shorter.
@@ -424,6 +455,100 @@ fn section(patch: &str, old: &str, new: &str) -> Option<Range<usize>> {
         .find("\ndiff --git ")
         .map_or(patch.len(), |n| body + n + 1);
     Some(start..end)
+}
+
+/// The Current side of a one-file patch.
+enum NewSide<'a> {
+    /// A hunk's first row on each side and its number of previous lines.
+    Hunk([usize; 2], usize),
+    /// A context or added line.
+    Line(&'a str),
+    /// The line before it has no newline.
+    Unterminated,
+}
+
+fn new_side(patch: &str) -> impl Iterator<Item = NewSide<'_>> {
+    let mut left = [0usize; 2];
+    let mut current = false;
+    patch.split_terminator('\n').filter_map(move |row| {
+        let sign = row.as_bytes().first();
+        if sign == Some(&b'\\') {
+            return std::mem::take(&mut current).then_some(NewSide::Unterminated);
+        }
+        if left == [0, 0] {
+            current = false;
+            let [at, count] = review::header(row)?;
+            left = count;
+            return Some(NewSide::Hunk(at, count[0]));
+        }
+        current = sign != Some(&b'-');
+        if sign != Some(&b'+') {
+            left[0] = left[0].saturating_sub(1);
+        }
+        if current {
+            left[1] = left[1].saturating_sub(1);
+        }
+        current.then(|| NewSide::Line(row.get(1..).unwrap_or_default()))
+    })
+}
+
+/// Compare the complete patched line sequence without allocating it. A clean
+/// filter can remove lines even after the last hunk, or leave no added lines.
+fn describes(old: &str, patch: &str, disk: &str) -> bool {
+    let mut before = old.lines();
+    let mut after = disk.lines();
+    let mut next = 0;
+    let mut saw_hunk = false;
+    for part in new_side(patch) {
+        match part {
+            NewSide::Hunk([at, _], count) => {
+                saw_hunk = true;
+                for line in before.by_ref().take(at.saturating_sub(next)) {
+                    if after.next() != Some(line) {
+                        return false;
+                    }
+                }
+                if count > 0 {
+                    before.nth(count - 1);
+                }
+                next = at + count;
+            }
+            NewSide::Line(line) => {
+                if after.next() != Some(line.strip_suffix('\r').unwrap_or(line)) {
+                    return false;
+                }
+            }
+            NewSide::Unterminated => {}
+        }
+    }
+    !saw_hunk || before.eq(after)
+}
+
+/// `old` with `patch` applied.
+fn patched(old: &str, patch: &str) -> String {
+    let mut out = String::with_capacity(old.len());
+    let mut lines = old.split_inclusive('\n');
+    let mut next = 0;
+    for part in new_side(patch) {
+        match part {
+            NewSide::Hunk([at, _], count) => {
+                out.extend(lines.by_ref().take(at.saturating_sub(next)));
+                if count > 0 {
+                    lines.nth(count - 1);
+                }
+                next = at + count;
+            }
+            NewSide::Line(line) => {
+                out.push_str(line);
+                out.push('\n');
+            }
+            NewSide::Unterminated => {
+                out.pop();
+            }
+        }
+    }
+    out.extend(lines);
+    out
 }
 
 /// `prefix` + `path` as a `diff --git` header names it with
@@ -540,6 +665,11 @@ pub(crate) fn check(output: Output) -> Result<Vec<u8>> {
     }
 }
 
+/// Nonempty records from Git's NUL-delimited path listings.
+fn git_fields(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes.split(|&b| b == 0).filter(|field| !field.is_empty())
+}
+
 const UNMERGED: &str = "Unmerged path · resolve the conflict and stage it outside diffLsp";
 
 impl Repo {
@@ -566,9 +696,18 @@ impl Repo {
         command(&self.root)
     }
 
+    fn bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
+        check(self.git().args(args).output().context("Starting git")?)
+    }
+
     pub(crate) fn run(&self, args: &[&str]) -> Result<String> {
-        let out = self.git().args(args).output().context("Starting git")?;
-        String::from_utf8(check(out)?).context("Non-UTF-8 git output")
+        String::from_utf8(self.bytes(args)?).context("Non-UTF-8 git output")
+    }
+
+    /// Only for display text and ASCII object IDs. Paths and refs need exact names.
+    fn list(&self, args: &[&str]) -> Result<String> {
+        Ok(String::from_utf8(self.bytes(args)?)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
     }
 
     /// The full id of `rev` peeled to `kind` ("commit", "tree", …).
@@ -607,13 +746,14 @@ impl Repo {
     /// Full refs keep same-named local and remote-tracking branches unambiguous.
     pub fn branches(&self) -> Result<Vec<String>> {
         Ok(self
-            .run(&[
+            .bytes(&[
                 "for-each-ref",
                 "--format=%(refname)%09%(symref)",
                 "refs/heads",
                 "refs/remotes",
             ])?
-            .lines()
+            .split(|&b| b == b'\n')
+            .filter_map(|line| std::str::from_utf8(line).ok())
             // Skip symbolic aliases such as origin/HEAD.
             .filter_map(|line| line.strip_suffix('\t').map(str::to_owned))
             .collect())
@@ -623,11 +763,12 @@ impl Repo {
     /// Skip from the same tip, not the last row's parent: merges have multiple
     /// lines of history even though we show changes against the first parent.
     pub fn commits(&self, tip: &str, offset: usize) -> Result<(Vec<Commit>, bool)> {
-        let log = self.run(&[
+        let log = self.list(&[
             "log",
             &format!("--skip={offset}"),
             &format!("--max-count={}", COMMIT_PAGE + 1),
             "-z",
+            "--no-show-signature",
             "--diff-merges=first-parent",
             "--name-status",
             "--date=format:%Y-%m-%d %H:%M",
@@ -644,7 +785,7 @@ impl Repo {
     /// Stashes as (name and subject, id).
     pub fn stashes(&self) -> Result<Vec<(String, String)>> {
         Ok(self
-            .run(&["stash", "list", "--format=%H%x09%gd %s"])?
+            .list(&["stash", "list", "--format=%H%x09%gd %s"])?
             .lines()
             .filter_map(|l| {
                 l.split_once('\t')
@@ -732,7 +873,7 @@ impl Repo {
         } else {
             "--untracked-files=all"
         };
-        let raw = self.run(&[
+        let raw = self.bytes(&[
             "--no-optional-locks",
             "status",
             "--porcelain=v1",
@@ -740,10 +881,10 @@ impl Repo {
             "--find-renames",
             untracked,
         ])?;
-        let mut fields = raw.split_terminator('\0');
+        let mut fields = git_fields(&raw);
         let mut files = Vec::new();
         while let Some(record) = fields.next() {
-            let xy = record.get(..2).context("Malformed git status")?;
+            let xy = std::str::from_utf8(record.get(..2).context("Malformed git status")?)?;
             let path = record.get(3..).context("Missing status path")?;
             let (x, y) = match xy {
                 "??" => (' ', '?'),
@@ -763,12 +904,7 @@ impl Repo {
                 } else {
                     path
                 };
-                files.push(File {
-                    path: path.into(),
-                    old_path: old.into(),
-                    status,
-                    staged,
-                });
+                files.push(File::listed(path, old, status, staged));
             }
         }
         Ok(files)
@@ -792,66 +928,56 @@ impl Repo {
             Mode::Between(a, b) => args.extend([a.as_str(), b]),
         }
         args.push("--");
-        let raw = self.run(&args)?;
-        let mut fields = raw.split_terminator('\0');
+        let raw = self.bytes(&args)?;
+        let mut fields = git_fields(&raw);
         let mut files = Vec::new();
         while let Some(kind) = fields.next() {
-            let status = kind.chars().next().context("Missing diff status")?;
+            let status = *kind.first().context("Missing diff status")? as char;
             let old_path = fields.next().context("Missing diff path")?;
             let path = if matches!(status, 'R' | 'C') {
                 fields.next().context("Missing rename destination")?
             } else {
                 old_path
             };
-            files.push(File {
-                path: path.into(),
-                old_path: old_path.into(),
-                status,
-                staged: false,
-            });
+            files.push(File::listed(path, old_path, status, false));
         }
         if matches!(mode, Mode::Base(_)) {
             // Like `status --untracked-files=all`, after the tracked changes.
-            let untracked = self.run(&["ls-files", "-z", "--others", "--exclude-standard"])?;
-            files.extend(untracked.split_terminator('\0').map(|path| File {
-                path: path.into(),
-                old_path: path.into(),
-                status: '?',
-                staged: false,
-            }));
+            let untracked = self.bytes(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+            files.extend(git_fields(&untracked).map(|path| File::listed(path, path, '?', false)));
         }
         Ok(files)
     }
 
     /// Repository picker names, including both sides of renames and deletions.
     pub fn paths(&self, mode: &Mode, files: &[File]) -> Result<Vec<String>> {
-        let tree = |rev: &str| self.run(&["ls-tree", "-r", "-z", "--name-only", rev, "--"]);
+        let tree = |rev: &str| self.bytes(&["ls-tree", "-r", "-z", "--name-only", rev, "--"]);
         let current = match mode {
-            Mode::Working | Mode::Base(_) => self.run(&[
+            Mode::Working | Mode::Base(_) => self.bytes(&[
                 "ls-files",
                 "-z",
                 "--cached",
                 "--others",
                 "--exclude-standard",
             ])?,
-            Mode::Staged => self.run(&["ls-files", "-z"])?,
+            Mode::Staged => self.bytes(&["ls-files", "-z"])?,
             Mode::Between(_, tip) => tree(tip)?,
         };
         let previous = match mode {
             Mode::Base(base) | Mode::Between(base, _) => tree(base)?,
             // The index already includes the old names in Working. For Staged,
             // restore the names removed from it without requiring a born HEAD.
-            Mode::Working | Mode::Staged => String::new(),
+            Mode::Working | Mode::Staged => Vec::new(),
         };
-        let mut paths: Vec<_> = current
-            .split_terminator('\0')
-            .chain(previous.split_terminator('\0'))
+        let mut paths: Vec<_> = git_fields(&current)
+            .chain(git_fields(&previous))
+            .filter_map(|name| std::str::from_utf8(name).ok())
             .collect();
         if matches!(mode, Mode::Staged) {
             paths.extend(
                 files
                     .iter()
-                    .filter(|f| matches!(f.status, 'R' | 'D'))
+                    .filter(|f| f.valid_path && matches!(f.status, 'R' | 'D'))
                     .map(|f| f.old_path.as_str()),
             );
         }
@@ -873,6 +999,7 @@ impl Repo {
     }
 
     pub fn load(&self, mode: &Mode, file: &File) -> Result<Comparison> {
+        ensure!(file.valid_path, "Non-UTF-8 Git path");
         if let Some(side) = file.external_side() {
             let path = Path::new(&file.path);
             let bytes = regular_bytes(path, &path.symlink_metadata()?)?;
@@ -922,7 +1049,7 @@ impl Repo {
         ]);
         let added = matches!(file.status, 'A' | '?');
         let deleted = file.status == 'D';
-        let (old, new) = match mode {
+        let (old, mut new) = match mode {
             Mode::Working => (
                 (!added)
                     .then(|| self.blob(":0", &file.old_path))
@@ -994,6 +1121,22 @@ impl Repo {
             patch.truncate(range.end);
             patch.drain(..range.start);
         }
+        if untracked && file.path == "-" {
+            // git apply rejects the `./` that keeps `-` from meaning stdin.
+            patch = patch
+                .replacen("a/./-", "a/-", 1)
+                .replacen("b/./-", "b/-", 2);
+        }
+        // Git diffs the worktree file as a clean filter would stage it. When that
+        // moves lines, show what the hunks describe rather than the raw file.
+        if matches!(mode, Mode::Working | Mode::Base(_))
+            && let Some(disk) = new.as_deref()
+        {
+            let before = old.as_deref().unwrap_or_default();
+            if !describes(before, &patch, disk) {
+                new = Some(patched(before, &patch));
+            }
+        }
         Ok(Comparison {
             old: old.map(Into::into),
             new: new.map(Into::into),
@@ -1002,6 +1145,7 @@ impl Repo {
     }
 
     pub fn toggle(&self, file: &File) -> Result<()> {
+        ensure!(file.valid_path, "Non-UTF-8 Git path");
         ensure!(
             !matches!(file.status, 'E' | '='),
             "Not a changed repository file"
@@ -1207,9 +1351,9 @@ mod tests {
         // Shape of `git log -z --name-status` with LOG_FORMAT: a merge with a
         // multi-line message containing a tab, a rename, a path with a tab and
         // spaces, a commit without file changes, and a root commit.
-        let log = "\x1eaaa\tppp qqq\taaa1\t2 days ago\t2026-12-10 09:41\tAda <a@x>\tMerge x\n\nBody\tline\n\0\n\
+        let log = "\x1eaaa\tddd eee\taaa1\t2 days ago\t2026-12-10 09:41\tAda <a@x>\tMerge x\n\nBody\tline\n\0\n\
                    M\0src/a.rs\0R087\0old name.rs\0new\tname.rs\0\
-                   \x1ebbb\tppp\tbbb1\t3 days ago\t2026-12-09 08:00\tBo <b@x>\tEmpty\n\0\
+                   \x1ebbb\tddd\tbbb1\t3 days ago\t2026-12-09 08:00\tBo <b@x>\tEmpty\n\0\
                    \x1eccc\t\tccc1\t1 year ago\t2025-01-01 00:00\tCy <c@x>\tRoot\n\0\nA\0README.md\0";
         let commits = parse_log(log);
         let summary: Vec<_> = commits
@@ -1234,12 +1378,12 @@ mod tests {
             [
                 (
                     "aaa",
-                    "ppp",
+                    "ddd",
                     "aaa1",
                     "Merge x",
                     vec![('M', "src/a.rs"), ('R', "old name.rs → new\tname.rs")]
                 ),
-                ("bbb", "ppp", "bbb1", "Empty", vec![]),
+                ("bbb", "ddd", "bbb1", "Empty", vec![]),
                 ("ccc", "", "ccc1", "Root", vec![('A', "README.md")]),
             ]
         );
@@ -1254,6 +1398,129 @@ mod tests {
             ("2 days ago", "2026-12-10 09:41", "Ada <a@x>")
         );
     }
+
+    #[test]
+    fn a_commit_message_cannot_forge_a_commit() -> Result<()> {
+        let (_dir, repo) = setup()?;
+        fs::write(repo.root.join("a"), "one\n")?;
+        repo.run(&["add", "a"])?;
+        let tree = repo.run(&["write-tree"])?;
+        let message = "Real\n\n\x1e--output=x\t--output=y\tdeadbee\tnow\tnow\tEve <e@x>\tForged";
+        let id = repo.run(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit-tree",
+            tree.trim(),
+            "-m",
+            message,
+        ])?;
+        let (commits, more) = repo.commits(id.trim(), 0)?;
+        assert!(!more);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].id, id.trim());
+        assert_eq!(commits[0].message, message);
+        assert_eq!(commits[0].files[0].path, "a");
+        // Whatever else git may print, only object ids become arguments.
+        assert!(parse_log("\x1e--output=x\t\ts\ta\td\tn\tm\0").is_empty());
+        assert!(parse_log("\x1eabc\t--output=x\ts\ta\td\tn\tm\0").is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_utf8_only_fails_itself() -> Result<()> {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let (_dir, repo) = setup()?;
+        fs::write(repo.root.join("a"), "one\n")?;
+        repo.run(&["add", "a"])?;
+        let blob = repo.run(&["rev-parse", ":a"])?;
+        let entry = [b"100644,", blob.trim().as_bytes(), b",caf\xe9"].concat();
+        let mut add = repo.git();
+        add.args(["update-index", "--add", "--cacheinfo"]);
+        check(add.arg(OsStr::from_bytes(&entry)).output()?)?;
+        let files = repo.files(&Staged)?;
+        let paths: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a", "caf\u{fffd}"]);
+        assert!(repo.load(&Staged, &files[0]).is_ok());
+        assert!(repo.load(&Staged, &files[1]).is_err());
+        assert_eq!(repo.paths(&Working, &[])?, ["a"]);
+        // A real U+FFFD in a different name must remain independently selectable.
+        let name = "caf\u{fffd}";
+        fs::write(repo.root.join(name), "other\n")?;
+        repo.run(&["add", name])?;
+        let files = repo.files(&Staged)?;
+        let invalid = files.iter().find(|f| !f.valid_path).unwrap();
+        assert!(repo.load(&Staged, invalid).is_err());
+        assert!(repo.toggle(invalid).is_err());
+        assert_eq!(repo.blob(":0", name)?, "other\n");
+        let valid = File::resolve(&files, name, None)?;
+        assert_eq!(repo.load(&Staged, &valid)?.new.as_deref(), Some("other\n"));
+        repo.toggle(&valid)?;
+        assert!(repo.blob(":0", name).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hunks_match_the_sources_whatever_the_git_configuration() -> Result<()> {
+        let (_dir, repo) = setup()?;
+        let path = repo.root.join("a");
+        fs::write(&path, "a\n\n\nb\n")?;
+        repo.run(&["add", "a"])?;
+        commit(&repo)?;
+        fs::write(&path, "a\n\n\nB\n")?;
+        repo.run(&["config", "diff.suppressBlankEmpty", "true"])?;
+        let review = review::Review::new(repo.load(&Working, &repo.files(&Working)?[0])?);
+        assert_eq!(review.docs[1].cursor_line(), "B");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clean_filter_that_drops_lines_keeps_hunks_aligned() -> Result<()> {
+        let (_dir, repo) = setup()?;
+        fs::write(repo.root.join(".gitattributes"), "f filter=strip\n")?;
+        repo.run(&["config", "filter.strip.clean", "sed '/^#/d'"])?;
+        let path = repo.root.join("f");
+        fs::write(&path, "1\n2\n3\n4\n5\n6\n7\n8\nend")?;
+        repo.run(&["add", "."])?;
+        commit(&repo)?;
+        fs::write(&path, "# note\n1\n2\n3\n4\n# note\n5\nsix\n7\n8\nEND")?;
+        let base = Mode::Base(repo.resolve("HEAD", "commit")?);
+        for mode in [Working, base] {
+            let cmp = repo.load(&mode, &repo.files(&mode)?[0])?;
+            assert_eq!(cmp.new.as_deref(), Some("1\n2\n3\n4\n5\nsix\n7\n8\nEND"));
+        }
+        for (disk, expected) in [
+            ("# note\n", ""),
+            ("1\n2\n# note\n", "1\n2\n"),
+            (
+                "one\n2\n3\n4\n5\n6\n7\n8\nend\n# note\n",
+                "one\n2\n3\n4\n5\n6\n7\n8\nend\n",
+            ),
+        ] {
+            fs::write(&path, disk)?;
+            let cmp = repo.load(&Working, &repo.files(&Working)?[0])?;
+            assert_eq!(cmp.new.as_deref(), Some(expected));
+        }
+        // Without the filter's work, the file is shown as it is on disk.
+        fs::write(&path, "1\r\n2\n3\n4\n5\nsix\n7\n8\nend")?;
+        let cmp = repo.load(&Working, &repo.files(&Working)?[0])?;
+        assert_eq!(cmp.new.as_deref(), Some(&*fs::read_to_string(&path)?));
+        Ok(())
+    }
+
+    #[test]
+    fn lines_of_an_untracked_file_named_dash_can_be_staged() -> Result<()> {
+        let (_dir, repo) = setup()?;
+        fs::write(repo.root.join("-"), "one\ntwo b/./-\n")?;
+        let patch = repo.load(&Working, &repo.files(&Working)?[0])?.patch;
+        repo.apply(&patch, 0, false)?;
+        assert_eq!(repo.blob(":0", "-")?, "one\ntwo b/./-\n");
+        Ok(())
+    }
+
     use Mode::{Staged, Working};
 
     fn setup() -> Result<(tempfile::TempDir, Repo)> {

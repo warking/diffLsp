@@ -173,21 +173,20 @@ impl App {
         self.open_location(peek.side, &peek.root, &item.path, row, column)
     }
 
-    pub(super) fn open_location(
+    /// How to open a file a server reported: by its repository path or, when
+    /// it isn't part of the comparison, by its absolute one, read-only.
+    pub(super) fn document_path<'a>(
         &mut self,
         side: usize,
         root: &Path,
-        source: &Path,
-        row: usize,
-        column: usize,
-    ) -> Result<()> {
-        let mut path = source
+        source: &'a Path,
+    ) -> Result<&'a str> {
+        let path = source
             .strip_prefix(root)
             .unwrap_or(source)
             .to_str()
             .context("Non-UTF-8 source path")?;
-        // Ignored files in the workspace (node_modules, .venv) aren't part of
-        // the comparison: open what the server read, read-only.
+        // Ignored files in the workspace (node_modules, .venv).
         let file = File::resolve(&self.files, path, Some(side))?;
         if file.status == '='
             && source.is_file()
@@ -200,9 +199,21 @@ impl App {
                 self.sync_files()?;
             }
             if !in_worktree || File::resolve(&self.files, path, Some(side))?.status == '=' {
-                path = source.to_str().context("Non-UTF-8 source path")?;
+                return source.to_str().context("Non-UTF-8 source path");
             }
         }
+        Ok(path)
+    }
+
+    pub(super) fn open_location(
+        &mut self,
+        side: usize,
+        root: &Path,
+        source: &Path,
+        row: usize,
+        column: usize,
+    ) -> Result<()> {
+        let path = self.document_path(side, root, source)?;
         let jump = Jump {
             focus: Focus::source(side),
             row,
