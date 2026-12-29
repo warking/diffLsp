@@ -63,7 +63,6 @@ pub struct Expanded {
     pub syntax: Syntax,
     pub brackets: Brackets,
     pub highlights: Highlights,
-    pub page: std::cell::Cell<isize>,
     pub client: ReaderClient,
 }
 
@@ -444,25 +443,22 @@ pub fn vertical_step(action: Action, page: isize, half: isize) -> isize {
     }
 }
 
-pub fn move_cursor(doc: &mut Document, action: Action, page: isize) -> bool {
+pub fn move_cursor(doc: &mut Document, action: Action) -> bool {
     match action {
-        Action::Left => doc.set(
-            doc.row,
-            crate::text::prev_cluster(doc.cursor_line(), doc.col),
-        ),
-        Action::Right => doc.set(
-            doc.row,
-            crate::text::next_cluster(doc.cursor_line(), doc.col),
-        ),
+        Action::Left | Action::Right => doc.move_horizontal(action == Action::Right),
         Action::LineStart => doc.set(doc.row, 0),
         Action::LineEnd => doc.set(doc.row, usize::MAX),
         Action::NextWord | Action::PrevWord => doc.word(action == Action::NextWord),
         _ => {
+            let page = doc.view.get().1 as isize;
+            if page == 0 {
+                return false;
+            }
             let step = vertical_step(action, page, (page / 2).max(1));
             if step == 0 {
                 return false;
             }
-            doc.move_vertical(step);
+            doc.move_rows(step);
         }
     }
     true
@@ -765,6 +761,7 @@ mod tests {
     fn vertical_motion_keeps_screen_column_until_horizontal_motion_or_jump() {
         use Action::*;
         let mut d = Document::new(Some("abcdefg\nx\n\n\t界z\ne\u{301}123456\n".into()));
+        d.view.set((20, 4));
         d.set(0, 6);
         for (action, row, col) in [
             (Down, 1, 0),
@@ -779,11 +776,11 @@ mod tests {
             (Up, 2, 0),
             (HalfPageUp, 0, 4),
         ] {
-            move_cursor(&mut d, action, 4);
+            move_cursor(&mut d, action);
             assert_eq!((d.row, d.col), (row, col));
         }
         d.jump(1, 0);
-        move_cursor(&mut d, Up, 4);
+        move_cursor(&mut d, Up);
         assert_eq!((d.row, d.col), (0, 0));
     }
 
@@ -792,17 +789,17 @@ mod tests {
         let mut d = Document::new(Some("a❤️e\u{0301}👨‍👩‍👧b".into()));
         let mut cols = vec![d.col];
         for _ in 0..4 {
-            move_cursor(&mut d, Action::Right, 10);
+            move_cursor(&mut d, Action::Right);
             cols.push(d.col);
         }
         assert_eq!(cols, [0, 1, 3, 5, 10]);
-        move_cursor(&mut d, Action::Left, 10);
+        move_cursor(&mut d, Action::Left);
         assert_eq!(d.col, 5);
-        move_cursor(&mut d, Action::Left, 10);
+        move_cursor(&mut d, Action::Left);
         assert_eq!(d.col, 3);
-        move_cursor(&mut d, Action::Left, 10);
+        move_cursor(&mut d, Action::Left);
         assert_eq!(d.col, 1);
-        move_cursor(&mut d, Action::LineEnd, 10);
+        move_cursor(&mut d, Action::LineEnd);
         assert_eq!(d.col, 10);
     }
 }

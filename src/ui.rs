@@ -3,7 +3,7 @@ use crate::{
     app::{App, Input, Modal},
     config::Action,
     lsp::Range,
-    review::{Focus, Review},
+    review::{Document, Focus, Review, ScreenRow},
     theme::{CurrentLine, LineStyle, SymbolHighlight, active as active_theme, palette},
 };
 use ratatui::{
@@ -189,15 +189,18 @@ impl SymbolHighlight {
 
 /// The occurrence at the cursor of `doc`, from hits starting on its row or before.
 fn current_hit(hits: &[Range], doc: &crate::review::Document) -> Option<Range> {
+    if hits.first()?.start.0 > doc.row {
+        return None;
+    }
     let at = (doc.row, doc.utf16());
-    hits.iter()
-        .take_while(|hit| hit.start <= at)
-        .find(|hit| at <= hit.end)
+    hits.get(hits.partition_point(|hit| hit.end < at))
+        .filter(|hit| hit.start <= at)
         .copied()
 }
 
 #[derive(Default)]
 struct Paint<'a> {
+    rows: &'a [ScreenRow],
     prefix: usize,
     tokens: &'a [crate::highlight::Token],
     spans: &'a [std::ops::Range<usize>],
@@ -212,7 +215,7 @@ struct Paint<'a> {
 // Tokens use UTF-8 bytes, cursor Rust chars, LSP UTF-16 and scrolling terminal cells.
 fn code(
     f: &mut Frame,
-    area: Rect,
+    mut area: Rect,
     line: &str,
     scroll: usize,
     cursor: Option<usize>,
@@ -220,14 +223,43 @@ fn code(
 ) {
     let right = scroll + area.width as usize;
     let buf = f.buffer_mut();
-    let (mut x, mut unit, mut chars) = (0, 0, 0);
+    let start = paint.rows.first().map(|r| r.start).unwrap_or_default();
+    let end = paint.rows.last().map_or(line.len(), |r| r.end.byte);
+    let mut breaks = paint.rows.iter().skip(1).peekable();
+    let (mut x, mut unit, mut chars) = (0, start.units, start.chars);
     // The last drawn cell, which zero-width clusters (a lone ZWSP) join.
     let mut last = None;
     let mut orphan_caret = None;
     let mut ranges = paint.ranges;
-    let mut matches = line.match_indices(paint.search).peekable();
+    if start.byte > 0 {
+        let byte = start.byte - paint.prefix;
+        paint.tokens = &paint.tokens[paint.tokens.partition_point(|t| t.end <= byte)..];
+        paint.spans = &paint.spans[paint.spans.partition_point(|s| s.end <= byte)..];
+        let at = (paint.row, start.units - paint.prefix);
+        ranges = &ranges[ranges.partition_point(|r| r.end <= at)..];
+    }
+    // Include matches crossing either edge, even when a wrap clips a word.
+    let margin = paint.search.len().saturating_sub(1);
+    let mut left = start.byte.saturating_sub(margin);
+    let mut right_byte = (end + margin).min(line.len());
+    while !line.is_char_boundary(left) {
+        left += 1;
+    }
+    while !line.is_char_boundary(right_byte) {
+        right_byte -= 1;
+    }
+    let mut matches = line[left..right_byte]
+        .match_indices(paint.search)
+        .map(|(at, text)| (left + at, text))
+        .peekable();
     // One cell symbol per cluster, measured as ratatui's diff measures it.
-    for (offset, g) in graphemes(line) {
+    for (relative, g) in graphemes(&line[start.byte..end]) {
+        let offset = start.byte + relative;
+        if breaks.next_if(|r| r.start.byte == offset).is_some() {
+            area.y += 1;
+            x = 0;
+            last = None;
+        }
         let first = chars;
         let mut units = 0;
         for c in g.chars() {
@@ -325,6 +357,9 @@ fn code(
             cell.set_style(style);
             if !text::is_control(g) {
                 cell.set_symbol(g);
+                last = Some(pos);
+            } else if x + w >= right {
+                // No following cell on this row for a zero-width caret.
                 last = Some(pos);
             }
         }
@@ -572,7 +607,6 @@ fn row_paint(
 
 /// Bracket decorations shared by every row of a source pane.
 struct Overlay<'a> {
-    scroll: usize,
     guides: Vec<&'a crate::brackets::Guide>,
     active_pair: Option<crate::brackets::Pair>,
     partner: Option<crate::brackets::Pos>,
@@ -583,12 +617,10 @@ impl<'a> Overlay<'a> {
         brackets: &'a crate::brackets::Brackets,
         doc: &crate::review::Document,
         visible: std::ops::Range<usize>,
-        scroll: usize,
         active: bool,
     ) -> Self {
         let cursor = (doc.row, doc.col);
         Self {
-            scroll,
             guides: brackets.guides(visible).collect(),
             active_pair: active.then(|| brackets.enclosing(cursor, true)).flatten(),
             partner: active.then(|| brackets.partner(cursor)).flatten(),
@@ -596,70 +628,95 @@ impl<'a> Overlay<'a> {
     }
 }
 
-/// Shared geometry and decorations for a review pane or an expanded lookup.
+/// Keep space for at least one tab when the pane is very narrow.
+fn gutter(doc: &Document, width: u16) -> u16 {
+    let digits = doc.len().max(1).ilog10() as u16 + 1;
+    let room = width.saturating_sub(text::TAB.len() as u16);
+    if room > digits {
+        room.min(digits + 2)
+    } else {
+        0
+    }
+}
+
+/// One group of screen rows per visible logical line. Paint each group in a
+/// single pass so matches, tokens and LSP ranges can cross a wrap boundary.
 struct Viewport<'a> {
-    doc: &'a crate::review::Document,
-    visible: std::ops::Range<usize>,
+    doc: &'a Document,
+    rows: Vec<ScreenRow>,
+    area: Rect,
     gutter: u16,
-    caret: usize,
-    scroll: usize,
     overlay: Option<Overlay<'a>>,
 }
 
 impl<'a> Viewport<'a> {
     fn new(
-        doc: &'a crate::review::Document,
+        doc: &'a Document,
         area: Rect,
         brackets: Option<&'a crate::brackets::Brackets>,
         active: bool,
+        numbered: bool,
     ) -> Self {
-        let start = top(doc.row, doc.len(), area.height as usize);
-        let visible = start..(start + area.height as usize).min(doc.len());
-        let gutter = if brackets.is_some() {
-            doc.len().ilog10() as u16 + 3
-        } else {
-            0
-        };
-        let caret = text::cells(doc.cursor_line(), doc.col);
-        let scroll = hscroll(caret, area.width, gutter + 4);
-        let overlay = brackets.map(|b| Overlay::new(b, doc, visible.clone(), scroll, active));
+        let gutter = if numbered { gutter(doc, area.width) } else { 0 };
+        let columns = (area.width - gutter) as usize;
+        let height = area.height as usize;
+        doc.view.set((columns, height));
+        let (rows, _) = doc.screen_rows(columns, height, height / 2);
+        let overlay = brackets.and_then(|b| {
+            let visible = rows.first()?.line..rows.last()?.line + 1;
+            Some(Overlay::new(b, doc, visible, active))
+        });
         Self {
             doc,
-            visible,
+            rows,
+            area,
             gutter,
-            caret,
-            scroll,
             overlay,
         }
     }
 
-    fn draw_row(
+    fn lines(&self) -> impl Iterator<Item = (&[ScreenRow], Rect)> {
+        let mut area = self.area;
+        self.rows
+            .chunk_by(|a, b| a.line == b.line)
+            .map(move |rows| {
+                area.height = rows.len() as u16;
+                let rect = area;
+                area.y += area.height;
+                (rows, rect)
+            })
+    }
+
+    fn draw_line(
         &self,
         f: &mut Frame,
-        mut row: Rect,
-        n: usize,
+        mut rect: Rect,
+        rows: &[ScreenRow],
         current: bool,
         active: bool,
         paint: Paint<'_>,
     ) {
+        let n = rows[0].line;
         if self.gutter > 0 {
-            let number = format!("{:>w$} ", n + 1, w = self.gutter as usize - 1);
-            f.render_widget(
-                number.fg(if current {
-                    palette().line_number_active
-                } else {
-                    palette().line_number
-                }),
-                row,
-            );
-            row.x += self.gutter.min(row.width);
-            row.width = row.width.saturating_sub(self.gutter);
+            if rows[0].start.byte == 0 {
+                let number = format!("{:>w$} ", n + 1, w = self.gutter as usize - 1);
+                f.render_widget(
+                    number.fg(if current {
+                        palette().line_number_active
+                    } else {
+                        palette().line_number
+                    }),
+                    Rect::new(rect.x, rect.y, self.gutter, 1),
+                );
+            }
+            rect.x += self.gutter;
+            rect.width -= self.gutter;
         }
         let line = self.doc.line(n);
         let cursor = (current && active).then_some(self.doc.col);
-        code(f, row, line, self.scroll, cursor, paint);
+        code(f, rect, line, 0, cursor, Paint { rows, ..paint });
         if let Some(overlay) = &self.overlay {
-            decorate(f, row, line, n, overlay, cursor.map(|_| self.caret));
+            decorate(f, rect, line, rows, overlay, cursor);
         }
     }
 }
@@ -705,9 +762,13 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
         let doc = &review.docs[side];
         current_hit(occurrences.ranges(doc.row), doc)
     });
-    let viewport = Viewport::new(doc, inner, (!diff).then_some(&review.brackets[s]), active);
-    let start = viewport.visible.start;
-    let end = viewport.visible.end;
+    let viewport = Viewport::new(
+        doc,
+        inner,
+        (!diff).then_some(&review.brackets[s]),
+        active,
+        !diff,
+    );
     let selection = review.selected();
     let marked = (active && !diff && a.comments.mark.is_some()).then(|| {
         let (first, last) = a.comment_range();
@@ -719,15 +780,17 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
             if note.side != focus || note.mode != a.mode || note.file != path {
                 continue;
             }
-            for n in note.start.max(start)..note.end.saturating_add(1).min(end) {
-                let y = inner.y + (n - start) as u16;
-                f.buffer_mut()[(inner.x - 1, y)]
-                    .set_char('●')
-                    .set_fg(palette().added);
+            for (rows, rect) in viewport.lines() {
+                if (note.start..=note.end).contains(&rows[0].line) {
+                    f.buffer_mut()[(inner.x - 1, rect.y)]
+                        .set_char('●')
+                        .set_fg(palette().added);
+                }
             }
         }
     }
-    for (n, rect) in (start..end).zip(inner.rows()) {
+    for (rows, rect) in viewport.lines() {
+        let n = rows[0].line;
         let line = doc.line(n);
         let current = show_cursor && n == doc.row;
         let patch = if diff { Some(n) } else { review.patch_at(s, n) };
@@ -740,10 +803,10 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
             style = style.bg(palette().selection);
         }
         f.buffer_mut().set_style(rect, style);
-        viewport.draw_row(
+        viewport.draw_line(
             f,
             rect,
-            n,
+            rows,
             current,
             active,
             row_paint(a, focus, n, patch, selected, under_cursor),
@@ -758,42 +821,59 @@ fn decorate(
     f: &mut Frame,
     rect: Rect,
     line: &str,
-    row: usize,
+    rows: &[ScreenRow],
     overlay: &Overlay<'_>,
-    caret: Option<usize>,
+    cursor: Option<usize>,
 ) {
-    let scroll = overlay.scroll;
-    let blank = line.trim().is_empty();
-    // Same rule the guide columns were computed with, so they always line up.
-    let indent = text::indent(line.chars());
-    let mut draw = |column: usize, color: Color| {
-        if (column < indent || blank)
-            && column >= scroll
-            && column - scroll < rect.width as usize
-            && Some(column) != caret
-        {
-            f.buffer_mut()[(rect.x + (column - scroll) as u16, rect.y)]
-                .set_char('│')
-                .set_fg(color);
-        }
+    let row = rows[0].line;
+    let position = |col: usize| {
+        // An empty line still owns one caret cell at column zero.
+        let i = rows.partition_point(|r| r.end.chars != 0 && r.end.chars <= col);
+        let part = rows.get(i)?;
+        (col >= part.start.chars).then(|| {
+            (
+                rect.x + part.x(line, col, rect.width as usize) as u16,
+                rect.y + i as u16,
+            )
+        })
     };
-    let mut active = None;
-    for guide in overlay.guides.iter().filter(|g| g.lines.contains(&row)) {
-        if Some(guide.pair) == overlay.active_pair {
-            active = Some(guide.column);
-        } else {
-            draw(guide.column, palette().guide);
+    if !overlay.guides.is_empty() {
+        let caret = cursor.and_then(position);
+        // A guide occupies a fixed screen column, never a wrapped text offset.
+        // Continue it only through leading whitespace, never over source text.
+        for (part, area) in rows.iter().zip(rect.rows()) {
+            let fragment = &line[part.start.byte..part.end.byte];
+            let indent = if fragment.trim().is_empty() {
+                area.width as usize
+            } else {
+                text::indent(fragment.chars()).min(area.width as usize)
+            };
+            let mut draw = |column: usize, color: Color| {
+                if column < indent {
+                    let pos = (area.x + column as u16, area.y);
+                    if Some(pos) != caret {
+                        f.buffer_mut()[pos].set_char('│').set_fg(color);
+                    }
+                }
+            };
+            let mut active = None;
+            for guide in overlay.guides.iter().filter(|g| g.lines.contains(&row)) {
+                if Some(guide.pair) == overlay.active_pair {
+                    active = Some(guide.column);
+                } else {
+                    draw(guide.column, palette().guide);
+                }
+            }
+            if let Some(column) = active {
+                draw(column, palette().guide_active);
+            }
         }
-    }
-    if let Some(column) = active {
-        draw(column, palette().guide_active);
     }
     if let Some((partner_row, partner_col)) = overlay.partner
         && partner_row == row
-        && let Some(x) = text::cells(line, partner_col).checked_sub(scroll)
-        && x < rect.width as usize
+        && let Some(pos) = position(partner_col)
     {
-        f.buffer_mut()[(rect.x + x as u16, rect.y)].set_style(
+        f.buffer_mut()[pos].set_style(
             Style::new()
                 .bg(palette().partner)
                 .fg(palette().contrast)
@@ -903,10 +983,14 @@ fn expanded_file(
         doc.len(),
         path.display()
     );
-    let rect = fit_popup(f, rect, doc.len() + 1);
+    let columns = rect.width.saturating_sub(2);
+    let height = doc.wrapped_height(
+        (columns - gutter(doc, columns)) as usize,
+        rect.height as usize,
+    );
+    let rect = fit_popup(f, rect, height + 1);
     let inner = panel(f, rect, &title, true);
     let [body, hints] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
-    reader.page.set(body.height as isize);
     f.render_widget(
         hint_bar(
             keys,
@@ -929,8 +1013,9 @@ fn expanded_file(
         active_theme().symbol_highlight.background,
     );
     let under_cursor = current_hit(reader.highlights.ranges(doc.row), doc);
-    let viewport = Viewport::new(doc, body, Some(&reader.brackets), true);
-    for (n, row) in viewport.visible.clone().zip(body.rows()) {
+    let viewport = Viewport::new(doc, body, Some(&reader.brackets), true, true);
+    for (rows, row) in viewport.lines() {
+        let n = rows[0].line;
         let current = n == doc.row;
         let style = Style::new().fg(palette().text);
         f.buffer_mut().set_style(
@@ -948,7 +1033,7 @@ fn expanded_file(
             current: under_cursor,
             ..Paint::default()
         };
-        viewport.draw_row(f, row, n, current, true, paint);
+        viewport.draw_line(f, row, rows, current, true, paint);
     }
 }
 
@@ -1066,7 +1151,7 @@ fn peek(
     let doc = &p.source;
     let available = (inner.height - 3 - summary_height) as usize;
     let preview_rows = if doc.present && item.line < doc.len() {
-        doc.len()
+        doc.wrapped_height((inner.width - gutter(doc, inner.width)) as usize, available)
     } else {
         1
     };
@@ -1195,41 +1280,36 @@ fn peek(
         f.render_widget(" Source preview unavailable".fg(palette().dim), preview);
         return;
     }
-    let first = top(doc.row, doc.len(), preview.height as usize);
-    let scroll = hscroll(text::cells(doc.cursor_line(), doc.col), preview.width, 16);
-    for (n, mut row) in (first..doc.len()).zip(preview.rows()) {
+    let viewport = Viewport::new(doc, preview, None, true, true);
+    for (rows, rect) in viewport.lines() {
+        let n = rows[0].line;
         let target = n == item.line;
         let bg = if target { palette().bar } else { Color::Reset };
         f.buffer_mut()
-            .set_style(row, Style::new().fg(palette().text).bg(bg));
-        f.render_widget(
-            format!(" {:>5}  ", n + 1).fg(if target {
-                palette().line_number_active
-            } else {
-                palette().line_number
-            }),
-            row,
-        );
-        row.x += 8.min(row.width);
-        row.width = row.width.saturating_sub(8);
-        code(
+            .set_style(rect, Style::new().fg(palette().text).bg(bg));
+        let paint = Paint {
+            tokens: p.syntax.tokens(n),
+            ..Paint::default()
+        };
+        viewport.draw_line(f, rect, rows, target, true, paint);
+    }
+    if let (Some(first), Some(last)) = (viewport.rows.first(), viewport.rows.last()) {
+        // Count the clipped portions of the boundary lines without laying out
+        // the rest of the file just to place a scrollbar thumb.
+        let before = doc.line_start(first.line) + first.start.byte;
+        let after = doc.text.len() - doc.line_start(last.line) - last.end.byte;
+        let after = if last.line + 1 == doc.len() && last.end.byte == doc.line(last.line).len() {
+            0
+        } else {
+            after
+        };
+        scrollbar(
             f,
-            row,
-            doc.line(n),
-            scroll,
-            (n == doc.row).then_some(doc.col),
-            Paint {
-                tokens: p.syntax.tokens(n),
-                ..Paint::default()
-            },
+            Rect::new(rect.x, preview.y, rect.width, preview.height),
+            before,
+            before + after,
         );
     }
-    scrollbar(
-        f,
-        Rect::new(rect.x, preview.y, rect.width, preview.height),
-        first,
-        doc.len().saturating_sub(preview.height as usize),
-    );
 }
 
 /// Footer hints with the first configured key of each action; unbound actions are omitted.
@@ -1714,7 +1794,6 @@ fn page_areas(a: &App, area: Rect) -> [Rect; 3] {
     .areas(area)
 }
 
-/// Shared by drawing and half-page motion, including wrapped path rows.
 fn review_areas(a: &App, body: Rect) -> [Rect; 4] {
     let sidebar = if (a.show_files && body.width >= 108) || a.focus == Focus::Files {
         files_width(a, body.width)
@@ -1741,16 +1820,6 @@ fn review_areas(a: &App, body: Rect) -> [Rect; 4] {
     ])
     .areas(main);
     [list, path, sources, patch]
-}
-
-pub fn pane_rows(a: &App, width: u16, height: u16) -> isize {
-    let [_, _, sources, patch] = review_areas(a, body(a, width, height));
-    let pane = if a.focus == Focus::Diff {
-        patch
-    } else {
-        sources
-    };
-    pane.height.saturating_sub(2) as isize
 }
 
 const VIEWS: [(Action, &str); 5] = [
@@ -1801,6 +1870,12 @@ pub fn draw(f: &mut Frame, a: &App) {
 fn draw_app(f: &mut Frame, a: &App) {
     let area = f.area();
     if area.width < 42 || area.height < 11 {
+        for doc in [&a.review.docs[0], &a.review.docs[1], &a.review.patch] {
+            doc.view.set((0, 0));
+        }
+        if let Some(Modal::Peek(p)) = &a.modal {
+            p.source.view.set((0, 0));
+        }
         let quit = a.keys.labels(Action::Quit).first();
         let quit = quit.map_or_else(String::new, |key| format!(" · {key} quit"));
         f.render_widget(format!("difflsp · enlarge terminal (42 × 11){quit}"), area);
@@ -1889,9 +1964,12 @@ fn draw_app(f: &mut Frame, a: &App) {
         }
         match a.review.docs.each_ref().map(|doc| doc.present) {
             [true, true] => {
+                // Both panes must fit a wide glyph or tab inside the borders.
+                let min = text::TAB.len() as u16 + 2;
+                let left = ((sources.width as u32 * a.split as u32 + 50) / 100) as u16;
                 let [left, right] = Layout::horizontal([
-                    Constraint::Ratio(a.split.into(), 100),
-                    Constraint::Ratio((100 - a.split).into(), 100),
+                    Constraint::Length(left.clamp(min, sources.width - min)),
+                    Constraint::Min(min),
                 ])
                 .areas(sources);
                 pane(f, a, left, Focus::Old, &format!("Previous · {old}"));
@@ -2793,12 +2871,133 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_indent_guides_keep_their_column_without_covering_code() -> anyhow::Result<()> {
+        let mut doc = Document::new(Some("\t{\n\t\tfoo();\n\t}".into()));
+        doc.set(1, 2);
+        let brackets = crate::brackets::Brackets::scan("test.rs", &doc.text);
+        let mut terminal = Terminal::new(TestBackend::new(9, 5))?;
+        let frame = terminal.draw(|f| {
+            let viewport = Viewport::new(&doc, f.area(), Some(&brackets), true, true);
+            for (rows, rect) in viewport.lines() {
+                viewport.draw_line(f, rect, rows, rows[0].line == 1, true, Paint::default());
+            }
+        })?;
+        assert_eq!(frame.buffer[(7, 1)].symbol(), "│");
+        assert_eq!(frame.buffer[(3, 2)].symbol(), " ");
+        assert_eq!(frame.buffer[(7, 2)].symbol(), "f");
+        assert_eq!(frame.buffer[(7, 2)].bg, palette().accent);
+        Ok(())
+    }
+
+    #[test]
+    fn guide_skips_the_caret_on_an_empty_line() -> anyhow::Result<()> {
+        let mut doc = Document::new(Some("{\n\n\n}".into()));
+        doc.set(1, 0);
+        let brackets = crate::brackets::Brackets::scan("test.rs", &doc.text);
+        let mut terminal = Terminal::new(TestBackend::new(9, 4))?;
+        let frame = terminal.draw(|f| {
+            let viewport = Viewport::new(&doc, f.area(), Some(&brackets), true, true);
+            for (rows, rect) in viewport.lines() {
+                viewport.draw_line(f, rect, rows, rows[0].line == 1, true, Paint::default());
+            }
+        })?;
+        assert_eq!(frame.buffer[(3, 1)].symbol(), " ");
+        assert_eq!(frame.buffer[(3, 1)].bg, palette().accent);
+        assert_eq!(frame.buffer[(3, 2)].symbol(), "│");
+        Ok(())
+    }
+
+    #[test]
+    fn zero_width_caret_stays_on_the_tab_at_a_wrap() -> anyhow::Result<()> {
+        let mut doc = Document::new(Some("\t\u{200b}abcd".into()));
+        doc.set(0, 1);
+        for height in [1, 2] {
+            let mut terminal = Terminal::new(TestBackend::new(4, height))?;
+            let frame = terminal.draw(|f| {
+                let viewport = Viewport::new(&doc, f.area(), None, true, false);
+                for (rows, rect) in viewport.lines() {
+                    viewport.draw_line(f, rect, rows, true, true, Paint::default());
+                }
+            })?;
+            assert_eq!(frame.buffer[(0, 0)].bg, palette().accent);
+        }
+        crate::navigation::move_cursor(&mut doc, Action::Down);
+        assert_eq!((doc.row, doc.col), (0, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_code_keeps_clusters_and_search_highlights_across_rows() -> anyhow::Result<()> {
+        let mut doc = Document::new(Some("abc界e\u{301}x\tend\nnext".into()));
+        doc.set(0, 4);
+        let mut terminal = Terminal::new(TestBackend::new(7, 5))?;
+        let frame = terminal.draw(|f| {
+            let viewport = Viewport::new(&doc, f.area(), None, true, true);
+            for (rows, rect) in viewport.lines() {
+                let current = rows[0].line == doc.row;
+                let paint = Paint {
+                    search: "c界",
+                    ..Paint::default()
+                };
+                viewport.draw_line(f, rect, rows, current, true, paint);
+            }
+        })?;
+        let cell = |x, y| &frame.buffer[(x, y)];
+        assert_eq!(cell(1, 0).symbol(), "1");
+        assert_eq!(cell(1, 1).symbol(), " ");
+        assert_eq!(cell(5, 0).bg, palette().search_match);
+        assert_eq!(cell(3, 1).symbol(), "界");
+        assert_eq!(cell(3, 1).bg, palette().search_match);
+        assert_eq!(cell(5, 1).symbol(), "e\u{301}");
+        assert_eq!(cell(5, 1).bg, palette().accent);
+        assert_eq!(cell(6, 1).symbol(), "x");
+        assert_eq!(cell(3, 3).symbol(), "e");
+        assert_eq!(cell(1, 4).symbol(), "2");
+        assert_eq!(cell(3, 4).symbol(), "n");
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_patch_tracks_the_caret_and_preserves_source_offsets() -> anyhow::Result<()> {
+        let mut doc = Document::new(Some("+abc𠀀efghijklmnop".into()));
+        doc.set(0, 12);
+        let mut terminal = Terminal::new(TestBackend::new(4, 3))?;
+        let frame = terminal.draw(|f| {
+            let viewport = Viewport::new(&doc, f.area(), None, true, false);
+            for (rows, rect) in viewport.lines() {
+                let paint = Paint {
+                    prefix: 1,
+                    spans: std::slice::from_ref(&(9..11)),
+                    span_bg: Some(palette().inserted_text),
+                    ranges: &[Range {
+                        start: (0, 10),
+                        end: (0, 12),
+                        write: false,
+                    }],
+                    ..Paint::default()
+                };
+                viewport.draw_line(f, rect, rows, true, true, paint);
+            }
+        })?;
+        let cell = |x, y| &frame.buffer[(x, y)];
+        assert_eq!(cell(0, 0).symbol(), "g");
+        assert_eq!(cell(0, 0).bg, palette().inserted_text);
+        assert_eq!(cell(1, 0).bg, palette().inserted_text);
+        assert_eq!(cell(3, 0).bg, active_theme().symbol_highlight.background);
+        assert_eq!(cell(0, 1).bg, active_theme().symbol_highlight.background);
+        assert_eq!(cell(1, 1).symbol(), "l");
+        assert_eq!(cell(1, 1).bg, palette().accent);
+        assert_eq!(cell(1, 2).symbol(), "p");
+        Ok(())
+    }
+
+    #[test]
     fn half_page_moves_half_the_rendered_source_rows() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let repo = crate::git::Repo::from_root(dir.path().to_owned());
         repo.run(&["init", "-q"])?;
         std::fs::write(dir.path().join("test.txt"), "x\n".repeat(100))?;
-        let app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
         let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
         let frame = terminal.draw(|f| draw(f, &app))?;
         let cell = |x: u16, y: u16| frame.buffer[(x, y)].symbol();
@@ -2809,12 +3008,12 @@ mod tests {
         let bottom = (top + 1..24)
             .find(|&y| cell(x, y) == "╰")
             .expect("pane bottom");
-        let rows = pane_rows(&app, 80, 24);
-        assert_eq!(rows, (bottom - top - 1) as isize);
-        let mut doc = crate::review::Document::new(Some("x\n".repeat(100).into()));
-        crate::navigation::move_cursor(&mut doc, Action::HalfPageDown, rows);
-        assert_eq!(doc.row as isize, rows / 2);
-        crate::navigation::move_cursor(&mut doc, Action::HalfPageUp, rows);
+        let rows = (bottom - top - 1) as usize;
+        let doc = &mut app.review.docs[1];
+        doc.set(0, 0);
+        crate::navigation::move_cursor(doc, Action::HalfPageDown);
+        assert_eq!(doc.row, rows / 2);
+        crate::navigation::move_cursor(doc, Action::HalfPageUp);
         assert_eq!(doc.row, 0);
         Ok(())
     }

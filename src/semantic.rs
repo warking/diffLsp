@@ -329,7 +329,6 @@ impl Semantic {
             syntax: std::mem::take(&mut peek.syntax),
             brackets: crate::brackets::Brackets::scan(&name, &doc.text),
             highlights: Highlights::default(),
-            page: std::cell::Cell::new(1),
             client,
         });
         Ok(())
@@ -981,7 +980,6 @@ mod tests {
                 due: Some(Instant::now()),
                 ..Highlights::default()
             },
-            page: std::cell::Cell::new(1),
             client: ReaderClient::Review,
         });
         let mut modal = Some(Modal::Peek(Box::new(peek)));

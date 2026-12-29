@@ -1,3 +1,4 @@
+mod wrap;
 use crate::git::Comparison;
 use similar::{DiffTag, TextDiff};
 use std::{
@@ -5,6 +6,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+pub use wrap::ScreenRow;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Focus {
@@ -28,10 +30,13 @@ pub struct Document {
     pub text: Arc<str>,
     pub present: bool,
     starts: Vec<usize>,
+    /// Text columns and rows in the most recently drawn pane.
+    pub view: std::cell::Cell<(usize, usize)>,
+    long_lines: std::cell::RefCell<std::collections::HashMap<usize, wrap::LongLine>>,
     pub row: usize,
     pub col: usize,
-    /// Desired screen cell during consecutive vertical moves, even on short lines.
-    preferred_cell: Option<usize>,
+    /// Pane width and desired screen cell across consecutive vertical moves.
+    preferred_cell: Option<(usize, usize)>,
 }
 impl Document {
     pub fn new(text: Option<Arc<str>>) -> Self {
@@ -45,6 +50,8 @@ impl Document {
             text,
             present,
             starts,
+            view: std::cell::Cell::new((usize::MAX, 12)),
+            long_lines: Default::default(),
             row: 0,
             col: 0,
             preferred_cell: None,
@@ -52,6 +59,9 @@ impl Document {
     }
     pub fn len(&self) -> usize {
         self.starts.len()
+    }
+    pub fn line_start(&self, row: usize) -> usize {
+        self.starts[row]
     }
     pub fn line(&self, row: usize) -> &str {
         let Some(&start) = self.starts.get(row) else {
@@ -63,31 +73,10 @@ impl Document {
     pub fn cursor_line(&self) -> &str {
         self.line(self.row)
     }
-    pub fn utf16(&self) -> usize {
-        self.utf16_at(self.col)
-    }
-    pub fn utf16_at(&self, col: usize) -> usize {
-        self.cursor_line()
-            .chars()
-            .take(col)
-            .map(char::len_utf16)
-            .sum()
-    }
     pub fn set(&mut self, row: usize, col: usize) {
         self.preferred_cell = None;
         self.row = row.min(self.len().saturating_sub(1));
-        self.col = crate::text::cluster_start(self.cursor_line(), col);
-    }
-    pub fn move_vertical(&mut self, step: isize) {
-        let cell = self
-            .preferred_cell
-            .unwrap_or_else(|| crate::text::cells(self.cursor_line(), self.col));
-        self.preferred_cell = Some(cell);
-        self.row = self
-            .row
-            .saturating_add_signed(step)
-            .min(self.len().saturating_sub(1));
-        self.col = crate::text::column_at_cell(self.cursor_line(), cell);
+        self.col = self.cluster(col, crate::text::cluster_start);
     }
     pub fn jump(&mut self, row: usize, utf16: usize) {
         let mut units = 0;
@@ -419,12 +408,9 @@ impl Review {
     pub fn sync_patch(&mut self) {
         let i = self.patch.row;
         for s in 0..2 {
-            if let Some(n) = self
-                .rows
-                .get(i)
-                .and_then(|row| self.aligned_line(row, s))
-                .or_else(|| nearest(&self.anchors[s], |&(_, p)| p < i).map(|(n, _)| n))
-            {
+            if let Some(n) = self.rows.get(i).and_then(|row| self.aligned_line(row, s)) {
+                self.docs[s].set(n, self.patch.col.saturating_sub(1));
+            } else if let Some((n, _)) = nearest(&self.anchors[s], |&(_, p)| p < i) {
                 self.docs[s].set(n, 0);
             }
         }
@@ -448,23 +434,24 @@ impl Review {
         (other < self.docs[1 - s].len()).then_some(other)
     }
     pub fn sync(&mut self, s: usize) {
-        let row = self.docs[s].row;
+        let (row, col) = (self.docs[s].row, self.docs[s].col);
         let Some((n, p)) = nearest(&self.anchors[s], |&(n, _)| n < row) else {
             // Identical files have no patch anchors, but still scroll together.
             if let Some(other) = self.counterpart(s, row) {
-                self.docs[1 - s].set(other, self.docs[1 - s].col);
+                self.docs[1 - s].set(other, col);
             }
             return;
         };
-        self.patch.set(p, 0);
+        // The patch adds a one-character marker before the source text.
+        self.patch.set(p, if n == row { col + 1 } else { 0 });
         if n == row
             && let Some(m) = self.aligned_line(&self.rows[p], 1 - s)
         {
-            self.docs[1 - s].set(m, self.docs[1 - s].col);
+            self.docs[1 - s].set(m, col);
             return;
         }
         if let Some((m, _)) = nearest(&self.anchors[1 - s], |&(_, i)| i < p) {
-            self.docs[1 - s].set((m + row).saturating_sub(n), self.docs[1 - s].col);
+            self.docs[1 - s].set((m + row).saturating_sub(n), if n == row { 0 } else { col });
         }
     }
     /// Moves to the nearest hunk start after (or before) the patch cursor.

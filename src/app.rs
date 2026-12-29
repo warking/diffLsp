@@ -703,7 +703,7 @@ impl App {
                 }
                 Action::MatchBracket => navigation::match_bracket(doc, doc.col, &reader.brackets)?,
                 _ => {
-                    navigation::move_cursor(doc, action, reader.page.get());
+                    navigation::move_cursor(doc, action);
                 }
             }
         } else {
@@ -725,17 +725,11 @@ impl App {
             self.select_file(next);
             return;
         }
-        let page = if matches!(action, Action::HalfPageDown | Action::HalfPageUp) {
-            let (width, height) = crossterm::terminal::size().unwrap_or_default();
-            crate::ui::pane_rows(self, width, height)
-        } else {
-            12
-        };
         let r = &mut self.review;
         let s = r.side(self.focus);
         let diff = self.focus == Focus::Diff;
         let doc = if diff { &mut r.patch } else { &mut r.docs[s] };
-        if !navigation::move_cursor(doc, action, page) {
+        if !navigation::move_cursor(doc, action) {
             return;
         }
         if diff {

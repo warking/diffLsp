@@ -101,6 +101,8 @@ Commit pairs stay pinned to their object IDs. Worktree and staged tabs follow li
 
 ### Movement and search
 
+Long lines wrap automatically in both source panes, the unified diff, and lookup previews and readers. Up, down and page movements follow screen rows. Line numbers, `0` / `$`, selections, staging and comments still refer to whole file or diff lines.
+
 | Key | Action |
 |---|---|
 | `h` `j` `k` `l`, arrows | Move |
