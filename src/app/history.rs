@@ -71,14 +71,15 @@ impl App {
 
     /// Remembers the active tab's cursor as the origin of navigations from a preview.
     pub(super) fn leave_tab(&mut self) {
-        if let Some(position) = self.position() {
-            self.history.left = Some(position);
+        // Loading an already-open tab under the list cursor is still a preview.
+        if self.history.left.is_none() {
+            self.history.left = self.position();
         }
     }
 
-    /// Where a navigation starts: the active tab, else the tab left for a preview.
+    /// During list browsing the active tab may only be a preview.
     fn origin(&self) -> Option<Location> {
-        self.position().or_else(|| self.history.left.clone())
+        self.history.left.clone().or_else(|| self.position())
     }
 
     /// A left tab closed in `mode` may be gone: never start from it.
@@ -106,12 +107,12 @@ impl App {
     pub(super) fn recorded<T>(&mut self, go: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let origin = self.origin();
         let result = go(self)?;
+        self.history.left = None;
         if let Some(origin) = origin
             && self.position().as_ref() != Some(&origin)
         {
             push(&mut self.history.back, origin);
             self.history.forward.clear();
-            self.history.left = None;
         }
         Ok(result)
     }
@@ -192,13 +193,13 @@ impl App {
             && source.is_file()
             && self.comparison(&self.mode.clone(), &file).is_err()
         {
-            // A new worktree file can reach the server before the next scan.
-            // Only pay for another Git listing on the external fallback path.
-            let in_worktree = side == 1 && matches!(self.mode, Mode::Working | Mode::Base(_));
-            if in_worktree {
-                self.sync_files()?;
-            }
-            if !in_worktree || File::resolve(&self.files, path, Some(side))?.status == '=' {
+            // Either side may have changed since the last listing. Only the
+            // worktree can contain ignored files. Snapshot paths are temporary.
+            self.sync_files()?;
+            if side == 1
+                && matches!(self.mode, Mode::Working | Mode::Base(_))
+                && File::resolve(&self.files, path, Some(side))?.status == '='
+            {
                 return source.to_str().context("Non-UTF-8 source path");
             }
         }

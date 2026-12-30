@@ -480,6 +480,9 @@ fn losing_the_last_side_never_changes_the_next_file_on_repeat() -> Result<()> {
             assert_eq!(app.repo.run(&["show", ":b"])?, before);
         }
         app.key(Esc.into())?;
+        app.key(Enter.into())?;
+        assert_eq!((app.loaded_path(), app.focus), (Some("b"), Focus::New));
+        app.key(Esc.into())?;
         app.key(Char(' ').into())?;
         assert_ne!(app.repo.run(&["show", ":b"])?, before);
     }
@@ -751,6 +754,73 @@ fn returning_to_a_tab_through_the_list_is_recorded() -> Result<()> {
 }
 
 #[test]
+fn browsing_past_open_tabs_keeps_the_original_navigation_point() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for name in ["a", "b", "c", "d"] {
+        fs::write(repo.root.join(name), "one\n")?;
+    }
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    for i in 0..3 {
+        app.open_file(i)?;
+    }
+    app.traverse(false)?;
+    app.key(Esc.into())?;
+    for key in [Up, Down] {
+        app.key(key.into())?;
+        app.flush_load();
+    }
+    app.key(Enter.into())?;
+    assert_eq!(app.loaded_path(), Some("b"));
+    app.traverse(true)?;
+    assert_eq!(app.loaded_path(), Some("c"));
+    app.key(Esc.into())?;
+    app.key(Up.into())?;
+    app.flush_load();
+    app.open_path("d")?;
+    app.traverse(false)?;
+    assert_eq!(app.loaded_path(), Some("c"));
+    Ok(())
+}
+
+#[test]
+fn searching_or_matching_brackets_enters_the_previewed_tab_in_history() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(repo.root.join(name), "(pair)\nnext\n")?;
+    }
+    for search in [true, false] {
+        let mut app = App::new(
+            Repo::from_root(repo.root.clone()),
+            Mode::Working,
+            true,
+            Some(false),
+            Default::default(),
+        )?;
+        app.open_file(1)?;
+        app.open_file(0)?;
+        app.key(Esc.into())?;
+        app.key(Down.into())?;
+        if search {
+            app.key(KeyEvent::new(Char('f'), Mod::CONTROL))?;
+            app.paste("pair");
+            app.key(Enter.into())?;
+        } else {
+            app.key(Char('%').into())?;
+        }
+        app.key(Down.into())?;
+        app.open_path("c.txt")?;
+        app.traverse(false)?;
+        assert_eq!(
+            (app.loaded_path(), app.review.docs[1].row),
+            (Some("b.txt"), 1)
+        );
+        app.traverse(false)?;
+        assert_eq!(app.loaded_path(), Some("a.txt"));
+    }
+    Ok(())
+}
+
+#[test]
 fn back_from_a_preview_keeps_forward_history_after_reentering_the_tab() -> Result<()> {
     let (_dir, repo) = fixture()?;
     for name in ["a", "b", "c"] {
@@ -768,6 +838,29 @@ fn back_from_a_preview_keeps_forward_history_after_reentering_the_tab() -> Resul
     app.key(Enter.into())?;
     app.traverse(true)?;
     assert_eq!(app.loaded_path(), Some("b"));
+    Ok(())
+}
+
+#[test]
+fn snapshot_lookup_after_deletion_opens_the_repository_path() -> Result<()> {
+    for mode in [Mode::Working, Mode::Staged] {
+        let (_dir, repo) = fixture()?;
+        fs::write(repo.root.join("b.rs"), "fn b() {}\n")?;
+        commit(&repo)?;
+        let [previous, _] = crate::workspace::Workspace::pair(&repo, &mode);
+        let root = previous.prepare()?;
+        let mut app = App::new(repo, mode.clone(), true, Some(false), Default::default())?;
+        if mode == Mode::Working {
+            fs::remove_file(app.repo.root.join("b.rs"))?;
+        } else {
+            app.repo.run(&["rm", "--cached", "b.rs"])?;
+        }
+        app.open_location(0, &root, &root.join("b.rs"), 0, 3)?;
+        drop(previous);
+        app.refresh(mode, None)?;
+        assert_eq!((app.loaded_path(), app.focus), (Some("b.rs"), Focus::Old));
+        assert_eq!(app.review.docs[0].cursor_line(), "fn b() {}");
+    }
     Ok(())
 }
 

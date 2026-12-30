@@ -156,7 +156,14 @@ impl App {
             return false;
         };
         match result {
-            Ok(scan) => self.apply_scan(scan),
+            Ok(scan) => {
+                // A Space intended for a hunk must not stage a whole file if
+                // the watcher moved focus while the key was on its way.
+                let in_pane = self.focus != Focus::Files;
+                let changed = self.apply_scan(scan);
+                self.stage_blocked |= in_pane && self.focus == Focus::Files;
+                changed
+            }
             Err(error) => {
                 self.notice = format!("Worktree watch: {error:#}");
                 true
@@ -192,9 +199,12 @@ impl App {
             }
             return true;
         }
-        let current = self.files.get(self.index);
+        // A lookup may have relisted the sidebar without replacing its preview.
+        let current = self.current_file();
         let next = scan.files.get(index);
-        let same_path = current.zip(next).is_some_and(|(a, b)| a.path == b.path);
+        let same_entry = current
+            .zip(next)
+            .is_some_and(|(a, b)| super::tabs::same_entry(a, b));
         let reload = current != next
             || next.is_some_and(|f| {
                 watch.index != stamp(&watch.index_path)
@@ -228,7 +238,7 @@ impl App {
             .flatten();
         self.notice.clear();
         self.load();
-        if !same_path {
+        if !same_entry {
             // Never move a pending hunk action onto a different file.
             self.focus = Focus::Files;
         } else if self.focus != Focus::Files {
@@ -274,6 +284,32 @@ mod tests {
             thread::yield_now();
         }
         app.watch.as_mut().unwrap().pending = Some(job);
+        Ok(())
+    }
+
+    #[test]
+    fn losing_a_pane_during_a_scan_blocks_staging_the_next_file() -> Result<()> {
+        for pinned in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let repo = committed(dir.path(), &[("base", "one\n")])?;
+            for name in ["a", "b"] {
+                fs::write(dir.path().join(name), "new\n")?;
+            }
+            let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+            if pinned {
+                app.open_file(0)?;
+            }
+            app.focus = Focus::Diff;
+            fs::remove_file(dir.path().join("a"))?;
+            pending_scan(&mut app)?;
+            assert!(app.poll_worktree());
+            assert_eq!(app.focus, Focus::Files);
+            assert!(app.key(KeyCode::Char(' ').into()).is_err());
+            assert!(app.repo.files(&Mode::Staged)?.is_empty());
+            app.key(KeyCode::Esc.into())?;
+            app.key(KeyCode::Enter.into())?;
+            assert_eq!((app.loaded_path(), app.focus), (Some("b"), Focus::New));
+        }
         Ok(())
     }
 
@@ -390,6 +426,51 @@ mod tests {
             "base",
         ])?;
         Ok(repo)
+    }
+
+    #[test]
+    fn a_relisted_sidebar_cannot_hide_a_vanished_preview_from_the_watcher() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = committed(dir.path(), &[("a", "one\n")])?;
+        let path = dir.path().join("a");
+        fs::write(&path, "two\n")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        app.focus = Focus::Diff;
+        fs::write(&path, "one\n")?;
+        app.sync_files()?;
+        assert!(rescan(&mut app)?);
+        assert_eq!((app.loaded_path(), app.focus), (None, Focus::Files));
+        assert!(app.review.rows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_deleted_entry_does_not_inherit_its_replacements_diff_focus() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = committed(dir.path(), &[("a", "one\n")])?;
+        let mode = Mode::Base(repo.resolve("HEAD", "commit")?);
+        repo.run(&["rm", "--cached", "a"])?;
+        let mut app = App::new(repo, mode.clone(), true, Some(false), Default::default())?;
+        for watch in [true, false] {
+            let path = dir.path().join("a");
+            fs::write(&path, "new\n")?;
+            app.refresh(mode.clone(), None)?;
+            app.index = app.files.iter().position(|f| f.status == '?').unwrap();
+            app.load();
+            app.focus = Focus::Diff;
+            fs::remove_file(path)?;
+            if watch {
+                app.apply_scan(Scan {
+                    files: app.repo.files(&mode)?,
+                    branch: app.repo.head_name()?,
+                });
+            } else {
+                app.refresh(mode.clone(), None)?;
+            }
+            assert_eq!(app.current_file().unwrap().status, 'D');
+            assert_eq!(app.focus, Focus::Files);
+        }
+        Ok(())
     }
 
     #[test]

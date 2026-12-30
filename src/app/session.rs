@@ -345,7 +345,10 @@ impl App {
         // A preview has no saved tab state. Only keep focus on the same
         // file and pane, so a hunk command cannot move to the next file.
         if self.group.active.is_none()
-            && (self.loaded_path() != file.as_ref().map(|f| f.path.as_str())
+            && (!self
+                .current_file()
+                .zip(file.as_ref())
+                .is_some_and(|(a, b)| tabs::same_entry(a, b))
                 || match self.focus {
                     Focus::Old | Focus::New => !review.docs[review.side(self.focus)].present,
                     Focus::Diff => review.rows.is_empty(),

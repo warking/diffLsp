@@ -217,7 +217,7 @@ fn inside(path: &Path) -> bool {
 }
 
 /// Whether one server can read both files, going by their languages.
-pub fn same_server(a: &Path, b: &Path) -> bool {
+fn same_server(a: &Path, b: &Path) -> bool {
     matches!(
         (discovery::language(a), discovery::language(b)),
         (Ok(a), Ok(b)) if a.commands == b.commands
@@ -246,30 +246,34 @@ pub struct Client {
 }
 
 impl Client {
-    /// Starts a server for `path`, relative to the workspace. Files outside
-    /// it can only be opened in a running server (see `accepts`).
+    /// Starts a server for `document`. An ignored dependency may borrow the
+    /// project of a compatible repository file, never its document identity.
     pub fn start(
         workspace: Workspace,
-        path: &str,
+        document: &str,
+        near: Option<&Path>,
         text: Arc<str>,
         reaper: &Arc<Reaper>,
         config: &Lsp,
     ) -> Result<Self> {
         ensure!(config.enabled, "Language servers disabled");
-        let path = Path::new(path).to_path_buf();
+        let document = Path::new(document);
+        let path = if document.is_absolute() {
+            near.filter(|p| p.is_relative() && same_server(p, document))
+                .context("Open a repository file in this language first")?
+        } else {
+            document
+        }
+        .to_path_buf();
         let lang = discovery::language(&path)?;
         let servers = lang.commands;
-        ensure!(
-            !path.is_absolute(),
-            "Open a repository file in this language first"
-        );
         ensure!(inside(&path), "Expected a path inside the workspace");
         let custom = config.server.clone();
         let timeout = config.timeout;
         let checkout = workspace.checkout().to_path_buf();
         let id = workspace.id();
         let mut state = Mailbox::default();
-        state.switch(path.clone(), text);
+        state.switch(document.to_path_buf(), text);
         let mailbox = Arc::new(Mutex::new(state));
         let shared = Arc::clone(&mailbox);
         let (wake, events) = mpsc::sync_channel(16);
@@ -855,6 +859,35 @@ while True:
 
     #[test]
     #[cfg(unix)]
+    fn ignored_reader_opens_only_its_document_in_a_compatible_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let Some(lsp) = scripted(&root) else {
+            return;
+        };
+        let reaper = Arc::default();
+        let dependency = root.join("ignored/b.rs");
+        let start = |near: &Path| {
+            Client::start(
+                workspace(&root),
+                dependency.to_str().unwrap(),
+                Some(near),
+                "fn b() {}".into(),
+                &reaper,
+                &lsp,
+            )
+        };
+        assert!(start(&root.join("ignored/a.rs")).is_err());
+        assert!(start(Path::new("main.ts")).is_err());
+        let client = start(Path::new("main.rs")).unwrap();
+        client.highlight(1, 0, 3);
+        let wire = wire_until(&root, "textDocument/documentHighlight b.rs");
+        assert!(wire.iter().any(|line| line == "textDocument/didOpen b.rs"));
+        assert!(!wire.iter().any(|line| line.contains("main.rs")));
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn switched_server_queries_the_new_document_and_ignores_late_replies_about_the_old() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
@@ -862,8 +895,15 @@ while True:
             return;
         };
         let reaper = Arc::default();
-        let client =
-            Client::start(workspace(&root), "a.rs", "fn a() {}".into(), &reaper, &lsp).unwrap();
+        let client = Client::start(
+            workspace(&root),
+            "a.rs",
+            None,
+            "fn a() {}".into(),
+            &reaper,
+            &lsp,
+        )
+        .unwrap();
         client.highlight(1, 0, 3);
         wire_until(&root, "textDocument/documentHighlight a.rs");
         assert!(client.accepts(Path::new("b.rs")));
@@ -903,8 +943,15 @@ while True:
             return;
         };
         let reaper = Arc::default();
-        let client =
-            Client::start(workspace(&root), "c.rs", "fn c() {}".into(), &reaper, &lsp).unwrap();
+        let client = Client::start(
+            workspace(&root),
+            "c.rs",
+            None,
+            "fn c() {}".into(),
+            &reaper,
+            &lsp,
+        )
+        .unwrap();
         client.highlight(1, 0, 3);
         let Reply::Highlights(1, Ok(hits)) = receive(&client) else {
             panic!("no fallback highlights for c.rs")

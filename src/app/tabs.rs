@@ -88,16 +88,18 @@ impl Jump {
     }
 }
 
+/// A deletion and a new file may share a path but have distinct previews and tabs.
+pub(super) fn same_entry(a: &File, b: &File) -> bool {
+    a.valid_path
+        && b.valid_path
+        && a.path == b.path
+        && a.external_side() == b.external_side()
+        && (a.status == 'D') == (b.status == 'D')
+}
+
 impl Group {
-    /// The tab of `file`. A deletion and a new file may share a path; they
-    /// are different tabs.
     pub(super) fn find(&self, file: &File) -> Option<usize> {
-        self.tabs.iter().position(|t| {
-            file.valid_path
-                && t.file.path == file.path
-                && t.file.external_side() == file.external_side()
-                && (t.file.status == 'D') == (file.status == 'D')
-        })
+        self.tabs.iter().position(|t| same_entry(&t.file, file))
     }
 
     pub(super) fn recent(&self) -> Option<usize> {
@@ -250,14 +252,19 @@ impl App {
         self.restore_tab(i);
     }
 
-    /// Enter in the file list: back to the tab left with Esc while the list
-    /// still highlights what it did then, else open the highlighted file.
+    /// Enter can return to a tab only while it has a source to focus and
+    /// the list still highlights what it did when the user left the tab.
+    pub fn return_tab(&self) -> Option<usize> {
+        self.group.active.filter(|_| {
+            self.review.docs.iter().any(|d| d.present)
+                && (self.files.is_empty()
+                    || self.files.get(self.index).map(|f| &f.path) == self.list_mark.as_ref())
+        })
+    }
+
     pub(super) fn enter_from_files(&mut self) -> Result<()> {
-        let highlighted = self.files.get(self.index).map(|f| &f.path);
-        match self.group.active {
-            Some(i) if self.files.is_empty() || highlighted == self.list_mark.as_ref() => {
-                // Reaching an existing tab through the list is a navigation too.
-                self.commit_left();
+        match self.return_tab() {
+            Some(i) => {
                 self.restore_tab(i);
                 Ok(())
             }

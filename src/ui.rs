@@ -2123,7 +2123,7 @@ fn hints(a: &App, width: usize) -> String {
                 (Some(Action::Comments), "comments"),
                 (
                     None,
-                    if a.active_tab().is_some() {
+                    if a.return_tab().is_some() {
                         "Enter return"
                     } else {
                         "Enter open"

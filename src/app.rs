@@ -964,7 +964,12 @@ impl App {
         }
     }
     pub fn key(&mut self, event: KeyEvent) -> Result<bool> {
+        let from_list = self.focus == Focus::Files;
         let result = self.handle_key(event);
+        // Search and bracket jumps can enter a previewed tab just like Enter.
+        if from_list && self.focus != Focus::Files && self.active_tab().is_some() {
+            self.commit_left();
+        }
         if (self.modal.is_some() || self.confirming_quit)
             && let Some(watch) = &mut self.watch
         {
@@ -1089,7 +1094,10 @@ impl App {
         }
         match key {
             Esc => {
-                if self.comments.mark.take().is_none() && self.review.mark.take().is_none() {
+                if self.comments.mark.take().is_none()
+                    && self.review.mark.take().is_none()
+                    && self.focus != Focus::Files
+                {
                     self.save_tab();
                     self.focus = Focus::Files;
                     self.list_mark = self.files.get(self.index).map(|f| f.path.clone());
@@ -1221,9 +1229,6 @@ impl App {
                 self.show_diff = !self.show_diff;
             }
             Action::NextPane | Action::PrevPane => {
-                if self.focus == Focus::Files && self.active_tab().is_some() {
-                    self.commit_left();
-                }
                 self.save_tab();
                 self.comments.mark = None;
                 self.cycle(action == Action::NextPane);
@@ -1241,10 +1246,7 @@ impl App {
                     && self.review.docs.iter().any(|d| d.present)
                 {
                     match self.active_tab() {
-                        Some(i) => {
-                            self.commit_left();
-                            self.restore_tab(i);
-                        }
+                        Some(i) => self.restore_tab(i),
                         None => self.enter_from_files()?,
                     }
                 }

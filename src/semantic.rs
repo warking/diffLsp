@@ -2,7 +2,7 @@ use crate::{
     app::{Modal, Picker, SymbolOrder},
     config::lsp::Lsp,
     git::{File, Mode, Repo},
-    lsp::{Client, Location, Lookup, Range, Reaper, Reply, Summary, Symbol, same_server},
+    lsp::{Client, Location, Lookup, Range, Reaper, Reply, Summary, Symbol},
     navigation::{Hover, Peek, ReaderClient, Request},
     review::{Document, Focus, Review},
     workspace::Workspace,
@@ -216,7 +216,13 @@ impl Semantic {
     /// A parked client of side `s` that accepts `path`, now reading `text`,
     /// or a new one. An absolute path has no project of its own: its server is
     /// started for that of `near`, unless that is outside the workspace too.
-    fn acquire(&mut self, path: &str, near: &str, text: &Arc<str>, s: usize) -> Result<Client> {
+    fn acquire(
+        &mut self,
+        path: &str,
+        near: Option<&Path>,
+        text: &Arc<str>,
+        s: usize,
+    ) -> Result<Client> {
         let parked = &mut self.parked[s];
         parked.retain(|client| !client.failed());
         let file = Path::new(path);
@@ -226,25 +232,21 @@ impl Semantic {
             return Ok(client);
         }
         let workspace = &self.workspaces.as_ref().unwrap()[s];
-        let first = if file.is_absolute() { near } else { path };
-        let client = Client::start(
+        Client::start(
             workspace.clone(),
-            first,
+            path,
+            near,
             text.clone(),
             &self.reaper,
             &self.lsp,
-        )?;
-        if first != path {
-            client.open(file, text.clone());
-        }
-        Ok(client)
+        )
     }
     /// The client for `path` on side `s` (see `acquire`).
     fn client(&mut self, path: &str, doc: &Document, s: usize) -> Result<&Client> {
         ensure!(doc.present, "No source on this side");
         if self.clients[s].is_none() {
             let client = self
-                .acquire(path, path, &doc.text, s)
+                .acquire(path, None, &doc.text, s)
                 .map_err(|e| format!("{e:#}"));
             self.clients[s] = Some(client);
         }
@@ -327,14 +329,8 @@ impl Semantic {
             ReaderClient::Review
         } else if self.trust == Some(true) && self.workspaces.is_some() {
             // An ignored file (node_modules) is read by the loaded file's project.
-            let inside = peek.relative(&item.path);
-            let near =
-                if inside.is_relative() && loaded.is_relative() && same_server(loaded, inside) {
-                    loaded
-                } else {
-                    inside
-                };
-            match self.acquire(path, &near.to_string_lossy(), &doc.text, peek.side) {
+            let near = item.path.starts_with(&peek.root).then_some(loaded);
+            match self.acquire(path, near, &doc.text, peek.side) {
                 Ok(client) => ReaderClient::Dedicated(client),
                 Err(e) => {
                     *notice = lsp_notice(&e);
