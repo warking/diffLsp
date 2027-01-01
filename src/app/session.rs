@@ -83,6 +83,12 @@ const PARKED_REVIEWS: usize = 4;
 pub(super) struct Parked(VecDeque<(Mode, File, Review)>);
 
 impl Parked {
+    pub(super) fn clear_folds(&mut self) {
+        for (_, _, review) in &mut self.0 {
+            review.clear_folds();
+        }
+    }
+
     fn park(&mut self, mode: Mode, file: File, review: Review) {
         if self.0.len() == PARKED_REVIEWS {
             self.0.pop_front();

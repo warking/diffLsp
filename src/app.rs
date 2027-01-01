@@ -1227,6 +1227,9 @@ impl App {
                 self.preferences.fold_unchanged = enabled;
                 self.review
                     .set_folding(enabled, self.preferences.fold_context);
+                if !enabled {
+                    self.parked.clear_folds();
+                }
                 self.notice = if enabled {
                     format!(
                         "Folding on · {} toggle nearest region in source",

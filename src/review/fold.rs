@@ -42,11 +42,15 @@ impl Document {
 }
 
 impl Review {
+    pub fn clear_folds(&mut self) {
+        for doc in &mut self.docs {
+            doc.folds.clear();
+        }
+    }
+
     pub fn set_folding(&mut self, enabled: bool, context: usize) {
         if !enabled {
-            for doc in &mut self.docs {
-                doc.folds.clear();
-            }
+            self.clear_folds();
             return;
         }
         if self.changes.is_empty() || !self.docs[0].folds.is_empty() {

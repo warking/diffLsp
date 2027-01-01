@@ -20,6 +20,8 @@ struct Band {
 
 #[derive(Default, PartialEq)]
 struct Scene {
+    // A terminal resize clears placements even if the cropped band stays put.
+    screen: Rect,
     area: Rect,
     bands: Vec<Band>,
 }
@@ -201,6 +203,7 @@ impl Gutter {
         rows: [&[ScreenRow]; 2],
         covered: bool,
     ) {
+        self.frame.screen = f.area();
         self.frame.project(area, review, rows);
         if self.frame.bands.is_empty() {
             return;
@@ -215,7 +218,7 @@ impl Gutter {
     }
 
     // A single placement lives on the alternate screen. Only transmit when
-    // geometry changes, including a move or resize of the gutter itself.
+    // the screen or the visible connector geometry changes.
     pub fn present(&mut self, out: &mut impl Write) -> io::Result<()> {
         if self.frame.bands.is_empty() {
             if !self.shown.bands.is_empty() {
@@ -298,6 +301,7 @@ mod tests {
 
     fn insertion() -> Scene {
         Scene {
+            screen: Rect::new(0, 0, 80, 24),
             area: Rect::new(20, 3, WIDTH, 3),
             bands: vec![Band {
                 left: 0..0,
@@ -329,6 +333,42 @@ mod tests {
             );
             assert_eq!(blank, full, "a symmetric wedge must cover half the area");
         }
+    }
+
+    #[test]
+    fn resize_retransmits_an_identical_cropped_connector_once() -> io::Result<()> {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let review = Review::new(crate::git::Comparison {
+            old: Some("before\n".into()),
+            new: Some("after\n".into()),
+            patch: "@@ -1 +1 @@\n-before\n+after\n".into(),
+        });
+        let rows = review
+            .docs
+            .each_ref()
+            .map(|doc| doc.screen_rows(40, 10, 0).0);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
+        let mut gutter = Gutter::new(ConnectorRenderer::Kitty);
+        let mut draw = |width, height| -> io::Result<Vec<u8>> {
+            terminal.backend_mut().resize(width, height);
+            terminal.draw(|f| {
+                gutter.begin();
+                let area = Rect::new(48, 3, WIDTH, f.area().height - 4);
+                gutter.draw(f, area, &review, [&rows[0], &rows[1]], false);
+            })?;
+            let mut out = Vec::new();
+            gutter.present(&mut out)?;
+            Ok(out)
+        };
+        let image = draw(100, 30)?;
+        assert!(image.starts_with(b"\x1b7\x1b[4;49H\x1b_Ga=T,"));
+        assert_eq!(draw(100, 40)?, image);
+        assert!(draw(100, 40)?.is_empty());
+        assert_eq!(draw(101, 40)?, image);
+        assert!(draw(101, 40)?.is_empty());
+        gutter.begin();
+        gutter.present(&mut io::sink())
     }
 
     #[test]

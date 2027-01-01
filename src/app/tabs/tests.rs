@@ -398,6 +398,50 @@ fn list_preview_of_an_open_file_shows_its_tab_and_enter_returns_to_it() -> Resul
 }
 
 #[test]
+fn session_fold_reset_reaches_parked_tabs_and_keeps_their_cursors_visible() -> Result<()> {
+    let (_dir, repo) = fixture()?;
+    let old = (1..=20).map(|n| format!("line {n}\n")).collect::<String>();
+    fs::write(repo.root.join("a"), &old)?;
+    fs::write(repo.root.join("b"), "before\n")?;
+    commit(&repo)?;
+    fs::write(
+        repo.root.join("a"),
+        old.replace("line 1\n", "first\n")
+            .replace("line 20\n", "last\n"),
+    )?;
+    fs::write(repo.root.join("b"), "after\n")?;
+    let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+    app.open_file(0)?;
+    app.key(Char('z').into())?;
+    app.key(Char('Z').into())?;
+    app.open_file(1)?;
+    app.key(Char('{').into())?;
+    // Ordinary tab switches preserve the expanded region on lines 5–16.
+    for _ in 0..4 {
+        app.key(Down.into())?;
+    }
+    assert_eq!(app.review.docs[1].cursor_line(), "line 5");
+    let reset_from_other_tab = |app: &mut App| -> Result<()> {
+        for key in ['}', 'z', 'z', '{'] {
+            app.key(Char(key).into())?;
+        }
+        Ok(())
+    };
+    reset_from_other_tab(&mut app)?;
+    app.key(Down.into())?;
+    assert_eq!(app.review.docs[1].cursor_line(), "line 6");
+    app.key(Char('g').into())?;
+    reset_from_other_tab(&mut app)?;
+    for _ in 0..4 {
+        app.key(Down.into())?;
+    }
+    for doc in &app.review.docs {
+        assert_eq!(doc.cursor_line(), "line 17");
+    }
+    Ok(())
+}
+
+#[test]
 fn switching_tabs_keeps_unchanged_reviews_and_records_navigation() -> Result<()> {
     let (_dir, repo) = fixture()?;
     for name in ["a", "b"] {
