@@ -497,19 +497,13 @@ fn change_marks(f: &mut Frame, inner: Rect, review: &Review, side: usize) {
     }
 }
 
-fn minimap(
-    f: &mut Frame,
-    inner: Rect,
-    doc: &crate::review::Document,
-    hits: &[Range],
-    active: bool,
-    fill: Color,
-) {
+fn minimap(f: &mut Frame, inner: Rect, doc: &Document, hits: &[Range], active: bool) {
     if inner.height == 0 {
         return;
     }
     let y = track(inner, doc.len());
     let cursor = y(doc.row);
+    let mark = active_theme().symbol_highlight.mark;
     let mut overlap = false;
     let mut previous = None;
     for hit in hits {
@@ -521,20 +515,29 @@ fn minimap(
         if row == cursor {
             overlap = true;
         } else {
-            f.buffer_mut()[(inner.right(), row)]
-                .set_char('▌')
-                .set_fg(active_theme().symbol_highlight.mark);
+            let cell = &mut f.buffer_mut()[(inner.right(), row)];
+            // The symbol covers the left half. Keep the change on the right.
+            if cell.symbol() == "▐" {
+                cell.set_bg(cell.fg);
+            }
+            cell.set_char('▌').set_fg(mark);
         }
     }
     let cell = &mut f.buffer_mut()[(inner.right(), cursor)];
-    cell.set_char('◀').set_fg(if active {
-        palette().accent
+    // The arrow carries the position, leaving both colors free for markers.
+    if cell.symbol() == "▐" {
+        cell.set_bg(cell.fg)
+            .set_fg(if overlap { mark } else { palette().contrast });
+    } else if overlap {
+        cell.set_bg(mark).set_fg(palette().contrast);
     } else {
-        palette().dim
-    });
-    if overlap {
-        cell.set_bg(fill);
+        cell.set_fg(if active {
+            palette().accent
+        } else {
+            palette().dim
+        });
     }
+    cell.set_char('◀');
 }
 
 fn highlight_line(style: Style, line: CurrentLine, active: bool) -> Style {
@@ -803,14 +806,13 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) -> Vec<Sc
         change_marks(f, inner, review, s);
     }
     let occurrences = &a.semantic.highlights;
-    let fill = active_theme().symbol_highlight.background;
     if show_cursor {
         let hits = if active && !diff {
             occurrences.ranges(0)
         } else {
             &[]
         };
-        minimap(f, inner, doc, hits, active, fill);
+        minimap(f, inner, doc, hits, active);
     }
     let under_cursor = occurrences.side().and_then(|side| {
         let doc = &review.docs[side];
@@ -1083,14 +1085,7 @@ fn expanded_file(
         .bg(palette().bar),
         hints,
     );
-    minimap(
-        f,
-        body,
-        doc,
-        reader.highlights.ranges(0),
-        true,
-        active_theme().symbol_highlight.background,
-    );
+    minimap(f, body, doc, reader.highlights.ranges(0), true);
     let under_cursor = current_hit(reader.highlights.ranges(doc.row), doc);
     let viewport = Viewport::new(doc, body, Some(&reader.brackets), true, true);
     for (rows, row) in viewport.lines() {
@@ -2910,7 +2905,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_keeps_symbol_and_cursor_priority_over_compressed_changes() -> anyhow::Result<()> {
+    fn overview_combines_cursor_symbols_and_compressed_changes() -> anyhow::Result<()> {
         let review = Review::new(crate::git::Comparison {
             old: Some("a\nb\nc\nd\ne\nf\ng\nh\ni\n".into()),
             new: Some("A\nb\nC\nD\nE\nF\nG\nh\nI\n".into()),
@@ -2918,28 +2913,42 @@ mod tests {
                 "@@ -1,9 +1,9 @@\n-a\n+A\n b\n-c\n-d\n-e\n-f\n-g\n+C\n+D\n+E\n+F\n+G\n h\n-i\n+I\n"
                     .into(),
         });
-        let mut terminal = Terminal::new(TestBackend::new(4, 5))?;
-        let hit = Range {
-            start: (4, 0),
-            end: (4, 1),
+        let mut terminal = Terminal::new(TestBackend::new(8, 5))?;
+        let hit = |row| Range {
+            start: (row, 0),
+            end: (row, 1),
             write: false,
         };
         let frame = terminal.draw(|f| {
             for s in 0..2 {
                 let area = Rect::new(s as u16 * 2, 0, 1, 5);
                 change_marks(f, area, &review, s);
-                if s == 1 {
-                    minimap(f, area, &review.docs[s], &[hit], true, palette().active);
-                }
+                minimap(f, area, &review.docs[s], &[hit(4)], s == 1);
+            }
+            let symbol = Rect::new(4, 0, 1, 5);
+            let both = Rect::new(6, 0, 1, 5);
+            change_marks(f, both, &review, 1);
+            for area in [symbol, both] {
+                minimap(f, area, &review.docs[1], &[hit(0)], true);
             }
         })?;
         let cell = |x, y| &frame.buffer[(x, y)];
-        assert_eq!(cell(1, 0).fg, palette().removed);
+        assert_eq!(cell(1, 0).symbol(), "◀");
+        assert_eq!(cell(1, 0).bg, palette().removed);
         assert_eq!(cell(3, 0).symbol(), "◀");
+        assert_eq!(cell(3, 0).bg, palette().added);
         assert_eq!(cell(3, 2).symbol(), "▌");
+        assert_eq!(cell(3, 2).fg, active_theme().symbol_highlight.mark);
+        assert_eq!(cell(3, 2).bg, palette().added);
         for y in [1, 3, 4] {
             assert_eq!(cell(3, y).fg, palette().added);
         }
+
+        assert_eq!(cell(5, 0).symbol(), "◀");
+        assert_eq!(cell(5, 0).bg, active_theme().symbol_highlight.mark);
+        assert_eq!(cell(7, 0).symbol(), "◀");
+        assert_eq!(cell(7, 0).fg, active_theme().symbol_highlight.mark);
+        assert_eq!(cell(7, 0).bg, palette().added);
         Ok(())
     }
 

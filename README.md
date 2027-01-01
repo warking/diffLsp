@@ -7,7 +7,7 @@ Git and language servers run as external processes; diffLsp is a single native R
 ## Features
 
 - **Side-by-side review** — the repository-relative path wraps above both source panes. The previous, current and unified diff panes show the cursor position on their right borders. Resize the file list, either source pane or the unified diff, or hide the file list as needed. Intra-line highlighting uses stronger red and green backgrounds for changed text, even inside identifiers. Syntax highlighting and bracket pair guides help you follow changes.
-- **Change overview** — a five-column gutter connects changed regions across the two sources, following wrapped lines without adding blank rows. Red and green marks on each source's right border show where lines were removed or added throughout the file.
+- **Change overview** — a five-column gutter connects changed regions across the two sources, following wrapped lines without adding blank rows. Red and green marks on each source's right border show where lines were removed or added throughout the file. The cursor arrow keeps the color of an overlapping change or symbol behind it. When both overlap, the arrow takes the symbol color over the change color.
 - **Any comparison** — worktree vs. index, index vs. `HEAD`, two arbitrary revisions, a branch, a commit, or a stash.
 - **Staging** — stage or unstage whole files, hunks, or a marked range of diff lines, then commit.
 - **Code intelligence on both sides** — symbol highlighting, symbol picker, go to definition, peek definition with a hover summary (signature and docs), and all references. Each revision gets its own language server workspace, so historical code resolves against historical code.
