@@ -57,8 +57,8 @@ pub fn hides(grapheme: &str) -> bool {
     let plain = grapheme.starts_with(|c: char| c.is_ascii());
     grapheme.chars().any(|c| match c {
         '\u{200c}' | '\u{200d}' => plain || grapheme.chars().count() == 1,
-        // Tags spell region flags after an emoji.
-        '\u{e0000}'..='\u{e007f}' => plain || grapheme.starts_with(c),
+        // Tags spell region flags after a black flag and hide text elsewhere.
+        '\u{e0000}'..='\u{e007f}' => !grapheme.starts_with('🏴'),
         '\u{ad}' | '\u{34f}' | '\u{180e}' | '\u{200b}' | '\u{2060}'..='\u{2064}' | '\u{feff}' => {
             true
         }
@@ -314,10 +314,22 @@ mod tests {
         assert_eq!(sanitize_code("a\u{2066}b"), "a\u{FFFD}b");
         assert_eq!(wrap("a\u{202e}b", 9, usize::MAX), ["a\u{FFFD}b"]);
         assert_eq!(str_width("a\u{202e}b"), 3);
-        for hidden in ["\u{200b}", "\u{2060}", "a\u{200d}", "a\u{200c}", "\u{feff}"] {
+        for hidden in [
+            "\u{200b}",
+            "\u{2060}",
+            "a\u{200d}",
+            "a\u{200c}",
+            "\u{feff}",
+            "\u{e0041}",
+            "a\u{e0041}",
+            "é\u{e0041}",
+            "😀\u{e0041}",
+        ] {
             assert!(hides(hidden), "{hidden:?}");
         }
         // Emoji, accents and scripts that need joiners are ordinary text.
+        let flag = "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        assert!(!hides(flag));
         for text in [
             "👨\u{200d}👩\u{200d}👧",
             "❤\u{fe0f}",

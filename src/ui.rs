@@ -243,6 +243,8 @@ struct Paint<'a> {
     row: usize,
     current: Option<Range>,
     search: &'a str,
+    /// The line starts a file, where a byte-order mark belongs.
+    file_start: bool,
 }
 
 /// Bytes a cell's symbol may grow to by joining zero-width clusters.
@@ -267,7 +269,9 @@ fn code(
     let mut last = None;
     let mut orphan_caret = None;
     // A hidden char without a base cell marks the next glyph's.
-    let mut orphan_hidden = None;
+    let mut pending_hidden = false;
+    // The caret stays visible on a cell that hides a char.
+    let mut caret_on_last = false;
     let mut ranges = paint.ranges;
     if start.byte > 0 {
         let byte = start.byte - paint.prefix;
@@ -294,6 +298,10 @@ fn code(
     for (relative, g) in graphemes(&line[start.byte..end]) {
         let offset = start.byte + relative;
         if breaks.next_if(|r| r.start.byte == offset).is_some() {
+            if pending_hidden && x < right {
+                buf[(area.x + (x - scroll) as u16, area.y)].set_style(hidden_style());
+                pending_hidden = false;
+            }
             area.y += 1;
             x = 0;
             last = None;
@@ -307,7 +315,8 @@ fn code(
         let caret = cursor.is_some_and(|cursor| (first..chars).contains(&cursor));
         let w = width(g);
         // A byte-order mark may only start a file.
-        let hidden = text::hides(g) && !(g == "\u{feff}" && offset == paint.prefix);
+        let bom = paint.file_start && g == "\u{feff}" && offset == paint.prefix;
+        let hidden = text::hides(g) && !bom;
         if w == 0 {
             if let Some(pos) = last {
                 let cell: &mut ratatui::buffer::Cell = &mut buf[pos];
@@ -315,17 +324,18 @@ fn code(
                     let symbol = format!("{}{g}", cell.symbol());
                     cell.set_symbol(&symbol);
                 }
-                if hidden {
-                    cell.set_style(hidden_style());
-                }
                 if caret {
                     cell.set_style(caret_style());
+                    caret_on_last = true;
+                } else if hidden && !caret_on_last {
+                    cell.set_style(hidden_style());
                 }
-            } else if caret && (scroll..right).contains(&x) {
+            } else if (scroll..right).contains(&x) {
+                pending_hidden |= hidden;
                 // No base cell, e.g. a leading BOM. Paint after the next glyph.
-                orphan_caret = Some((area.x + (x - scroll) as u16, area.y));
-            } else if hidden && (scroll..right).contains(&x) {
-                orphan_hidden = Some((area.x + (x - scroll) as u16, area.y));
+                if caret {
+                    orphan_caret = Some((area.x + (x - scroll) as u16, area.y));
+                }
             }
             unit += units;
             continue;
@@ -334,6 +344,8 @@ fn code(
             break;
         }
         last = None;
+        caret_on_last = caret;
+        let hidden = hidden | std::mem::take(&mut pending_hidden);
         let tab = g == "\t";
         if (x >= scroll && x + w <= right) || (tab && x + w > scroll) {
             // Later layers win: syntax, changed spans, semantic ranges, search, caret.
@@ -420,8 +432,8 @@ fn code(
         x += w;
         unit += units;
     }
-    if let Some(pos) = orphan_hidden {
-        buf[pos].set_style(hidden_style());
+    if pending_hidden && x < right {
+        buf[(area.x + (x - scroll) as u16, area.y)].set_style(hidden_style());
     }
     if let Some(pos) = orphan_caret {
         buf[pos].set_style(caret_style());
@@ -687,6 +699,7 @@ fn row_paint(
     }
     if let Some((side, row)) = review.source_row(focus, n) {
         paint.prefix = usize::from(diff);
+        paint.file_start = row == 0;
         paint.tokens = review.syntax[side].tokens(row);
         if let Some(patch) = patch
             && !marked
@@ -1159,6 +1172,7 @@ fn expanded_file(
             tokens: reader.syntax.tokens(n),
             ranges: reader.highlights.ranges(n),
             row: n,
+            file_start: n == 0,
             current: under_cursor,
             ..Paint::default()
         };
@@ -1418,6 +1432,7 @@ fn peek(
             .set_style(rect, Style::new().fg(palette().text).bg(bg));
         let paint = Paint {
             tokens: p.syntax.tokens(n),
+            file_start: n == 0,
             ..Paint::default()
         };
         viewport.draw_line(f, rect, rows, target, true, paint);
@@ -2737,9 +2752,63 @@ mod tests {
             assert_eq!(cells[x].1, warning, "{line:?}");
             assert_ne!(cells[x + 1].1, warning, "{line:?}");
         }
-        for line in ["\u{feff}a", "e\u{301}x", "👨\u{200d}👩\u{200d}👧"] {
+        for line in ["e\u{301}x", "👨\u{200d}👩\u{200d}👧"] {
             assert_ne!(render(line, None)[0].1, warning, "{line:?}");
         }
+        // Every one is marked, also with several on a line.
+        let cells = render("\u{200b}a\u{200b}\u{202e}\u{200b}b", None);
+        assert_eq!([0, 1, 2].map(|x| cells[x].1), [warning; 3]);
+        let cells = render("\u{200b}ab\u{202e}\u{200b}c", None);
+        assert_eq!(
+            [0, 1, 2, 3].map(|x| cells[x].1 == warning),
+            [true, false, true, true]
+        );
+        // The caret wins the cell they share.
+        let caret = caret_style().bg;
+        for (line, cursor) in [
+            ("a\u{200b}b", 0),
+            ("a\u{200b}b", 1),
+            ("\u{200b}a", 0),
+            ("\u{200b}a", 1),
+        ] {
+            assert_eq!(render(line, Some(cursor))[0].1, caret, "{line:?} {cursor}");
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_marked_except_at_the_start_of_a_file() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        std::fs::write(dir.path().join("f"), "\u{feff}first\nnext\n\u{feff}third\n")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), Default::default())?;
+        app.focus = Focus::Files;
+        let mut terminal = Terminal::new(TestBackend::new(120, 30))?;
+        let frame = terminal.draw(|f| draw(f, &app))?;
+        let marked = |word: &str| {
+            let rows: Vec<_> = frame
+                .buffer
+                .content
+                .chunks(120)
+                .filter(|row| {
+                    row.iter()
+                        .map(|c| c.symbol())
+                        .collect::<String>()
+                        .contains(word)
+                })
+                .collect();
+            assert!(rows.len() > 1, "{word}: both the source and the diff");
+            let marks = |row: &[ratatui::buffer::Cell]| {
+                row.iter()
+                    .filter(|c| Some(c.bg) == hidden_style().bg)
+                    .count()
+            };
+            rows.iter().map(|row| marks(row)).collect::<Vec<_>>()
+        };
+        assert_eq!(marked("first"), [0, 0]);
+        // In the diff, the sign before it carries the mark.
+        assert_eq!(marked("third"), [1, 1]);
+        Ok(())
     }
 
     #[test]
