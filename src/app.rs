@@ -1009,7 +1009,7 @@ impl App {
                 if let Some(modal) = self.modal.take() {
                     self.drop_modal(modal);
                 }
-                self.modal = Some(Modal::Comments(Panel::List(0)));
+                self.open_comments(false);
             }
             return Ok(false);
         }
@@ -1110,6 +1110,7 @@ impl App {
             Enter if self.focus == Focus::Diff => {
                 self.focus_source()?;
             }
+            Enter => self.open_comments(true),
             _ => {
                 if let Some(action) = action {
                     self.run(action)?;
@@ -1144,11 +1145,15 @@ impl App {
                     .occurrence(&mut self.review, self.focus, forward)?
                     .notice();
             }
-            Action::Comments => self.modal = Some(Modal::Comments(Panel::List(0))),
+            Action::Comments => self.open_comments(false),
+            Action::NextComment | Action::PrevComment => {
+                self.step_comment(action == Action::NextComment)?
+            }
             Action::Comment => {
                 let location = self.comment_location()?;
                 self.modal = Some(Modal::Comments(Panel::Edit {
                     index: None,
+                    local: false,
                     input: Input::default(),
                     location,
                 }));
@@ -2056,11 +2061,121 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_comments_keep_their_origin_and_source_position() -> Result<()> {
+        let (dir, mut app) = commit_app()?;
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\nthree\n")?;
+        app.refresh(Mode::Working, None)?;
+        for key in [Enter, Char('v'), Down, Char('a')] {
+            app.key(key.into())?;
+        }
+        app.paste("range");
+        app.key(Enter.into())?;
+        app.key(Char('a').into())?;
+        app.paste("single");
+        app.key(Enter.into())?;
+        app.key(Enter.into())?;
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Comments(Panel::Here { index: 1, .. }))
+        ));
+        for key in [Up, Char('e'), Esc, Down, Char('e')] {
+            app.key(key.into())?;
+        }
+        app.paste(" edited");
+        app.key(Enter.into())?;
+        assert_eq!(app.comments.items[1].text, "single edited");
+        for key in [Char('x'), Esc, Char('x'), Char('y')] {
+            app.key(key.into())?;
+        }
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Comments(Panel::Here { index: 0, .. }))
+        ));
+        assert_eq!(app.comments.items[0].text, "range");
+        app.key(Esc.into())?;
+        assert_eq!(app.review.docs[1].row, 1);
+        app.key(Down.into())?;
+        app.key(Enter.into())?;
+        assert!(app.modal.is_none());
+        for key in [Up, Up, Enter, Char('x'), Char('y')] {
+            app.key(key.into())?;
+        }
+        assert!(app.modal.is_none() && !app.comments.dirty && app.comments.items.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copying_one_note_preserves_other_uncopied_feedback() -> Result<()> {
+        use crate::clipboard::Clipboard;
+        let (dir, mut app) = commit_app()?;
+        app.key(Enter.into())?;
+        for note in ["first", "second"] {
+            app.key(Char('a').into())?;
+            app.paste(note);
+            app.key(Enter.into())?;
+        }
+        app.key(Enter.into())?;
+        app.comments.clipboard = Clipboard::Command(vec!["false".into()]);
+        assert!(app.key(Char('y').into()).is_err());
+        assert!(app.comments.dirty);
+        let output = dir.path().join("copied");
+        app.comments.clipboard =
+            Clipboard::Command(vec!["tee".into(), output.display().to_string()]);
+        app.key(Char('y').into())?;
+        let text = std::fs::read_to_string(&output)?;
+        assert!(
+            text.contains("second")
+                && !text.contains("first")
+                && text.contains("a.txt:1")
+                && text.contains("    one"),
+            "{text}"
+        );
+        assert!(app.comments.dirty);
+        app.key(Char('C').into())?;
+        assert!(matches!(app.modal, Some(Modal::Comments(Panel::List(1)))));
+        app.key(Char('y').into())?;
+        let text = std::fs::read_to_string(output)?;
+        assert!(text.contains("first") && text.contains("second") && !app.comments.dirty);
+        Ok(())
+    }
+
+    #[test]
+    fn comment_jumps_wrap_in_file_order_and_visit_duplicate_locations() -> Result<()> {
+        let (dir, mut app) = commit_app()?;
+        std::fs::write(dir.path().join("b.txt"), "two\n")?;
+        app.refresh(Mode::Working, None)?;
+        for (path, note) in [("b.txt", "last"), ("a.txt", "one"), ("a.txt", "two")] {
+            app.open_path(path)?;
+            app.key(Char('a').into())?;
+            app.paste(note);
+            app.key(Enter.into())?;
+        }
+        for (key, path, index) in [
+            (']', "b.txt", 0),
+            ('j', "a.txt", 1),
+            (']', "a.txt", 2),
+            ('[', "a.txt", 1),
+            ('k', "b.txt", 0),
+        ] {
+            app.key(KeyEvent::new(Char(key), Mod::ALT))?;
+            assert_eq!(app.loaded_path(), Some(path));
+            app.key(Char('C').into())?;
+            assert!(matches!(app.modal, Some(Modal::Comments(Panel::List(i))) if i == index));
+            app.key(Esc.into())?;
+        }
+        app.key(KeyEvent::new(Char('o'), Mod::CONTROL))?;
+        assert_eq!(app.loaded_path(), Some("a.txt"));
+        Ok(())
+    }
+
+    #[test]
     fn unsaved_drafts_take_a_second_press_to_discard() -> Result<()> {
         let (_dir, mut app) = commit_app()?;
         let editor = |text: &str| {
             Some(Modal::Comments(Panel::Edit {
                 index: None,
+                local: false,
                 input: Input::new(text.into()),
                 location: "a.txt:1".into(),
             }))
@@ -2108,6 +2223,7 @@ mod tests {
         assert_eq!(app.comments.items.len(), 1);
         app.modal = Some(Modal::Comments(Panel::Edit {
             index: Some(0),
+            local: false,
             input: Input::new("saved".into()),
             location: "a.txt:1".into(),
         }));
@@ -2376,8 +2492,18 @@ mod tests {
         app.key(Enter.into())?;
         assert_eq!(app.review.docs[1].row, 19);
         assert_eq!(screen(&app)?.matches("line 20").count(), 2);
+        app.key(Char('a').into())?;
+        app.paste("inside fold");
+        app.key(Enter.into())?;
         app.key(Char('Z').into())?;
         assert_eq!(screen(&app)?.matches("21 unchanged").count(), 2);
+        app.key(KeyEvent::new(Char(']'), Mod::ALT))?;
+        if app.review.docs[1].row == 10 {
+            app.key(KeyEvent::new(Char(']'), Mod::ALT))?;
+        }
+        assert_eq!(app.review.docs[1].row, 19);
+        assert_eq!(screen(&app)?.matches("line 20").count(), 2);
+        app.key(Char('Z').into())?;
         app.key(Char('z').into())?;
         assert!(!screen(&app)?.contains("unchanged"));
         app.key(Char('z').into())?;

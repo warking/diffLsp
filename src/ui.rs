@@ -111,12 +111,15 @@ fn selected(on: bool) -> Style {
     }
 }
 fn files(f: &mut Frame, a: &App, area: Rect) {
-    let inner = panel(
-        f,
-        area,
-        &format!("Files · {}", a.files.len()),
-        a.focus == Focus::Files,
-    );
+    let mut title = format!("Files · {}", a.files.len());
+    let count = a.comments.items.iter().filter(|n| n.mode == a.mode).count();
+    if count > 0 {
+        let badge = format!(" · ✎ {count}");
+        if text::str_width(&title) + text::str_width(&badge) + 2 <= area.width as usize {
+            title.push_str(&badge);
+        }
+    }
+    let inner = panel(f, area, &title, a.focus == Focus::Files);
     // Git lists untracked files after all tracked changes; a heading row separates them.
     let heading = a.files.iter().position(|f| f.status == '?');
     let rows = a.files.len() + usize::from(heading.is_some());
@@ -136,9 +139,21 @@ fn files(f: &mut Frame, a: &App, area: Rect) {
         let file = &a.files[i];
         let color = status_color(file.status);
         let opened = a.tabs().iter().any(|t| t.file.path == file.path);
-        // Reserve 3 cells for the open-tab marker, status letter and space.
+        let count = a
+            .comments
+            .items
+            .iter()
+            .filter(|n| n.on_file(&a.mode, file))
+            .count();
+        let badge = (count > 0).then(|| format!(" ✎{count}"));
+        let badge_width = badge
+            .as_deref()
+            .map_or(0, text::str_width)
+            .min(row.width as usize);
+        // Leave the open-tab marker, status and filename visible beside the count.
         let clean = text::sanitize(&file.path);
-        let path = clip_left(&clean, (row.width as usize).saturating_sub(3)).into_owned();
+        let path =
+            clip_left(&clean, (row.width as usize).saturating_sub(3 + badge_width)).into_owned();
         let line = Line::from(vec![
             if opened {
                 "●".fg(palette().accent)
@@ -154,6 +169,17 @@ fn files(f: &mut Frame, a: &App, area: Rect) {
             a.current_file() == Some(file)
         };
         f.render_widget(Paragraph::new(line).style(selected(selected_file)), row);
+        if let Some(badge) = badge {
+            f.render_widget(
+                badge.fg(palette().warning),
+                Rect::new(
+                    row.right() - badge_width as u16,
+                    row.y,
+                    badge_width as u16,
+                    1,
+                ),
+            );
+        }
     }
     scrollbar(
         f,
@@ -830,23 +856,6 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) -> Vec<Sc
         let (first, last) = a.comment_range();
         first..=last
     });
-    if let Some(file) = a.current_file() {
-        // As comments name it: a rename's Previous side has the old path.
-        let path = if diff { &file.path } else { file.side_path(s) };
-        for note in &a.comments.items {
-            if note.side != focus || note.mode != a.mode || note.file != path {
-                continue;
-            }
-            for (rows, rect) in viewport.lines() {
-                let first = rows[0];
-                if note.end >= first.line && note.start < first.line + first.hidden.max(1) {
-                    f.buffer_mut()[(inner.x - 1, rect.y)]
-                        .set_char('●')
-                        .set_fg(palette().added);
-                }
-            }
-        }
-    }
     for (rows, rect) in viewport.lines() {
         let n = rows[0].line;
         let hidden = rows[0].hidden;
@@ -891,6 +900,11 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) -> Vec<Sc
             active,
             row_paint(a, focus, n, patch, selected, under_cursor),
         );
+    }
+    if !a.comments.items.is_empty()
+        && let Some(file) = a.current_file()
+    {
+        feedback::annotate(f, a, &viewport, file, focus);
     }
     viewport.rows
 }
@@ -2210,6 +2224,20 @@ fn hints(a: &App, width: usize) -> String {
             ],
             width,
         )
+    } else if a.modal.is_none()
+        && let Some(i) = a.comment_here()
+    {
+        let key = if a.focus == Focus::Diff {
+            a.keys.label(Action::Comments)
+        } else {
+            "Enter"
+        };
+        let prefix = format!(" {key} read · ");
+        let available = width.saturating_sub(text::str_width(&prefix));
+        format!(
+            "{prefix}{}",
+            feedback::preview(&a.comments.items[i], a.comments_here().count(), available)
+        )
     } else if a.focus == Focus::Files {
         fit_hint_bar(
             &a.keys,
@@ -3354,6 +3382,145 @@ mod tests {
         );
         app.resize_pane(Action::ResetPanes, width, height);
         assert_eq!(sizes(&app), start);
+        Ok(())
+    }
+
+    #[test]
+    fn comment_previews_use_only_free_cells_and_keep_saved_excerpts() -> anyhow::Result<()> {
+        use crossterm::event::KeyCode::{Char, Down, Enter, Esc, PageDown, PageUp};
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().into());
+        repo.run(&["init", "-q"])?;
+        let path = dir.path().join("wide.txt");
+        std::fs::write(&path, "first\n中中中中中中中中中中中中中中中中end\nlast\n")?;
+        let mut app = App::new(repo, Mode::Working, false, Some(false), Default::default())?;
+        for key in [Enter, Char('v'), Down, Char('a')] {
+            app.key(key.into())?;
+        }
+        let mut terminal = Terminal::new(TestBackend::new(110, 24))?;
+        let editor = screen(&terminal.draw(|f| draw(f, &app))?);
+        assert!(
+            editor.contains("1 │ first") && editor.contains("2 │ 中"),
+            "{editor}"
+        );
+        app.paste("check 中\nline two\nline three\nline four\nline five\nline six\nlast note line");
+        app.key(Enter.into())?;
+        let pane_screen = |width| -> anyhow::Result<String> {
+            let mut term = Terminal::new(TestBackend::new(width, 8))?;
+            Ok(screen(&term.draw(|f| {
+                pane(f, &app, f.area(), Focus::New, "Current");
+            })?))
+        };
+        let wide = pane_screen(37)?;
+        assert!(
+            // The test buffer includes the trailing cell of the two-cell glyph.
+            wide.contains("end  ✎ check 中 …") && wide.matches('✎').count() == 1,
+            "{wide}"
+        );
+        let narrow = pane_screen(43)?;
+        assert!(narrow.contains("end") && !narrow.contains('✎'), "{narrow}");
+        assert!(hints(&app, 42).contains("Enter read · ✎ check 中…"));
+        let sidebar = screen(&terminal.draw(|f| files(f, &app, f.area()))?);
+        assert!(
+            sidebar
+                .lines()
+                .any(|row| row.contains("wide.txt") && row.contains("✎1")),
+            "{sidebar}"
+        );
+        app.key(Enter.into())?;
+        let mut tiny = Terminal::new(TestBackend::new(42, 11))?;
+        let first = screen(&tiny.draw(|f| draw(f, &app))?);
+        assert!(
+            first.contains("1/1") && first.contains("line two"),
+            "{first}"
+        );
+        for _ in 0..4 {
+            app.key(PageDown.into())?;
+            tiny.draw(|f| draw(f, &app))?;
+        }
+        assert!(screen(&tiny.draw(|f| draw(f, &app))?).contains("last note line"));
+        app.key(PageUp.into())?;
+        assert!(!screen(&tiny.draw(|f| draw(f, &app))?).contains("last note line"));
+        app.key(Esc.into())?;
+        std::fs::write(&path, "changed\nnew\n")?;
+        app.key(Char('r').into())?;
+        app.key(Char('C').into())?;
+        assert!(screen(&terminal.draw(|f| draw(f, &app))?).contains("Uncopied"));
+        app.key(Char('e').into())?;
+        let saved = screen(&terminal.draw(|f| draw(f, &app))?);
+        assert!(
+            saved.contains("1 │ first") && saved.contains("2 │ 中"),
+            "{saved}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_and_footer_previews_follow_the_selected_comment() -> anyhow::Result<()> {
+        use crossterm::event::KeyCode::{Char, Enter, Esc, Up};
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().into());
+        repo.run(&["init", "-q"])?;
+        std::fs::write(dir.path().join("code"), "example\n")?;
+        let mut app = App::new(repo, Mode::Working, false, Some(false), Default::default())?;
+        app.key(Enter.into())?;
+        for note in ["first", "second"] {
+            app.key(Char('a').into())?;
+            app.paste(note);
+            app.key(Enter.into())?;
+        }
+        let mut terminal = Terminal::new(TestBackend::new(100, 18))?;
+        for note in ["second", "first"] {
+            app.key(Enter.into())?;
+            if note == "first" {
+                app.key(Up.into())?;
+            }
+            app.key(Esc.into())?;
+            let frame = screen(&terminal.draw(|f| draw(f, &app))?);
+            assert!(frame.contains(&format!("example  ✎2 {note}")), "{frame}");
+            assert!(
+                frame.contains(&format!("Enter read · ✎2 {note}")),
+                "{frame}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn diff_editor_quotes_both_sides_and_enter_still_opens_source() -> anyhow::Result<()> {
+        use crossterm::event::KeyCode::{Char, Enter};
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().into());
+        repo.run(&["init", "-q"])?;
+        let path = dir.path().join("patch.txt");
+        std::fs::write(&path, "old\n")?;
+        repo.run(&["add", "patch.txt"])?;
+        std::fs::write(&path, "new\n")?;
+        let config =
+            crate::config::Config::parse("[keys]\nnext_comment = 'J'\nprev_comment = 'K'")?;
+        let mut app = App::new(repo, Mode::Working, true, Some(false), config)?;
+        app.key(Enter.into())?;
+        app.focus = Focus::Diff;
+        let row = app.review.rows.iter().position(|r| r.change).unwrap();
+        app.review.goto_patch(row, 0);
+        for key in [Char('v'), Char('j'), Char('a')] {
+            app.key(key.into())?;
+        }
+        let mut terminal = Terminal::new(TestBackend::new(100, 22))?;
+        let editor = screen(&terminal.draw(|f| draw(f, &app))?);
+        assert!(
+            editor.contains("1 │ -old") && editor.contains("1 │ +new"),
+            "{editor}"
+        );
+        app.paste("patch note");
+        app.key(Enter.into())?;
+        for jump in ['J', 'K'] {
+            app.key(Enter.into())?;
+            assert!(app.modal.is_none() && matches!(app.focus, Focus::Old | Focus::New));
+            app.key(Char(jump).into())?;
+            assert_eq!(app.focus, Focus::Diff);
+            assert_eq!(app.review.patch.row, row);
+        }
         Ok(())
     }
 

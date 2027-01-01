@@ -415,6 +415,8 @@ actions! {
     Select "select" Normal ["v"];
     Comment "comment" Normal ["a"];
     Comments "comments" Normal ["C"];
+    NextComment "next_comment" Normal ["alt+j", "alt+]"];
+    PrevComment "prev_comment" Normal ["alt+k", "alt+["];
     CommentEdit "comment_edit" Comments ["e"];
     CommentDelete "comment_delete" Comments ["x", "delete"];
     CommentCopy "comment_copy" Comments ["y"];

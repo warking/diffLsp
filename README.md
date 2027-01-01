@@ -177,9 +177,15 @@ Staging a hunk of a previewed file opens it in a tab. If a Git clean filter chan
 | `v` in a source pane | Start a line selection; move to extend |
 | `a` | Comment on the selection or current line |
 | `Ctrl+N` | Newline in a comment; `Enter` saves |
-| `C` | Open the comments list |
+| `Enter` in a source pane | Read comments covering this line |
+| `C` | Open all comments, focused on this line or file when possible |
+| `Alt+j` / `Alt+k` | Jump to the next / previous comment across files and comparisons |
 
-Commented lines get a green `●` in the gutter. The comments list shows each comment under the code it refers to: `Enter` jumps to the code, `e` edits, `x` deletes, `y` copies everything to the clipboard.
+The file list shows comment counts for the current comparison. Commented lines get a green `●` in the gutter. A short preview appears after the last line of a range when space permits. The footer shows the comment at the cursor even in narrow panes. The editor quotes the selection, or the original saved code when editing a comment.
+
+In the source popup, use `j` / `k` to browse overlapping comments, `PageDown` / `PageUp` to scroll longer notes, `y` to copy just this comment and `Esc` to return to the code. In the full list, `Enter` jumps to the code and `y` copies all comments. Both views support `e` to edit and `x` to delete.
+
+Comment jumps wrap in comparison, path and line order and reveal folded lines. `Alt+]` / `Alt+[` also work in terminals that report those keys separately. Some terminals interpret `Alt+[` as the start of an escape sequence and consume the next key.
 
 The copied Markdown lists each comment with its file, line range, revision and quoted code, ready to paste into a coding agent. Comments live only for the session and are never written to the repository. Quitting with uncopied comments or an unsaved comment or commit message asks for confirmation. Press `Esc` at that prompt to return to your draft or lookup. While editing a draft, finish or cancel the edit before opening the comments list.
 
@@ -303,7 +309,7 @@ A key is a character (`"G"` and `"g"` differ) or a named key (`tab`, `space`, `b
 | Open files | `open_file` `open_tabs` `close_tab` `next_tab` `prev_tab` `history_back` `history_forward` |
 | Open files picker | `tab_here` `tab_close` `tab_close_others` `tab_close_group` |
 | Code intelligence | `symbols` `next_occurrence` `prev_occurrence` `goto_definition` `peek_definition` `references` `open_location` |
-| Staging and comments | `stage` `select` `comment` `comments` |
+| Staging and comments | `stage` `select` `comment` `comments` `next_comment` `prev_comment` |
 | Comments list | `comment_edit` `comment_delete` `comment_copy` |
 | Comment editor | `comment_newline` |
 | Popup size | `popup_wider` `popup_narrower` `popup_taller` `popup_shorter` |

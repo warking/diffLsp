@@ -35,4 +35,6 @@ timeout_ms = 30000
 # half_page_down = []
 # popup_wider = "alt+right"
 # comment_newline = "ctrl+n"
+# next_comment = ["alt+j", "alt+]"]
+# prev_comment = ["alt+k", "alt+["]
 # picker_next_tab = "tab"

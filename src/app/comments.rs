@@ -8,6 +8,8 @@ pub struct Comments {
     pub mark: Option<usize>,
     pub dirty: bool,
     pub clipboard: Clipboard,
+    // Disambiguates several notes at the same source position.
+    pub(super) current: Option<usize>,
 }
 
 pub struct Comment {
@@ -25,13 +27,39 @@ pub struct Comment {
 
 pub enum Panel {
     List(usize),
-    Delete(usize),
+    Here {
+        index: usize,
+        scroll: std::cell::Cell<usize>,
+        // The renderer knows the visible page and the commented line's screen rows.
+        page: std::cell::Cell<usize>,
+        anchor: std::cell::Cell<ratatui::layout::Rect>,
+    },
+    Delete {
+        index: usize,
+        local: bool,
+    },
     Edit {
         index: Option<usize>,
+        local: bool,
         input: Input,
         /// Where the comment applies, computed when the editor opens.
         location: String,
     },
+}
+
+impl Panel {
+    fn browse(index: usize, local: bool) -> Self {
+        if local {
+            Self::Here {
+                index,
+                scroll: Default::default(),
+                page: Default::default(),
+                anchor: Default::default(),
+            }
+        } else {
+            Self::List(index)
+        }
+    }
 }
 
 fn lines(start: usize, end: usize) -> String {
@@ -43,17 +71,31 @@ fn lines(start: usize, end: usize) -> String {
 }
 
 impl Comment {
+    pub fn on_file(&self, mode: &Mode, file: &File) -> bool {
+        self.mode == *mode
+            && file.valid_path
+            && match self.side {
+                Focus::Old => !matches!(file.status, 'A' | '?') && self.file == file.old_path,
+                Focus::New => file.status != 'D' && self.file == file.path,
+                _ => self.file == file.path,
+            }
+    }
+
+    pub fn covers(&self, row: usize) -> bool {
+        (self.start..=self.end).contains(&row)
+    }
+
     pub fn comparison(&self) -> String {
         self.mode.label()
     }
 }
 
 impl Comments {
-    fn feedback(&self) -> String {
+    fn feedback(items: &[Comment]) -> String {
         let mut out = String::from(
             "Please address these code review comments. Check the current code against the quoted excerpts before editing.\n",
         );
-        for (i, n) in self.items.iter().enumerate() {
+        for (i, n) in items.iter().enumerate() {
             writeln!(
                 out,
                 "\n## {}. {} ({})\n\n{}\n",
@@ -70,21 +112,112 @@ impl Comments {
         out
     }
     /// Returns the route the text took, for the notice.
-    fn copy(&mut self) -> Result<String> {
-        let route = self.clipboard.copy(&self.feedback())?;
-        self.dirty = false;
+    fn copy(&mut self, single: Option<usize>) -> Result<String> {
+        let items = single.map_or(self.items.as_slice(), |i| &self.items[i..=i]);
+        let route = self.clipboard.copy(&Self::feedback(items))?;
+        if items.len() == self.items.len() {
+            self.dirty = false;
+        }
         Ok(route)
     }
 }
 
 impl App {
-    pub fn comment_hints(&self) -> String {
+    pub fn comments_here(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        let file = self.current_file();
+        let row = self.comment_row();
+        self.comments
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, note)| {
+                (note.side == self.focus
+                    && note.covers(row)
+                    && file.is_some_and(|f| note.on_file(&self.mode, f)))
+                .then_some(i)
+            })
+    }
+
+    fn comment_row(&self) -> usize {
+        match self.focus {
+            Focus::Files => 0,
+            Focus::Diff => self.review.patch.row,
+            focus => self.review.docs[self.review.side(focus)].row,
+        }
+    }
+
+    pub fn comment_here(&self) -> Option<usize> {
+        self.comments_here()
+            .min_by_key(|&i| Some(i) != self.comments.current)
+    }
+
+    pub(super) fn open_comments(&mut self, local: bool) {
+        let index = self.comment_here();
+        if local && index.is_none() {
+            self.notice = format!(
+                "No comments here · {} add comment",
+                self.keys.label(Action::Comment)
+            );
+            return;
+        }
+        let i = index
+            .or_else(|| {
+                let file = self.current_file()?;
+                self.comments
+                    .items
+                    .iter()
+                    .position(|n| n.on_file(&self.mode, file))
+            })
+            .unwrap_or(0);
+        self.modal = Some(Modal::Comments(Panel::browse(i, local)));
+    }
+
+    pub(super) fn step_comment(&mut self, forward: bool) -> Result<()> {
+        let items = &self.comments.items;
+        ensure!(!items.is_empty(), "No comments yet");
+        // Keep export order intact. Index breaks ties for multiple comments on one line.
+        let side = |focus| match focus {
+            Focus::Files => 0,
+            Focus::Old => 1,
+            Focus::New => 2,
+            Focus::Diff => 3,
+        };
+        let key = |i: usize| {
+            let n = &items[i];
+            (&n.mode, n.file.as_str(), n.start, side(n.side), i)
+        };
+        let path = self.current_file().map_or("", |f| {
+            if self.focus == Focus::Old {
+                &f.old_path
+            } else {
+                &f.path
+            }
+        });
+        let here = self
+            .comment_here()
+            .filter(|&i| items[i].start == self.comment_row());
+        let from =
+            here.map(key)
+                .unwrap_or((&self.mode, path, self.comment_row(), side(self.focus), 0));
+        let indices = 0..items.len();
+        let i = if forward {
+            indices.min_by_key(|&i| (key(i) <= from, key(i)))
+        } else {
+            indices.max_by_key(|&i| (key(i) < from, key(i)))
+        }
+        .unwrap();
+        self.jump_comment(i)
+    }
+
+    pub fn comment_hints(&self, local: bool) -> String {
         let mut hints = self.keys.list_hint(true);
-        hints.push_str("Enter jump  ");
+        if !local {
+            hints.push_str("Enter jump  ");
+        }
         for (action, text) in [
             (Action::CommentEdit, "edit"),
             (Action::CommentDelete, "delete"),
-            (Action::CommentCopy, "copy all"),
+            (Action::CommentCopy, if local { "copy" } else { "copy all" }),
         ] {
             if let Some(key) = self.keys.labels(action).first() {
                 write!(hints, "{key} {text}  ").unwrap();
@@ -173,11 +306,7 @@ impl App {
                 code.push('\n');
             }
             code.push_str(doc.line(row));
-            numbers.push(if self.focus == Focus::Diff {
-                r.rows.get(row).and_then(|r| r.lines[1].or(r.lines[0]))
-            } else {
-                Some(row)
-            });
+            numbers.push(r.source_row(self.focus, row).map(|(_, n)| n));
         }
         self.comments.items.push(Comment {
             mode: self.mode.clone(),
@@ -200,6 +329,7 @@ impl App {
             numbers,
             text,
         });
+        self.comments.current = Some(self.comments.items.len() - 1);
         self.clear_marks();
         self.notice = format!(
             "Comment saved · {} review comments",
@@ -207,7 +337,9 @@ impl App {
         );
     }
     fn jump_comment(&mut self, i: usize) -> Result<()> {
-        self.recorded(|app| app.show_comment(i))
+        self.recorded(|app| app.show_comment(i))?;
+        self.comments.current = Some(i);
+        Ok(())
     }
     fn show_comment(&mut self, i: usize) -> Result<()> {
         let n = &self.comments.items[i];
@@ -266,59 +398,103 @@ impl App {
         let count = self.comments.items.len();
         let normal = self.keys.action(config::Context::Normal, event);
         let next = match panel {
-            Panel::Delete(i) => {
-                if key == Char('y') {
+            Panel::Delete { index: i, local } => {
+                if key != Char('y') {
+                    Panel::browse(i, local)
+                } else {
                     self.comments.items.remove(i);
                     self.comments.dirty = count > 1;
-                }
-                Panel::List(i.min(self.comments.items.len().saturating_sub(1)))
-            }
-            // List actions win over the normal-mode keys used for browsing and closing.
-            Panel::List(i) => match (
-                key,
-                self.keys.action(config::Context::Comments, event),
-                normal,
-            ) {
-                (_, Some(_), _) if count == 0 => Panel::List(0),
-                (_, Some(Action::CommentDelete), _) => Panel::Delete(i),
-                (_, Some(Action::CommentEdit), _) => {
-                    let n = &self.comments.items[i];
-                    Panel::Edit {
-                        index: Some(i),
-                        input: Input::new(n.text.clone()),
-                        location: n.location.clone(),
+                    self.comments.current = None;
+                    if local {
+                        let Some(next) = self.comments_here().min_by_key(|&j| j.abs_diff(i)) else {
+                            return Ok(());
+                        };
+                        Panel::browse(next, true)
+                    } else {
+                        Panel::List(i.min(self.comments.items.len().saturating_sub(1)))
                     }
                 }
-                (_, Some(Action::CommentCopy), _) => {
-                    self.modal = Some(Modal::Comments(Panel::List(i)));
-                    let route = self.comments.copy()?;
-                    self.notice = format!("Copied {count} review comments for agent via {route}");
-                    return Ok(());
+            }
+            Panel::List(i) | Panel::Here { index: i, .. } => {
+                let local = matches!(panel, Panel::Here { .. });
+                let action = self.keys.action(config::Context::Comments, event);
+                match (key, action, normal) {
+                    (_, Some(_), _) if count == 0 => Panel::List(0),
+                    (_, Some(Action::CommentDelete), _) => Panel::Delete { index: i, local },
+                    (_, Some(Action::CommentEdit), _) => {
+                        let n = &self.comments.items[i];
+                        Panel::Edit {
+                            index: Some(i),
+                            local,
+                            input: Input::new(n.text.clone()),
+                            location: n.location.clone(),
+                        }
+                    }
+                    (_, Some(Action::CommentCopy), _) => {
+                        self.modal = Some(Modal::Comments(panel));
+                        let route = self.comments.copy(local.then_some(i))?;
+                        self.notice = if local {
+                            format!("Copied comment via {route}")
+                        } else {
+                            format!("Copied {count} review comments for agent via {route}")
+                        };
+                        return Ok(());
+                    }
+                    (Esc, ..) | (_, _, Some(Action::Quit)) => return Ok(()),
+                    (_, _, Some(Action::Comments)) if local => Panel::List(i),
+                    (_, _, Some(Action::Comments)) => return Ok(()),
+                    (_, _, Some(step @ (Action::Up | Action::Down))) => {
+                        let down = step == Action::Down;
+                        let next = if local {
+                            if down {
+                                self.comments_here().find(|&j| j > i)
+                            } else {
+                                self.comments_here().rev().find(|&j| j < i)
+                            }
+                            .unwrap_or(i)
+                        } else if down {
+                            (i + 1).min(count.saturating_sub(1))
+                        } else {
+                            i.saturating_sub(1)
+                        };
+                        if local {
+                            self.comments.current = Some(next);
+                        }
+                        Panel::browse(next, local)
+                    }
+                    (Enter, ..) if !local && count > 0 => {
+                        self.modal = Some(Modal::Comments(panel));
+                        self.jump_comment(i)?;
+                        return Ok(());
+                    }
+                    _ => {
+                        if let Panel::Here { scroll, page, .. } = &panel
+                            && let Some(action) = normal
+                        {
+                            scroll.set(scroll.get().saturating_add_signed(Self::list_step(
+                                action,
+                                page.get().max(1) as isize,
+                            )));
+                        }
+                        panel
+                    }
                 }
-                (Esc, ..) | (_, _, Some(Action::Comments | Action::Quit)) => return Ok(()),
-                (_, _, Some(Action::Up)) => Panel::List(i.saturating_sub(1)),
-                (_, _, Some(Action::Down)) => Panel::List((i + 1).min(count.saturating_sub(1))),
-                (Enter, ..) if count > 0 => {
-                    self.modal = Some(Modal::Comments(Panel::List(i)));
-                    self.jump_comment(i)?;
-                    return Ok(());
-                }
-                _ => Panel::List(i),
-            },
+            }
             Panel::Edit {
                 index,
+                local,
                 mut input,
                 location,
             } => {
                 match key {
                     Esc => {
-                        self.modal = index.map(|i| Modal::Comments(Panel::List(i)));
+                        self.modal = index.map(|i| Modal::Comments(Panel::browse(i, local)));
                         return Ok(());
                     }
                     Enter if !input.text.trim().is_empty() => {
                         if let Some(i) = index {
                             self.comments.items[i].text = input.text;
-                            self.modal = Some(Modal::Comments(Panel::List(i)));
+                            self.modal = Some(Modal::Comments(Panel::browse(i, local)));
                         } else {
                             self.save_comment(input.text, location);
                         }
@@ -337,6 +513,7 @@ impl App {
                 }
                 Panel::Edit {
                     index,
+                    local,
                     input,
                     location,
                 }

@@ -150,19 +150,27 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (&[Bound(Action::CommentNewline)], "Insert newline"),
             (&[Fixed("Enter")], "Save comment"),
             (&[Bound(Action::Comments)], "All session comments"),
+            (&[Fixed("Enter")], "Read at source line"),
+            (&[Bound(Action::NextComment)], "Next comment"),
+            (&[Bound(Action::PrevComment)], "Previous comment"),
         ],
     ),
     (
-        "In the comments list",
+        "Reading comments",
         &[
             (
                 &[CommentList(Action::Up), CommentList(Action::Down)],
                 "Browse comments",
             ),
-            (&[Fixed("Enter")], "Jump to source"),
+            (&[Fixed("Enter")], "Jump from list to source"),
+            (
+                &[Bound(Action::PageUp), Bound(Action::PageDown)],
+                "Scroll source note",
+            ),
             (&[Bound(Action::CommentEdit)], "Edit comment"),
             (&[Bound(Action::CommentDelete)], "Delete comment"),
-            (&[Bound(Action::CommentCopy)], "Copy all for agent"),
+            (&[Bound(Action::CommentCopy)], "Copy all in list"),
+            (&[Bound(Action::CommentCopy)], "Copy one in source popup"),
         ],
     ),
     (
