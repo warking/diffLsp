@@ -135,9 +135,20 @@ impl PopupSize {
 }
 
 #[derive(Clone, Copy)]
+pub enum ConnectorRenderer {
+    Auto,
+    Cells,
+    Kitty,
+}
+
+#[derive(Clone, Copy)]
 pub struct View {
     pub show_files: bool,
     pub show_diff: bool,
+    pub show_connectors: bool,
+    pub connector_renderer: ConnectorRenderer,
+    pub fold_unchanged: bool,
+    pub fold_context: usize,
     pub files_width: Option<u16>,
     pub diff_height: Option<u16>,
     pub split: u16,
@@ -152,6 +163,10 @@ impl Default for View {
         Self {
             show_files: true,
             show_diff: true,
+            show_connectors: true,
+            connector_renderer: ConnectorRenderer::Auto,
+            fold_unchanged: false,
+            fold_context: 3,
             files_width: None,
             diff_height: None,
             split: 50,
@@ -181,6 +196,17 @@ impl View {
             match key.as_str() {
                 "show_files" => self.show_files = boolean()?,
                 "show_diff" => self.show_diff = boolean()?,
+                "show_connectors" => self.show_connectors = boolean()?,
+                "fold_unchanged" => self.fold_unchanged = boolean()?,
+                "fold_context" => self.fold_context = number(1, u16::MAX)?.into(),
+                "connector_renderer" => {
+                    self.connector_renderer = match value.as_str() {
+                        Some("auto") => ConnectorRenderer::Auto,
+                        Some("cells") => ConnectorRenderer::Cells,
+                        Some("kitty") => ConnectorRenderer::Kitty,
+                        _ => bail!("view.connector_renderer must be auto, cells or kitty"),
+                    }
+                }
                 "files_width" => self.files_width = Some(number(crate::ui::FILES_MIN, u16::MAX)?),
                 "diff_height" => self.diff_height = Some(number(crate::ui::DIFF_MIN, u16::MAX)?),
                 "split" => self.split = number(15, 85)?,
@@ -351,6 +377,8 @@ actions! {
     NextPane "next_pane" Normal ["tab"];
     PrevPane "prev_pane" Normal ["shift+tab"];
     ToggleDiff "toggle_diff" Normal ["D"];
+    ToggleFolds "toggle_folds" Normal ["z"];
+    ToggleFold "toggle_fold" Normal ["Z"];
     ToggleFiles "toggle_files" Normal ["cmd+b"];
     GrowPane "grow_pane" Normal ["ctrl+cmd+=", "ctrl+cmd++"];
     ShrinkPane "shrink_pane" Normal ["ctrl+cmd+-"];
@@ -1038,6 +1066,10 @@ mod tests {
         assert!(conflict.contains('x'), "{conflict}");
         // Separate contexts may share a key.
         Config::parse("[keys]\nsymbols = \"x\"\ncomment_delete = \"x\"\n").unwrap();
+        assert!(error("[view]\nshow_connectors = 1").contains("view.show_connectors"));
+        assert!(error("[view]\nfold_context = 0").contains("view.fold_context"));
+        assert!(error("[view]\nfold_unchanged = 'yes'").contains("view.fold_unchanged"));
+        assert!(error("[view]\nconnector_renderer = 'other'").contains("view.connector_renderer"));
         assert!(error("[keys]\nfly = \"f\"\n").contains("fly"));
         assert!(error("[colors]\n").contains("colors"));
         assert!(error("keys = 1\n").contains("keys"));

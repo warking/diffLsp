@@ -101,9 +101,11 @@ fn handle_event(event: Event, app: &mut app::App, dirty: &mut bool) -> bool {
 
 fn run(terminal: &mut term::Terminal, app: &mut app::App) -> Result<()> {
     let mut dirty = true;
+    let mut gutter = ui::Gutter::new(app.preferences.connector_renderer);
     loop {
         if app.tick() || dirty {
-            terminal.draw(|f| ui::draw(f, app))?;
+            terminal.draw(|f| ui::render(f, app, &mut gutter))?;
+            gutter.present(&mut std::io::stdout().lock())?;
             dirty = false;
         }
         if event::poll(app.poll_timeout())? && handle_event(event::read()?, app, &mut dirty) {

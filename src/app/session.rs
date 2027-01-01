@@ -285,6 +285,10 @@ impl App {
             self.search.clear();
             review.mark = None;
         }
+        review.set_folding(
+            self.preferences.fold_unchanged,
+            self.preferences.fold_context,
+        );
         let shown = mem::replace(&mut self.review, review);
         if let Some(previous) = self.loaded.take()
             && shown.docs.iter().any(|d| d.present)

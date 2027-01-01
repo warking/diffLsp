@@ -222,6 +222,7 @@ impl App {
             doc.set(row, col);
         }
         r.patch.set(state.cursors[2].0, state.cursors[2].1);
+        r.reveal_cursors();
         if state.content != content(r) {
             // Hunks may have moved: realign the diff and the other side with the
             // source cursor of the focused (or preferred) side.

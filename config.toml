@@ -6,6 +6,10 @@ theme = "cursor-dark-modern"
 [view]
 show_files = true
 show_diff = true
+show_connectors = true     # link changed regions between source panes when space permits
+connector_renderer = "auto" # auto, kitty (pixel graphics), or cells (text only)
+fold_unchanged = false     # z toggles folding, Z toggles the nearest region
+fold_context = 3           # unchanged lines to keep beside each edit, minimum 1
 split = 50                 # previous source pane, percent (15–85)
 # files_width = 28         # columns, minimum 16; omit for automatic sizing
 # diff_height = 10         # rows, minimum 4; omit for automatic sizing

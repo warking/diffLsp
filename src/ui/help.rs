@@ -75,6 +75,8 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (&[Bound(Action::NextPane)], "Next pane"),
             (&[Bound(Action::PrevPane)], "Previous pane"),
             (&[Bound(Action::ToggleDiff)], "Toggle unified diff"),
+            (&[Bound(Action::ToggleFolds)], "Fold unchanged lines"),
+            (&[Bound(Action::ToggleFold)], "Toggle nearest fold"),
             (&[Bound(Action::ToggleFiles)], "Show / hide file list"),
             (
                 &[Bound(Action::GrowPane), Bound(Action::ShrinkPane)],

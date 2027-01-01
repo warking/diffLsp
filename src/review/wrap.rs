@@ -14,6 +14,8 @@ pub struct Offset {
 #[derive(Clone, Copy)]
 pub struct ScreenRow {
     pub line: usize,
+    /// Number of source lines represented by a fold marker, zero on real text.
+    pub hidden: usize,
     pub start: Offset,
     pub end: Offset,
 }
@@ -141,8 +143,9 @@ impl Document {
         columns: usize,
         col: usize,
         above: usize,
+        hidden: usize,
     ) -> impl Iterator<Item = ScreenRow> + '_ {
-        let text = self.line(line);
+        let text = if hidden == 0 { self.line(line) } else { "" };
         let columns = columns.max(1);
         let (mut number, mut end) = (0, Offset::default());
         let mut plain = false;
@@ -207,7 +210,12 @@ impl Document {
                 }
             }
             done = end.byte == text.len();
-            Some(ScreenRow { line, start, end })
+            Some(ScreenRow {
+                line,
+                hidden,
+                start,
+                end,
+            })
         })
     }
     /// A popup only needs to know whether the content will fill its bounds.
@@ -216,7 +224,7 @@ impl Document {
             return limit;
         }
         (0..self.len())
-            .flat_map(|n| self.split(n, columns, 0, 0))
+            .flat_map(|n| self.split(n, columns, 0, 0, 0))
             .take(limit)
             .count()
     }
@@ -235,7 +243,7 @@ impl Document {
         let above = above.min(height - 1);
         let mut rows = VecDeque::with_capacity(height);
         let line = self.cursor_line();
-        let mut current = self.split(self.row, columns, self.col, height - 1);
+        let mut current = self.split(self.row, columns, self.col, height - 1, 0);
         for row in current.by_ref() {
             if rows.len() == height {
                 rows.pop_front();
@@ -246,7 +254,9 @@ impl Document {
             }
         }
         let mut cursor = rows.len() - 1;
-        let next = (self.row + 1..self.len()).flat_map(|n| self.split(n, columns, 0, 0));
+        let next = self
+            .neighbors(true)
+            .flat_map(|(n, hidden)| self.split(n, columns, 0, 0, hidden));
         for row in current.chain(next).take(height - 1) {
             if rows.len() == height {
                 if cursor <= above {
@@ -260,12 +270,12 @@ impl Document {
         // Only walk earlier lines if they can contribute visible rows. Keep
         // just the tail of a long previous line, even for minified files.
         let mut tail = VecDeque::new();
-        for n in (0..self.row).rev() {
+        for (n, hidden) in self.neighbors(false) {
             let needed = above.saturating_sub(cursor).max(height - rows.len());
             if needed == 0 {
                 break;
             }
-            for row in self.split(n, columns, usize::MAX, needed - 1) {
+            for row in self.split(n, columns, usize::MAX, needed - 1, hidden) {
                 if tail.len() == needed {
                     tail.pop_front();
                 }
@@ -290,15 +300,30 @@ impl Document {
             isize::MIN | isize::MAX => 0,
             _ => step.unsigned_abs(),
         };
-        let above = if step < 0 { distance } else { 0 };
-        let (rows, cursor) = self.screen_rows(columns, distance + 1, above);
+        // Look one row past a potential marker. It occupies screen space but
+        // cannot be a cursor destination or a target for source actions.
+        let reach = distance + usize::from(distance > 0 && !self.folds.is_empty());
+        let above = if step < 0 { reach } else { 0 };
+        let (rows, cursor) = self.screen_rows(columns, reach + 1, above);
         let target = match step {
-            isize::MIN => self.split(0, columns, 0, 0).next().unwrap(),
+            isize::MIN => self.split(0, columns, 0, 0, 0).next().unwrap(),
             isize::MAX => self
-                .split(self.len() - 1, columns, usize::MAX, 0)
+                .split(self.len() - 1, columns, usize::MAX, 0, 0)
                 .last()
                 .unwrap(),
-            _ => rows[cursor.saturating_add_signed(step).min(rows.len() - 1)],
+            _ => {
+                let mut i = cursor.saturating_add_signed(step).min(rows.len() - 1);
+                if rows[i].hidden > 0 {
+                    i = if i == 0 {
+                        1
+                    } else if i + 1 == rows.len() {
+                        i - 1
+                    } else {
+                        i.saturating_add_signed(step.signum())
+                    };
+                }
+                rows[i]
+            }
         };
         let x = match self.preferred_cell {
             Some((width, x)) if width == columns => x,

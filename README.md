@@ -7,6 +7,7 @@ Git and language servers run as external processes; diffLsp is a single native R
 ## Features
 
 - **Side-by-side review** — the repository-relative path wraps above both source panes. The previous, current and unified diff panes show the cursor position on their right borders. Resize the file list, either source pane or the unified diff, or hide the file list as needed. Intra-line highlighting uses stronger red and green backgrounds for changed text, even inside identifiers. Syntax highlighting and bracket pair guides help you follow changes.
+- **Change overview** — a five-column gutter connects changed regions across the two sources, following wrapped lines without adding blank rows. Red and green marks on each source's right border show where lines were removed or added throughout the file.
 - **Any comparison** — worktree vs. index, index vs. `HEAD`, two arbitrary revisions, a branch, a commit, or a stash.
 - **Staging** — stage or unstage whole files, hunks, or a marked range of diff lines, then commit.
 - **Code intelligence on both sides** — symbol highlighting, symbol picker, go to definition, peek definition with a hover summary (signature and docs), and all references. Each revision gets its own language server workspace, so historical code resolves against historical code.
@@ -82,6 +83,8 @@ These are the defaults; see [Configuration](#configuration) to change them. `Esc
 | `Ctrl+O` or `Alt+←` / `Alt+→` | Jump back / forward outside popups (`Alt+B` / `Alt+F` also work) |
 | `Tab` / `Shift+Tab` | Next / previous pane |
 | `D` | Toggle the unified diff |
+| `z` | Toggle unchanged-line folding across the session |
+| `Z` | In a source pane, open or close the nearest unchanged region on both sides |
 | `Cmd+B` | Show / hide the file list |
 | `Ctrl+Cmd+=` / `Ctrl+Cmd+-` | Grow / shrink the focused pane: the file list or a source pane wider, the unified diff taller |
 | `Ctrl+Cmd+0` | Reset the focused pane to its configured size (equal sources by default) |
@@ -118,6 +121,16 @@ Long lines wrap automatically in both source panes, the unified diff, and lookup
 | `Ctrl+G` | Go to line |
 
 Vertical movement keeps your screen column across short or empty lines. Moving sideways or jumping to a new position sets a new column.
+
+Press `z` to collapse long stretches of unchanged code. Each source keeps three lines of context beside each edit by default. A folded row shows the count and the original line range on that side. Gaps shorter than three lines after keeping context stay visible, as do files without edits. The unified diff stays intact.
+
+Movement skips folded rows. Search, line jumps, `g` / `G` and code lookups reveal their destinations in both panes. Turning folding on keeps the cursor's region open. Use `Z` to close it or expand a nearby region. A selection across a fold includes the hidden lines. Comments inside a fold mark its border.
+
+Within a replacement, diffLsp matches similar lines in order, ignoring spacing when choosing pairs. An extra line before or between edits gets its own insertion or deletion marker. Moving over it holds the other pane at that gap. The paired lines share intra-line highlighting, including in the unified diff. Ambiguous or very large edits use positional pairing. Staging always follows the original Git patch.
+
+The center gutter tapers to the insertion or deletion point for a one-sided change. Replacements connect red on Previous to green on Current. Set `show_connectors = false` under `[view]` to reclaim the gutter space. The border marks stay visible, with the cursor and highlighted symbol occurrences taking priority.
+
+With `connector_renderer = "auto"`, direct Kitty, Ghostty and Rex sessions use antialiased pixel curves. Other terminals, including tmux, screen and Zellij, use shaded text cells. Set `connector_renderer = "cells"` to force text or `"kitty"` to request graphics in another terminal that supports the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/). Pixel rendering requires RGB theme colors for `background`, `removed_text` and `inserted_text`. Popups temporarily switch to text so they can cover the gutter.
 
 ### Code intelligence
 
@@ -202,6 +215,10 @@ clipboard = "auto"                  # auto, native, osc52 or ["cmd", "arg"]; see
 [view]
 show_files = true
 show_diff = true                     # --no-diff always hides it at startup
+show_connectors = true               # hide automatically below 24 columns per source pane
+connector_renderer = "auto"          # auto, kitty or cells
+fold_unchanged = false               # start with unchanged regions folded when true
+fold_context = 3                     # lines beside each edit, minimum 1
 split = 50                           # previous pane %, 15–85
 # files_width = 28                   # columns, minimum 16
 # diff_height = 10                   # rows, minimum 4
@@ -280,7 +297,7 @@ A key is a character (`"G"` and `"g"` differ) or a named key (`tab`, `space`, `b
 | Group | Actions |
 |---|---|
 | Views | `worktree` `worktree_base` `staged` `branches` `commits` `stashes` `find_file` `refresh` `commit` `help` `quit` |
-| Panes | `next_pane` `prev_pane` `toggle_diff` `toggle_files` `grow_pane` `shrink_pane` `reset_panes` |
+| Panes | `next_pane` `prev_pane` `toggle_diff` `toggle_folds` `toggle_fold` `toggle_files` `grow_pane` `shrink_pane` `reset_panes` |
 | Movement | `down` `up` `left` `right` `half_page_down` `half_page_up` `page_down` `page_up` `next_word` `prev_word` `first_line` `last_line` `line_start` `line_end` `match_bracket` `next_hunk` `prev_hunk` |
 | Search | `search` `search_next` `search_prev` `goto_line` |
 | Open files | `open_file` `open_tabs` `close_tab` `next_tab` `prev_tab` `history_back` `history_forward` |

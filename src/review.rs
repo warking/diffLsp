@@ -1,3 +1,5 @@
+mod align;
+mod fold;
 mod wrap;
 use crate::git::Comparison;
 use similar::{DiffTag, TextDiff};
@@ -30,6 +32,7 @@ pub struct Document {
     pub text: Arc<str>,
     pub present: bool,
     starts: Vec<usize>,
+    folds: Vec<fold::Fold>,
     /// Text columns and rows in the most recently drawn pane.
     pub view: std::cell::Cell<(usize, usize)>,
     long_lines: std::cell::RefCell<std::collections::HashMap<usize, wrap::LongLine>>,
@@ -50,6 +53,7 @@ impl Document {
             text,
             present,
             starts,
+            folds: Vec::new(),
             view: std::cell::Cell::new((usize::MAX, 12)),
             long_lines: Default::default(),
             row: 0,
@@ -94,6 +98,16 @@ impl Document {
         let is_word = crate::text::is_ident;
         let mut row = self.row;
         while row < self.len() {
+            if let Some(lines) = self.hidden(row) {
+                if forward {
+                    row = lines.end;
+                } else if let Some(before) = lines.start.checked_sub(1) {
+                    row = before;
+                } else {
+                    break;
+                }
+                continue;
+            }
             let mut prev = false;
             let mut found = None;
             for (idx, c) in self.line(row).chars().enumerate() {
@@ -147,7 +161,8 @@ pub struct Review {
     pub patch: Document,
     pub rows: Vec<Row>,
     pub hunks: Vec<usize>,
-    // Pair adjacent removed and added runs in order without inventing patch rows.
+    /// Paired or one-sided runs in source order. An empty range is a gap between lines.
+    pub changes: Vec<[Range<usize>; 2]>,
     pairs: Vec<LinePair>,
     // Sparse per-side anchors allow navigation through unchanged regions outside hunks.
     anchors: [Vec<(usize, usize)>; 2],
@@ -218,10 +233,10 @@ pub(crate) fn header(line: &str) -> Option<[[usize; 2]; 2]> {
     let mut parts = line.strip_prefix("@@ -")?.split_whitespace();
     let range = |s: &str| -> Option<[usize; 2]> {
         let (start, count) = s.split_once(',').unwrap_or((s, "1"));
-        Some([
-            start.parse::<usize>().ok()?.saturating_sub(1),
-            count.parse().ok()?,
-        ])
+        let count = count.parse().ok()?;
+        // A zero-length range names the line *before* the gap.
+        let start = start.parse::<usize>().ok()?;
+        Some([start.saturating_sub(usize::from(count != 0)), count])
     };
     let [old, new] = [
         range(parts.next()?)?,
@@ -269,7 +284,11 @@ impl Review {
         let mut left = [0; 2];
         let mut hunk = None;
         let mut first_change = false;
-        for (i, line) in r.patch.text.lines().enumerate() {
+        let mut edit = None;
+        let mut matcher = align::Matcher::default();
+        for i in 0..r.patch.len() {
+            let line = r.patch.line(i);
+            let before = next;
             if let Some([at, count]) = header(line) {
                 r.gaps.push(next);
                 // A typechange is a deletion and a creation, each in a section
@@ -296,9 +315,12 @@ impl Review {
             };
             if hunk.is_some() && body {
                 row.change = !line.starts_with(' ');
-                if row.change && first_change {
-                    *r.hunks.last_mut().unwrap() = i;
-                    first_change = false;
+                if row.change && edit.is_none() {
+                    edit = Some((i, next));
+                    if first_change {
+                        *r.hunks.last_mut().unwrap() = i;
+                        first_change = false;
+                    }
                 }
                 for (s, n) in next.iter_mut().enumerate() {
                     if !line.starts_with(['+', '-'][s]) {
@@ -309,40 +331,48 @@ impl Review {
                     }
                 }
             }
+            // Missing-newline annotations can sit between the two halves of an edit.
+            if !row.change
+                && !line.starts_with('\\')
+                && let Some((patch, start)) = edit.take()
+            {
+                r.align(&mut matcher, patch, start, before);
+            }
             r.rows.push(row);
         }
+        if let Some((patch, start)) = edit {
+            r.align(&mut matcher, patch, start, next);
+        }
         r.gaps.push(next);
-        let mut i = 0;
-        while i < r.rows.len() {
-            if !r.rows[i].change {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < r.rows.len() && r.rows[i].change && r.rows[i].lines[0].is_some() {
-                i += 1;
-            }
-            let split = i;
-            // Git annotates a missing final newline between the - and + runs.
-            if r.patch.line(i).starts_with('\\') {
-                i += 1;
-            }
-            let added = i;
-            while i < r.rows.len() && r.rows[i].change && r.rows[i].lines[1].is_some() {
-                i += 1;
-            }
-            for (del, add) in (start..split).zip(added..i) {
-                let pair = Some(r.pairs.len());
-                r.rows[del].pair = pair;
-                r.rows[add].pair = pair;
-                r.pairs.push(LinePair {
-                    lines: [r.rows[del].lines[0].unwrap(), r.rows[add].lines[1].unwrap()],
+        r.goto_patch(r.hunks.first().copied().unwrap_or(0), 0);
+        r
+    }
+    fn align(
+        &mut self,
+        matcher: &mut align::Matcher,
+        patch: usize,
+        start: [usize; 2],
+        end: [usize; 2],
+    ) {
+        let lines = [start[0]..end[0], start[1]..end[1]];
+        let mut added = patch + lines[0].len();
+        if self.patch.line(added).starts_with('\\') {
+            added += 1;
+        }
+        // Git lists all removals before additions. Only attach pair indices to
+        // those existing patch rows, so partial staging still sees Git's order.
+        for run in matcher.runs(&self.docs, lines) {
+            for (old, new) in run[0].clone().zip(run[1].clone()) {
+                let pair = Some(self.pairs.len());
+                self.rows[patch + (old - start[0])].pair = pair;
+                self.rows[added + (new - start[1])].pair = pair;
+                self.pairs.push(LinePair {
+                    lines: [old, new],
                     spans: Default::default(),
                 });
             }
+            self.changes.push(run);
         }
-        r.goto_patch(r.hunks.first().copied().unwrap_or(0), 0);
-        r
     }
     pub fn changed_spans(&self, side: usize, patch: usize) -> &[std::ops::Range<usize>] {
         let Some(index) = self.rows[patch].pair else {
@@ -399,6 +429,11 @@ impl Review {
             .get(patch)
             .is_none_or(|row| self.aligned_line(row, side) == Some(self.docs[side].row))
     }
+    /// Hold the peer at the gap before, between or after paired lines.
+    fn peer_gap(&self, side: usize, line: usize) -> usize {
+        let i = self.changes.partition_point(|c| c[side].end <= line);
+        self.changes[i][1 - side].end
+    }
     /// Moves the patch cursor to `row`, `col` and both sources to the matching lines.
     pub fn goto_patch(&mut self, row: usize, col: usize) {
         self.patch.set(row, col);
@@ -410,10 +445,14 @@ impl Review {
         for s in 0..2 {
             if let Some(n) = self.rows.get(i).and_then(|row| self.aligned_line(row, s)) {
                 self.docs[s].set(n, self.patch.col.saturating_sub(1));
+            } else if let Some(row) = self.rows.get(i).filter(|row| row.change) {
+                let gap = self.peer_gap(1 - s, row.lines[1 - s].unwrap());
+                self.docs[s].set(gap, 0);
             } else if let Some((n, _)) = nearest(&self.anchors[s], |&(_, p)| p < i) {
                 self.docs[s].set(n, 0);
             }
         }
+        self.reveal_cursors();
     }
     pub fn patch_at(&self, s: usize, row: usize) -> Option<usize> {
         let anchors = &self.anchors[s];
@@ -434,6 +473,10 @@ impl Review {
         (other < self.docs[1 - s].len()).then_some(other)
     }
     pub fn sync(&mut self, s: usize) {
+        self.align_sources(s);
+        self.reveal_cursors();
+    }
+    fn align_sources(&mut self, s: usize) {
         let (row, col) = (self.docs[s].row, self.docs[s].col);
         let Some((n, p)) = nearest(&self.anchors[s], |&(n, _)| n < row) else {
             // Identical files have no patch anchors, but still scroll together.
@@ -444,14 +487,17 @@ impl Review {
         };
         // The patch adds a one-character marker before the source text.
         self.patch.set(p, if n == row { col + 1 } else { 0 });
-        if n == row
-            && let Some(m) = self.aligned_line(&self.rows[p], 1 - s)
-        {
-            self.docs[1 - s].set(m, col);
+        if n == row {
+            if let Some(m) = self.aligned_line(&self.rows[p], 1 - s) {
+                self.docs[1 - s].set(m, col);
+            } else {
+                let gap = self.peer_gap(s, row);
+                self.docs[1 - s].set(gap, 0);
+            }
             return;
         }
-        if let Some((m, _)) = nearest(&self.anchors[1 - s], |&(_, i)| i < p) {
-            self.docs[1 - s].set((m + row).saturating_sub(n), if n == row { 0 } else { col });
+        if let Some(other) = self.counterpart(s, row) {
+            self.docs[1 - s].set(other, col);
         }
     }
     /// Moves to the nearest hunk start after (or before) the patch cursor.
@@ -585,6 +631,7 @@ mod tests {
             new: Some("call(two)".into()),
             patch: patch.into(),
         });
+        assert_eq!(review.changes, [[0..1, 0..1]]);
         assert_eq!(review.source_row(Focus::Diff, 2), None);
         assert_eq!(review.source_row(Focus::Diff, 3), Some((1, 0)));
         for (s, patch) in [(0, 1), (1, 3)] {
@@ -599,6 +646,7 @@ mod tests {
             new: Some("a\nb\nadded\nc\n".into()),
             patch: "@@ -1,4 +1,4 @@\n a\n-removed\n b\n+added\n c\n".into(),
         });
+        assert_eq!(r.changes, [[1..2, 1..1], [3..3, 2..3]]);
         for (side, patch) in [(0, 2), (1, 4)] {
             r.goto_patch(patch, 0);
             for focus in [Focus::Files, Focus::Diff, Focus::source(side)] {
@@ -612,6 +660,115 @@ mod tests {
             r.sync(side);
             assert!(!r.show_source_cursor(1 - side, Focus::source(side)));
         }
+    }
+
+    #[test]
+    fn leading_and_middle_insertions_keep_highlights_and_cursors_on_their_peers() {
+        let mut r = Review::new(Comparison {
+            old: Some("head\n  café(1);\n  timeout(2);\ntail\n".into()),
+            new: Some("head\ntrace();\n\tcafé(3);\naudit();\n  timeout(4);\ntail\n".into()),
+            patch: "@@ -1,4 +1,6 @@\n head\n-  café(1);\n-  timeout(2);\n+trace();\n+\tcafé(3);\n+audit();\n+  timeout(4);\n tail\n".into(),
+        });
+        assert_eq!(
+            r.changes,
+            [[1..1, 1..2], [1..2, 2..3], [2..2, 3..4], [2..3, 4..5]]
+        );
+        for (old, new) in [(1, 2), (2, 4)] {
+            r.docs[0].set(old, 0);
+            r.sync(0);
+            assert_eq!(r.docs[1].row, new);
+            assert!(r.show_source_cursor(1, Focus::Old));
+            assert_eq!(r.counterpart(0, old), None);
+            r.goto_patch(r.patch_at(1, new).unwrap(), 0);
+            assert_eq!(r.docs[0].row, old);
+            let extra = r.patch_at(1, new - 1).unwrap();
+            r.goto_patch(extra, 0);
+            assert!(!r.show_source_cursor(0, Focus::Diff));
+            assert_eq!(r.docs[0].row, old);
+            assert!(r.changed_spans(1, extra).is_empty());
+        }
+        for (side, patch, expected) in [(0, 3, "2"), (1, 7, "4")] {
+            let line = r.docs[side].line(r.rows[patch].lines[side].unwrap());
+            let spans = r.changed_spans(side, patch);
+            assert_eq!(spans.len(), 1);
+            assert_eq!(&line[spans[0].clone()], expected);
+        }
+    }
+
+    #[test]
+    fn shared_call_names_outweigh_replaced_string_arguments() {
+        let mut r = Review::new(Comparison {
+            old: Some("set_host(\"localhost\");\nset_port(8080);\n".into()),
+            new: Some("load_config();\nset_host(\"production\");\naudit();\nset_port(8443);\n".into()),
+            patch: "@@ -1,2 +1,4 @@\n-set_host(\"localhost\");\n-set_port(8080);\n+load_config();\n+set_host(\"production\");\n+audit();\n+set_port(8443);\n".into(),
+        });
+        assert_eq!(r.docs[1].cursor_line(), "set_host(\"production\");");
+        r.goto_patch(3, 0);
+        assert!(!r.show_source_cursor(0, Focus::Diff));
+        r.goto_patch(4, 0);
+        assert!(r.show_source_cursor(0, Focus::Diff));
+        assert_eq!(r.docs[0].cursor_line(), "set_host(\"localhost\");");
+    }
+
+    #[test]
+    fn equal_length_edits_can_shift_across_a_missing_newline_annotation() {
+        let mut r = Review::new(Comparison {
+            old: Some("obsolete();\nfetch_user(id);".into()),
+            new: Some("fetch_active_user(id);\nlog();".into()),
+            patch: "@@ -1,2 +1,2 @@\n-obsolete();\n-fetch_user(id);\n\\ No newline at end of file\n+fetch_active_user(id);\n+log();\n\\ No newline at end of file\n".into(),
+        });
+        r.goto_patch(4, 0);
+        assert_eq!(r.docs[0].cursor_line(), "fetch_user(id);");
+        assert_eq!(r.changed_spans(1, 4), std::slice::from_ref(&(6..13)));
+        assert!(r.changed_spans(0, 1).is_empty());
+        assert!(r.changed_spans(1, 5).is_empty());
+        assert_eq!(r.source_row(Focus::Diff, 3), None);
+    }
+
+    #[test]
+    fn equally_similar_candidates_prefer_the_first_and_large_edits_stay_positional() {
+        let long = "x".repeat(70_000);
+        let mut r = Review::new(Comparison {
+            old: Some("run(1)\nkeep\nrun(2)\nkeep\nrun(3)\n".into()),
+            new: Some(format!("run(4)\nrun(5)\nkeep\n{long}\nrun(6)\nkeep\ntrace()\nrun(7)\n").into()),
+            patch: format!("@@ -1,5 +1,8 @@\n-run(1)\n+run(4)\n+run(5)\n keep\n-run(2)\n+{long}\n+run(6)\n keep\n-run(3)\n+trace()\n+run(7)\n").into(),
+        });
+        for (old, new) in [(0, 0), (2, 3), (4, 7)] {
+            r.docs[0].set(old, 0);
+            r.sync(0);
+            assert_eq!(r.docs[1].row, new);
+        }
+    }
+
+    #[test]
+    fn excess_removed_lines_hold_the_peer_after_the_replacement() {
+        let mut r = Review::new(Comparison {
+            old: Some("a\nb\nc\nd\ntail\n".into()),
+            new: Some("x\ny\ntail\n".into()),
+            patch: "@@ -1,5 +1,3 @@\n-a\n-b\n-c\n-d\n+x\n+y\n tail\n".into(),
+        });
+        for line in [2, 3] {
+            r.docs[0].set(line, 0);
+            r.sync(0);
+            assert_eq!(r.docs[1].cursor_line(), "tail");
+            assert!(!r.show_source_cursor(1, Focus::Old));
+            r.goto_patch(1, 0);
+            r.goto_patch(line + 1, 0);
+            assert_eq!(r.docs[1].cursor_line(), "tail");
+        }
+    }
+
+    #[test]
+    fn context_free_edits_anchor_after_the_preceding_line() {
+        let mut r = Review::new(Comparison {
+            old: Some("a\nb\nc\nd\n".into()),
+            new: Some("a\nx\nb\nd\n".into()),
+            patch: "@@ -1,0 +2 @@\n+x\n@@ -3 +3,0 @@\n-c\n".into(),
+        });
+        assert_eq!(r.changes, [[1..1, 1..2], [2..3, 3..3]]);
+        assert_eq!(r.docs[0].cursor_line(), "b");
+        assert!(r.hunk(true));
+        assert_eq!(r.docs[1].cursor_line(), "d");
     }
 
     #[test]

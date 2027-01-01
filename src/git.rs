@@ -1678,6 +1678,25 @@ mod tests {
     }
 
     #[test]
+    fn partial_staging_uses_the_original_row_of_an_unpaired_removal() -> Result<()> {
+        let (_dir, repo) = setup()?;
+        let path = repo.root.join("a");
+        fs::write(&path, "open(1)\nobsolete()\nclose(2)\n")?;
+        repo.run(&["add", "a"])?;
+        fs::write(&path, "open(3)\nclose(4)\n")?;
+        let mut r = review::Review::new(repo.load(&Working, &repo.files(&Working)?[0])?);
+        r.docs[1].set(1, 0);
+        r.sync(1);
+        assert_eq!(r.docs[0].cursor_line(), "close(2)");
+        r.docs[0].set(1, 0);
+        r.sync(0);
+        let row = r.patch.row;
+        repo.apply_lines(&r.patch.text, row..=row, false)?;
+        assert_eq!(repo.blob(":0", "a")?, "open(1)\nclose(2)\n");
+        Ok(())
+    }
+
+    #[test]
     fn partial_deletion_keeps_remaining_index_lines() -> Result<()> {
         let (_dir, repo) = setup()?;
         let path = repo.root.join("a b");

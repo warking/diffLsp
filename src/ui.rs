@@ -10,6 +10,8 @@ use ratatui::{
     prelude::*,
     widgets::{Block, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
 };
+mod connectors;
+pub use connectors::Gutter;
 mod feedback;
 pub mod help;
 mod tabs;
@@ -459,6 +461,42 @@ impl EditorRows {
 
 // Use the existing right border. First and last lines map to the ends of
 // the track, even when the document is shorter than the pane.
+fn track(inner: Rect, len: usize) -> impl Fn(usize) -> u16 {
+    let last = len.saturating_sub(1);
+    move |line| inner.y + (line.min(last) * (inner.height - 1) as usize / last.max(1)) as u16
+}
+
+/// Draw under symbol hits and the caret, even when the other side has no matching caret.
+fn change_marks(f: &mut Frame, inner: Rect, review: &Review, side: usize) {
+    if inner.height == 0 {
+        return;
+    }
+    let y = track(inner, review.docs[side].len());
+    let color = [palette().removed, palette().added][side];
+    let mut next = inner.y;
+    let mut previous_end = None;
+    for change in &review.changes {
+        let lines = &change[side];
+        if lines.is_empty() {
+            continue;
+        }
+        // Alignment can split consecutive changes at a gap on the other side.
+        let start = if previous_end == Some(lines.start) {
+            next
+        } else {
+            next.max(y(lines.start))
+        };
+        previous_end = Some(lines.end);
+        let end = y(lines.end - 1);
+        for row in start..=end {
+            f.buffer_mut()[(inner.right(), row)]
+                .set_char('▐')
+                .set_fg(color);
+        }
+        next = end + 1;
+    }
+}
+
 fn minimap(
     f: &mut Frame,
     inner: Rect,
@@ -470,9 +508,7 @@ fn minimap(
     if inner.height == 0 {
         return;
     }
-    let last = doc.len().saturating_sub(1);
-    let y =
-        |line: usize| inner.y + (line.min(last) * (inner.height - 1) as usize / last.max(1)) as u16;
+    let y = track(inner, doc.len());
     let cursor = y(doc.row);
     let mut overlap = false;
     let mut previous = None;
@@ -621,12 +657,25 @@ impl<'a> Overlay<'a> {
     fn new(
         brackets: &'a crate::brackets::Brackets,
         doc: &crate::review::Document,
-        visible: std::ops::Range<usize>,
+        rows: &[ScreenRow],
         active: bool,
     ) -> Self {
         let cursor = (doc.row, doc.col);
+        // Skip guides entirely inside folds. A guide spanning two visible
+        // ranges was already collected if it covers the previous range's end.
+        let mut guides = Vec::new();
+        let mut previous = None;
+        for group in rows.split(|row| row.hidden > 0).filter(|g| !g.is_empty()) {
+            let last = group.last().unwrap().line;
+            guides.extend(
+                brackets
+                    .guides(group[0].line..last + 1)
+                    .filter(|g| previous.is_none_or(|n| g.lines.start > n)),
+            );
+            previous = Some(last);
+        }
         Self {
-            guides: brackets.guides(visible).collect(),
+            guides,
             active_pair: active.then(|| brackets.enclosing(cursor, true)).flatten(),
             partner: active.then(|| brackets.partner(cursor)).flatten(),
         }
@@ -667,10 +716,7 @@ impl<'a> Viewport<'a> {
         let height = area.height as usize;
         doc.view.set((columns, height));
         let (rows, _) = doc.screen_rows(columns, height, height / 2);
-        let overlay = brackets.and_then(|b| {
-            let visible = rows.first()?.line..rows.last()?.line + 1;
-            Some(Overlay::new(b, doc, visible, active))
-        });
+        let overlay = brackets.map(|b| Overlay::new(b, doc, &rows, active));
         Self {
             doc,
             rows,
@@ -726,7 +772,7 @@ impl<'a> Viewport<'a> {
     }
 }
 
-fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
+fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) -> Vec<ScreenRow> {
     let active = a.focus == focus;
     let review = &a.review;
     let s = review.side(focus);
@@ -751,7 +797,10 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
             .fg(palette().dim),
             inner,
         );
-        return;
+        return Vec::new();
+    }
+    if !diff {
+        change_marks(f, inner, review, s);
     }
     let occurrences = &a.semantic.highlights;
     let fill = active_theme().symbol_highlight.background;
@@ -787,7 +836,8 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
                 continue;
             }
             for (rows, rect) in viewport.lines() {
-                if (note.start..=note.end).contains(&rows[0].line) {
+                let first = rows[0];
+                if note.end >= first.line && note.start < first.line + first.hidden.max(1) {
                     f.buffer_mut()[(inner.x - 1, rect.y)]
                         .set_char('●')
                         .set_fg(palette().added);
@@ -797,6 +847,28 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
     }
     for (rows, rect) in viewport.lines() {
         let n = rows[0].line;
+        let hidden = rows[0].hidden;
+        if hidden > 0 {
+            let selected = marked
+                .as_ref()
+                .is_some_and(|r| *r.start() < n + hidden && *r.end() >= n);
+            let label = format!("⋯ {hidden} unchanged · {}–{} ⋯", n + 1, n + hidden);
+            let label = if text::str_width(&label) <= rect.width as usize {
+                label
+            } else {
+                format!("⋯ {hidden} unchanged")
+            };
+            let bg = if selected {
+                palette().selection
+            } else {
+                palette().bar
+            };
+            f.render_widget(
+                Paragraph::new(label).centered().fg(palette().dim).bg(bg),
+                rect,
+            );
+            continue;
+        }
         let line = doc.line(n);
         let current = show_cursor && n == doc.row;
         let patch = if diff { Some(n) } else { review.patch_at(s, n) };
@@ -818,6 +890,7 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) {
             row_paint(a, focus, n, patch, selected, under_cursor),
         );
     }
+    viewport.rows
 }
 
 /// Draws bracket pair guides in the leading whitespace of a source row (and
@@ -1858,10 +1931,16 @@ fn view_spans(keys: &crate::config::Keymap, active: Option<Action>) -> Vec<Span<
     spans
 }
 
+#[cfg(test)]
+pub fn draw(f: &mut Frame, a: &App) {
+    render(f, a, &mut Gutter::default());
+}
+
 /// Draws the app on the editor background: cells left at the terminal's
 /// default colors (including cleared popups) take the editor's.
-pub fn draw(f: &mut Frame, a: &App) {
-    draw_app(f, a);
+pub fn render(f: &mut Frame, a: &App, gutter: &mut Gutter) {
+    gutter.begin();
+    draw_app(f, a, gutter);
     let colors = palette();
     for cell in &mut f.buffer_mut().content {
         if cell.bg == Color::Reset {
@@ -1873,7 +1952,7 @@ pub fn draw(f: &mut Frame, a: &App) {
     }
 }
 
-fn draw_app(f: &mut Frame, a: &App) {
+fn draw_app(f: &mut Frame, a: &App, renderer: &mut Gutter) {
     let area = f.area();
     if area.width < 42 || area.height < 11 {
         for doc in [&a.review.docs[0], &a.review.docs[1], &a.review.patch] {
@@ -1972,14 +2051,35 @@ fn draw_app(f: &mut Frame, a: &App) {
             [true, true] => {
                 // Both panes must fit a wide glyph or tab inside the borders.
                 let min = text::TAB.len() as u16 + 2;
-                let left = ((sources.width as u32 * a.split as u32 + 50) / 100) as u16;
-                let [left, right] = Layout::horizontal([
-                    Constraint::Length(left.clamp(min, sources.width - min)),
+                let split = |width: u16| ((width as u32 * a.split as u32 + 50) / 100) as u16;
+                let available = sources.width - connectors::WIDTH;
+                let previous_width = split(available);
+                let gutter = if a.preferences.show_connectors
+                    && !a.review.changes.is_empty()
+                    && previous_width.min(available - previous_width) >= 24
+                {
+                    connectors::WIDTH
+                } else {
+                    0
+                };
+                let width = sources.width - gutter;
+                let [left, middle, right] = Layout::horizontal([
+                    Constraint::Length(split(width).clamp(min, width - min)),
+                    Constraint::Length(gutter),
                     Constraint::Min(min),
                 ])
                 .areas(sources);
-                pane(f, a, left, Focus::Old, &format!("Previous · {old}"));
-                pane(f, a, right, Focus::New, &format!("Current · {new}"));
+                let previous = pane(f, a, left, Focus::Old, &format!("Previous · {old}"));
+                let current = pane(f, a, right, Focus::New, &format!("Current · {new}"));
+                if gutter > 0 {
+                    let inner = middle.inner(Margin::new(0, 1));
+                    let covered = a.modal.is_some()
+                        || a.confirming_quit
+                        || a.committing().is_some()
+                        || a.notice.contains('\n')
+                        || text::str_width(&a.notice) > area.width as usize;
+                    renderer.draw(f, inner, &a.review, [&previous, &current], covered);
+                }
             }
             [false, false] => f.render_widget(
                 Paragraph::new("Source unavailable")
@@ -2714,6 +2814,135 @@ mod tests {
         assert_eq!(frame.buffer[(2, 0)].symbol(), "a");
     }
 
+    fn red(color: Color) -> bool {
+        matches!(color, Color::Rgb(r, g, _) if r > g)
+    }
+
+    fn green(color: Color) -> bool {
+        matches!(color, Color::Rgb(r, g, _) if g > r)
+    }
+
+    #[test]
+    fn ribbons_follow_wrapped_sources_and_give_space_back_on_narrow_splits() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        let file = dir.path().join("test.txt");
+        std::fs::write(&file, format!("head\n{}\ntail\n", "x".repeat(150)))?;
+        repo.run(&["add", "test.txt"])?;
+        std::fs::write(file, "head\ny\ntail\n")?;
+        for (width, enabled) in [(53, true), (52, true), (53, false)] {
+            let config = crate::config::Config::parse(if enabled {
+                "[view]\nshow_files=false"
+            } else {
+                "[view]\nshow_files=false\nshow_connectors=false"
+            })?;
+            let mut app = App::new(repo.clone(), Mode::Working, false, Some(false), config)?;
+            let mut terminal = Terminal::new(TestBackend::new(width, 16))?;
+            let frame = terminal.draw(|f| draw(f, &app))?;
+            let area = review_areas(&app, body(&app, width, 16))[2];
+            let y = area.y + 2;
+            let buffer = frame.buffer;
+            if enabled && width == 53 {
+                // The old line wraps to eight rows. The new line occupies just one.
+                assert!(red(buffer[(24, y + 7)].fg));
+                assert!(green(buffer[(28, y)].fg));
+                assert_eq!(buffer[(28, y + 3)].symbol(), " ");
+                assert_eq!(buffer[(24, y + 8)].symbol(), " ");
+                assert_eq!(buffer[(33, y + 1)].symbol(), "t");
+                app.review.docs[0].set(1, 149);
+                app.review.sync(0);
+                let mut small = Terminal::new(TestBackend::new(width, 11))?;
+                let clipped = small.draw(|f| draw(f, &app))?;
+                let top = review_areas(&app, body(&app, width, 11))[2].y;
+                assert_eq!(clipped.buffer[(24, top)].symbol(), " ");
+                assert!(red(clipped.buffer[(24, top + 1)].fg));
+            } else {
+                assert_eq!(buffer[(width.div_ceil(2), area.y)].symbol(), "╭");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn leading_insertion_and_shifted_replacement_share_a_connector_cell() -> anyhow::Result<()> {
+        let review = Review::new(crate::git::Comparison {
+            old: Some("load(1)\n".into()),
+            new: Some("trace()\nload(2)\n".into()),
+            patch: "@@ -1 +1,2 @@\n-load(1)\n+trace()\n+load(2)\n".into(),
+        });
+        let rows = review.docs.each_ref().map(|d| d.screen_rows(20, 2, 0).0);
+        let mut terminal = Terminal::new(TestBackend::new(connectors::WIDTH, 2))?;
+        let frame = terminal.draw(|f| {
+            Gutter::default().draw(f, f.area(), &review, [&rows[0], &rows[1]], false);
+        })?;
+        let joint = &frame.buffer[(1, 0)];
+        assert_eq!(joint.symbol(), "▀");
+        let (Color::Rgb(r1, g1, _), Color::Rgb(r2, g2, _)) = (joint.fg, joint.bg) else {
+            panic!("expected blended RGB colors");
+        };
+        assert!(g1 > g2 && r1 < r2, "the insertion tints the top half green");
+        assert_ne!(joint.bg, palette().removed_text);
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_deletion_replacement_and_insertion_stay_distinct() -> anyhow::Result<()> {
+        let review = Review::new(crate::git::Comparison {
+            old: Some("a\nb\nc\nd\ne\nf\ng\n".into()),
+            new: Some("d\nE\nf\nx\ny\ng\n".into()),
+            patch: "@@ -1,7 +1,6 @@\n-a\n-b\n-c\n d\n-e\n+E\n f\n+x\n+y\n g\n".into(),
+        });
+        let rows = review.docs.each_ref().map(|d| d.screen_rows(20, 7, 0).0);
+        let mut terminal = Terminal::new(TestBackend::new(connectors::WIDTH, 7))?;
+        let frame = terminal.draw(|f| {
+            Gutter::default().draw(f, f.area(), &review, [&rows[0], &rows[1]], false);
+        })?;
+        let left = |y| &frame.buffer[(0, y)];
+        let right = |y| &frame.buffer[(connectors::WIDTH - 1, y)];
+        assert_eq!(left(1).fg, palette().removed_text);
+        // Context still separates the bands at each end of the slope.
+        assert!(matches!(left(3).symbol(), " " | "▄"));
+        assert!(green(right(1).fg));
+        assert!(matches!(right(2).symbol(), " " | "▀"));
+        assert_eq!(right(4).fg, palette().inserted_text);
+        Ok(())
+    }
+
+    #[test]
+    fn overview_keeps_symbol_and_cursor_priority_over_compressed_changes() -> anyhow::Result<()> {
+        let review = Review::new(crate::git::Comparison {
+            old: Some("a\nb\nc\nd\ne\nf\ng\nh\ni\n".into()),
+            new: Some("A\nb\nC\nD\nE\nF\nG\nh\nI\n".into()),
+            patch:
+                "@@ -1,9 +1,9 @@\n-a\n+A\n b\n-c\n-d\n-e\n-f\n-g\n+C\n+D\n+E\n+F\n+G\n h\n-i\n+I\n"
+                    .into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(4, 5))?;
+        let hit = Range {
+            start: (4, 0),
+            end: (4, 1),
+            write: false,
+        };
+        let frame = terminal.draw(|f| {
+            for s in 0..2 {
+                let area = Rect::new(s as u16 * 2, 0, 1, 5);
+                change_marks(f, area, &review, s);
+                if s == 1 {
+                    minimap(f, area, &review.docs[s], &[hit], true, palette().active);
+                }
+            }
+        })?;
+        let cell = |x, y| &frame.buffer[(x, y)];
+        assert_eq!(cell(1, 0).fg, palette().removed);
+        assert_eq!(cell(3, 0).symbol(), "◀");
+        assert_eq!(cell(3, 2).symbol(), "▌");
+        for y in [1, 3, 4] {
+            assert_eq!(cell(3, y).fg, palette().added);
+        }
+        Ok(())
+    }
+
     #[test]
     fn hunk_notices_only_change_the_footer() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -3409,7 +3638,9 @@ mod tests {
         app.key(Enter.into())?;
         let mut terminal = Terminal::new(TestBackend::new(30, 5))?;
         for (focus, marked) in [(Focus::Old, true), (Focus::New, false)] {
-            let frame = terminal.draw(|f| pane(f, &app, f.area(), focus, "source"))?;
+            let frame = terminal.draw(|f| {
+                pane(f, &app, f.area(), focus, "source");
+            })?;
             assert_eq!(frame.buffer[(0, 1)].symbol() == "●", marked);
         }
         Ok(())

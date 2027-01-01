@@ -172,7 +172,7 @@ pub struct App {
     /// Whether focusing a source pane has already offered the trust prompt.
     trust_prompted: bool,
     pub keys: Keymap,
-    preferences: config::View,
+    pub preferences: config::View,
     pub popup: config::PopupSize,
     /// Set while a resizable popup changed size; saved once when it closes.
     popup_dirty: bool,
@@ -1221,6 +1221,37 @@ impl App {
                 let result = self.stage();
                 self.stage_blocked = hunk && self.focus == Focus::Files;
                 result?;
+            }
+            Action::ToggleFolds => {
+                let enabled = !self.preferences.fold_unchanged;
+                self.preferences.fold_unchanged = enabled;
+                self.review
+                    .set_folding(enabled, self.preferences.fold_context);
+                self.notice = if enabled {
+                    format!(
+                        "Folding on · {} toggle nearest region in source",
+                        self.keys.label(Action::ToggleFold)
+                    )
+                } else {
+                    "Folding off".into()
+                };
+            }
+            Action::ToggleFold => {
+                if !self.preferences.fold_unchanged {
+                    self.notice = format!(
+                        "{} to fold unchanged lines",
+                        self.keys.label(Action::ToggleFolds)
+                    );
+                } else if !matches!(self.focus, Focus::Old | Focus::New) {
+                    self.notice = "Focus a source pane to toggle a region".into();
+                } else {
+                    let side = self.review.side(self.focus);
+                    self.notice = match self.review.toggle_fold(side) {
+                        Some((true, n)) => format!("Folded {n} unchanged lines"),
+                        Some((false, n)) => format!("Expanded {n} unchanged lines"),
+                        None => "No foldable unchanged lines".into(),
+                    };
+                }
             }
             Action::ToggleDiff => {
                 if self.focus == Focus::Diff {
@@ -2299,6 +2330,62 @@ mod tests {
         check(&app);
         app.key(Char(' ').into())?;
         assert_eq!(app.repo.run(&["show", ":a.txt"])?, "one\ntwo\n");
+        Ok(())
+    }
+
+    #[test]
+    fn folded_sources_reveal_search_targets_and_keep_comment_and_staging_lines() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::from_root(dir.path().to_owned());
+        repo.run(&["init", "-q"])?;
+        let file = dir.path().join("sample.txt");
+        let old = (1..=45).map(|i| format!("line {i}\n")).collect::<String>();
+        std::fs::write(&file, &old)?;
+        repo.run(&["add", "sample.txt"])?;
+        let first = old.replace("line 10", "first edit");
+        std::fs::write(&file, first.replace("line 34", "second edit"))?;
+        let config =
+            config::Config::parse("[view]\nfold_unchanged=true\nfold_context=1\nshow_files=false")?;
+        let mut app = App::new(repo, Mode::Working, false, Some(false), config)?;
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(106, 24))?;
+        let mut screen = |a: &App| -> Result<String> {
+            let frame = terminal.draw(|f| crate::ui::draw(f, a))?;
+            let body = frame
+                .buffer
+                .content
+                .chunks_exact(frame.area.width as usize)
+                .take(frame.area.height as usize - 1);
+            Ok(body.flatten().map(|c| c.symbol()).collect())
+        };
+        let text = screen(&app)?;
+        assert_eq!(text.matches("21 unchanged · 12–32").count(), 2);
+        assert!(!text.contains("line 20"));
+        for key in [Down, Char('v'), Down] {
+            app.key(key.into())?;
+        }
+        assert_eq!(app.comment_range(), (10, 32));
+        app.key(Char('a').into())?;
+        app.paste("review this range");
+        app.key(Enter.into())?;
+        assert!(app.comments.items[0].code.contains("line 20\n"));
+        app.key(KeyEvent::new(Char('f'), Mod::CONTROL))?;
+        app.paste("line 20");
+        app.key(Enter.into())?;
+        assert_eq!(app.review.docs[1].row, 19);
+        assert_eq!(screen(&app)?.matches("line 20").count(), 2);
+        app.key(Char('Z').into())?;
+        assert_eq!(screen(&app)?.matches("21 unchanged").count(), 2);
+        app.key(Char('z').into())?;
+        assert!(!screen(&app)?.contains("unchanged"));
+        app.key(Char('z').into())?;
+        app.key(KeyEvent::new(Char('g'), Mod::CONTROL))?;
+        app.paste("34");
+        app.key(Enter.into())?;
+        app.key(Char(' ').into())?;
+        assert_eq!(
+            app.repo.run(&["show", ":sample.txt"])?,
+            old.replace("line 34", "second edit")
+        );
         Ok(())
     }
 
