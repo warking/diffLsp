@@ -12,7 +12,7 @@ use unicode_width::UnicodeWidthStr;
 pub const TAB: &str = "    ";
 const TAB_WIDTH: usize = TAB.len();
 /// Visible placeholder for raw control characters in non-code UI strings.
-const REPLACEMENT: char = '\u{FFFD}';
+pub const REPLACEMENT: char = '\u{FFFD}';
 
 /// The grapheme clusters of `text` with their byte offsets.
 pub fn graphemes(text: &str) -> GraphemeIndices<'_> {
@@ -31,20 +31,50 @@ pub fn width(grapheme: &str) -> usize {
     }
 }
 
-/// Whether a cluster is a control char (or CR LF), which draws no symbol.
+/// Whether a cluster is a control char (or CR LF) or a direction control,
+/// which the terminal never gets to see.
 pub fn is_control(grapheme: &str) -> bool {
-    grapheme.starts_with(char::is_control)
+    grapheme.starts_with(is_unsafe)
+}
+
+/// Direction controls reorder the text around them: a line could read
+/// differently from what the compiler sees ("Trojan Source").
+pub fn is_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Chars that must not reach the terminal as they are.
+pub fn is_unsafe(c: char) -> bool {
+    c.is_control() || is_bidi(c)
+}
+
+/// Whether a cluster hides a zero-width char a reader would miss. Joiners
+/// inside emoji and non-Latin scripts are part of the writing.
+pub fn hides(grapheme: &str) -> bool {
+    let plain = grapheme.starts_with(|c: char| c.is_ascii());
+    grapheme.chars().any(|c| match c {
+        '\u{200c}' | '\u{200d}' => plain || grapheme.chars().count() == 1,
+        // Tags spell region flags after an emoji.
+        '\u{e0000}'..='\u{e007f}' => plain || grapheme.starts_with(c),
+        '\u{ad}' | '\u{34f}' | '\u{180e}' | '\u{200b}' | '\u{2060}'..='\u{2064}' | '\u{feff}' => {
+            true
+        }
+        _ => false,
+    })
 }
 
 /// Replaces every control character (including tabs and newlines) with a
 /// visible placeholder so raw paths, notices and titles can't corrupt the screen.
 pub fn sanitize(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(char::is_control) {
+    if !text.chars().any(is_unsafe) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        out.push(if c.is_control() { REPLACEMENT } else { c });
+        out.push(if is_unsafe(c) { REPLACEMENT } else { c });
     }
     Cow::Owned(out)
 }
@@ -52,14 +82,14 @@ pub fn sanitize(text: &str) -> Cow<'_, str> {
 /// Expands tabs to `TAB` and replaces other control characters with a visible
 /// placeholder for quoted code lines.
 pub fn sanitize_code(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(char::is_control) {
+    if !text.chars().any(is_unsafe) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c == '\t' {
             out.push_str(TAB);
-        } else if c.is_control() {
+        } else if is_unsafe(c) {
             out.push(REPLACEMENT);
         } else {
             out.push(c);
@@ -276,5 +306,25 @@ mod tests {
             wrap("a\x1b\x0cb\tc", 20, usize::MAX),
             [format!("a\u{FFFD}\u{FFFD}b{TAB}c")]
         );
+    }
+
+    #[test]
+    fn direction_controls_are_replaced_and_hidden_chars_found() {
+        assert_eq!(sanitize("a\u{202e}b"), "a\u{FFFD}b");
+        assert_eq!(sanitize_code("a\u{2066}b"), "a\u{FFFD}b");
+        assert_eq!(wrap("a\u{202e}b", 9, usize::MAX), ["a\u{FFFD}b"]);
+        assert_eq!(str_width("a\u{202e}b"), 3);
+        for hidden in ["\u{200b}", "\u{2060}", "a\u{200d}", "a\u{200c}", "\u{feff}"] {
+            assert!(hides(hidden), "{hidden:?}");
+        }
+        // Emoji, accents and scripts that need joiners are ordinary text.
+        for text in [
+            "👨\u{200d}👩\u{200d}👧",
+            "❤\u{fe0f}",
+            "e\u{301}",
+            "می\u{200c}خواهم",
+        ] {
+            assert!(!graphemes(text).any(|(_, g)| hides(g)), "{text:?}");
+        }
     }
 }

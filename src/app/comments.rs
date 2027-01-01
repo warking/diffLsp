@@ -1,5 +1,8 @@
 use super::*;
-use crate::{clipboard::Clipboard, review::SIDE_NAMES};
+use crate::{
+    clipboard::Clipboard,
+    review::{Review, SIDE_NAMES},
+};
 use std::fmt::Write as _;
 
 #[derive(Default)]
@@ -23,6 +26,8 @@ pub struct Comment {
     /// Source line of each `code` line; diff lines use the current side, else the previous.
     pub numbers: Vec<Option<usize>>,
     pub text: String,
+    /// The commented lines are gone from where they were, or ambiguous.
+    pub outdated: bool,
 }
 
 pub enum Panel {
@@ -70,6 +75,86 @@ fn lines(start: usize, end: usize) -> String {
     }
 }
 
+/// Where rows `start..=end` of pane `focus` are, as shown and copied.
+fn location(r: &Review, file: &File, focus: Focus, (start, end): (usize, usize)) -> Result<String> {
+    if focus == Focus::Diff {
+        let rows = r.rows.get(start..=end).context("No diff selected")?;
+        let mut loc = String::new();
+        for (s, name) in SIDE_NAMES.into_iter().enumerate() {
+            let path = file.side_path(s);
+            let mut numbers = rows.iter().filter_map(|row| row.lines[s]);
+            if let Some(first) = numbers.next() {
+                if !loc.is_empty() {
+                    loc.push_str(" · ");
+                }
+                write!(
+                    loc,
+                    "{path}:{} {name}",
+                    lines(first, numbers.next_back().unwrap_or(first))
+                )
+                .unwrap();
+            }
+        }
+        ensure!(!loc.is_empty(), "Select code, not a diff header");
+        return Ok(loc);
+    }
+    let s = r.side(focus);
+    ensure!(
+        focus != Focus::Files && end < r.docs[s].len(),
+        "Focus a source or diff line first"
+    );
+    Ok(format!(
+        "{}:{} {}",
+        file.side_path(s),
+        lines(start, end),
+        SIDE_NAMES[s]
+    ))
+}
+
+fn numbers(r: &Review, focus: Focus, start: usize, end: usize) -> Vec<Option<usize>> {
+    (start..=end)
+        .map(|row| r.source_row(focus, row).map(|(_, n)| n))
+        .collect()
+}
+
+impl Comment {
+    /// Follows the commented lines after `r` changed: where they were, else
+    /// at their only other place. Otherwise the comment keeps its last
+    /// position and is outdated, until the lines are back.
+    fn follow(&mut self, r: &Review, file: &File) {
+        let doc = match self.side {
+            Focus::Old => &r.docs[0],
+            Focus::New => &r.docs[1],
+            _ => &r.patch,
+        };
+        let code: Vec<&str> = self.code.split('\n').collect();
+        let found = |start: usize| {
+            start + code.len() <= doc.len()
+                && code
+                    .iter()
+                    .zip(start..)
+                    .all(|(line, n)| *line == doc.line(n))
+        };
+        let start = if found(self.start) {
+            Some(self.start)
+        } else {
+            // Blank lines or lone braces identify nothing, even if unique.
+            let mut places = (0..doc.len()).filter(|&n| found(n));
+            places
+                .next()
+                .filter(|_| places.next().is_none())
+                .filter(|_| self.code.contains(char::is_alphanumeric))
+        };
+        self.outdated = start.is_none();
+        let Some(start) = start else { return };
+        let end = start + code.len() - 1;
+        if let Ok(location) = location(r, file, self.side, (start, end)) {
+            self.numbers = numbers(r, self.side, start, end);
+            (self.start, self.end, self.location) = (start, end, location);
+        }
+    }
+}
+
 impl Comment {
     pub fn on_file(&self, mode: &Mode, file: &File) -> bool {
         self.mode == *mode
@@ -101,7 +186,11 @@ impl Comments {
                 "\n## {}. {} ({})\n\n{}\n",
                 i + 1,
                 n.location,
-                n.comparison(),
+                if n.outdated {
+                    format!("{}, outdated", n.comparison())
+                } else {
+                    n.comparison()
+                },
                 n.text
             )
             .unwrap();
@@ -256,40 +345,7 @@ impl App {
     }
     pub fn comment_location(&self) -> Result<String> {
         let file = self.current_file().context("No file selected")?;
-        let (start, end) = self.comment_range();
-        let r = &self.review;
-        if self.focus == Focus::Diff {
-            let rows = r.rows.get(start..=end).context("No diff selected")?;
-            let mut loc = String::new();
-            for (s, name) in SIDE_NAMES.into_iter().enumerate() {
-                let path = file.side_path(s);
-                let mut numbers = rows.iter().filter_map(|row| row.lines[s]);
-                if let Some(first) = numbers.next() {
-                    if !loc.is_empty() {
-                        loc.push_str(" · ");
-                    }
-                    write!(
-                        loc,
-                        "{path}:{} {name}",
-                        lines(first, numbers.next_back().unwrap_or(first))
-                    )
-                    .unwrap();
-                }
-            }
-            ensure!(!loc.is_empty(), "Select code, not a diff header");
-            return Ok(loc);
-        }
-        ensure!(
-            self.focus != Focus::Files && end < r.docs[r.side(self.focus)].len(),
-            "Focus a source or diff line first"
-        );
-        let s = r.side(self.focus);
-        Ok(format!(
-            "{}:{} {}",
-            file.side_path(s),
-            lines(start, end),
-            SIDE_NAMES[s]
-        ))
+        location(&self.review, file, self.focus, self.comment_range())
     }
     fn save_comment(&mut self, text: String, location: String) {
         let (start, end) = self.comment_range();
@@ -300,14 +356,13 @@ impl App {
             &r.docs[r.side(self.focus)]
         };
         let mut code = String::new();
-        let mut numbers = Vec::with_capacity(end - start + 1);
         for row in start..=end {
             if row != start {
                 code.push('\n');
             }
             code.push_str(doc.line(row));
-            numbers.push(r.source_row(self.focus, row).map(|(_, n)| n));
         }
+        let numbers = numbers(r, self.focus, start, end);
         self.comments.items.push(Comment {
             mode: self.mode.clone(),
             // The path on the commented side: a later file at the old name of
@@ -328,6 +383,7 @@ impl App {
             code,
             numbers,
             text,
+            outdated: false,
         });
         self.comments.current = Some(self.comments.items.len() - 1);
         self.clear_marks();
@@ -335,6 +391,15 @@ impl App {
             "Comment saved · {} review comments",
             self.keys.label(Action::Comments)
         );
+    }
+    /// Moves the shown file's comments along with their lines.
+    pub(super) fn follow_comments(&mut self) {
+        let Some(file) = &self.loaded else { return };
+        for note in &mut self.comments.items {
+            if note.on_file(&self.mode, file) {
+                note.follow(&self.review, file);
+            }
+        }
     }
     fn jump_comment(&mut self, i: usize) -> Result<()> {
         self.recorded(|app| app.show_comment(i))?;

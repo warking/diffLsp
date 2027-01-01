@@ -128,6 +128,8 @@ Movement skips folded rows. Search, line jumps, `g` / `G` and code lookups revea
 
 Within a replacement, diffLsp matches similar lines in order, ignoring spacing when choosing pairs. An extra line before or between edits gets its own insertion or deletion marker. Moving over it holds the other pane at that gap. The paired lines share intra-line highlighting, including in the unified diff. Ambiguous or very large edits use positional pairing. Staging always follows the original Git patch.
 
+A changed line whose line ending differs from the line it replaces shows `␍` (CRLF) or `␊` (LF) after its text. Direction controls, which can make code read differently from what the compiler sees, show as `�`. Other zero-width characters highlight the character they are attached to. Joiners in emoji and non-Latin scripts are left alone.
+
 The center gutter tapers to the insertion or deletion point for a one-sided change. Replacements connect red on Previous to green on Current. Set `show_connectors = false` under `[view]` to reclaim the gutter space. The border marks stay visible, with the cursor and highlighted symbol occurrences taking priority.
 
 With `connector_renderer = "auto"`, direct Kitty, Ghostty and Rex sessions use antialiased pixel curves. Other terminals, including tmux, screen and Zellij, use shaded text cells. Set `connector_renderer = "cells"` to force text or `"kitty"` to request graphics in another terminal that supports the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/). Pixel rendering requires RGB theme colors for `background`, `removed_text` and `inserted_text`. Popups temporarily switch to text so they can cover the gutter.
@@ -182,6 +184,8 @@ Staging a hunk of a previewed file opens it in a tab. If a Git clean filter chan
 | `Alt+j` / `Alt+k` | Jump to the next / previous comment across files and comparisons |
 
 The file list shows comment counts for the current comparison. Commented lines get a green `●` in the gutter. A short preview appears after the last line of a range when space permits. The footer shows the comment at the cursor even in narrow panes. The editor quotes the selection, or the original saved code when editing a comment.
+
+When the file changes, comments move with their lines. If those lines were edited or now appear in several places, the comment stays where it was, with a dimmed `●`, and is marked as outdated.
 
 In the source popup, use `j` / `k` to browse overlapping comments, `PageDown` / `PageUp` to scroll longer notes, `y` to copy just this comment and `Esc` to return to the code. In the full list, `Enter` jumps to the code and `y` copies all comments. Both views support `e` to edit and `x` to delete.
 
@@ -320,6 +324,8 @@ A key is a character (`"G"` and `"g"` differ) or a named key (`tab`, `space`, `b
 Language servers can execute project code, so diffLsp asks once per session before starting any (or pass `--trust` / `--no-lsp`). A server starts the first time you focus a source pane, separately for each revision. Historical revisions are materialized into temporary directories using a private Git index; your index and working tree are never touched.
 
 Snapshots are removed when no longer needed. If diffLsp crashes or is force-quit, the next launch cleans up abandoned snapshots in the same temporary directory. Active sessions and unmarked directories from older versions are left alone.
+
+Rust builds for historical revisions go to `$XDG_CACHE_HOME/diffLsp/cargo` (or `~/.cache/diffLsp/cargo`), readable only by you, and are removed after 30 days without use. Set `CARGO_TARGET_DIR` to use another directory.
 
 | Files | Server |
 |---|---|

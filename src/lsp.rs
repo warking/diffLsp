@@ -14,7 +14,7 @@ use std::{
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -202,13 +202,68 @@ impl Drop for Reaper {
     }
 }
 
+/// Shared Cargo build directories unused for this long are removed.
+const TARGET_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Touched whenever a server starts with the directory beside it.
+const TARGET_USED: &str = ".difflsp-used";
+
 /// Cargo's build directory for servers in snapshots of `checkout`: one per
-/// checkout, outside it (never listed as a change) and kept across runs.
-fn cargo_target(checkout: &Path) -> PathBuf {
+/// checkout, outside it (never listed as a change) and kept across runs in the
+/// user's own cache. Cargo runs build scripts from it, so no other user may
+/// be able to write there; without such a directory each snapshot uses its own.
+fn cargo_target(cache: &Path, checkout: &Path) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
+    let parent = cache.join("diffLsp").join("cargo");
+    private_dir(&parent)?;
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     checkout.hash(&mut hash);
-    std::env::temp_dir().join(format!("difflsp_cargo-{:016x}", hash.finish()))
+    let dir = parent.join(format!("{:016x}", hash.finish()));
+    private_dir(&dir)?;
+    std::fs::write(dir.join(TARGET_USED), []).ok()?;
+    remove_unused(&parent, TARGET_AGE);
+    Some(dir)
+}
+
+/// `$XDG_CACHE_HOME`, else `~/.cache`.
+fn cache_home() -> Option<PathBuf> {
+    let absolute = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    absolute("XDG_CACHE_HOME").or_else(|| Some(absolute("HOME")?.join(".cache")))
+}
+
+/// Creates `dir` for this user only, or checks that an existing one is.
+fn private_dir(dir: &Path) -> Option<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir).ok()?;
+    let meta = dir.symlink_metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
+            return None;
+        }
+    }
+    meta.is_dir().then_some(())
+}
+
+/// Best effort: only directories this program marked, never by name alone.
+fn remove_unused(parent: &Path, age: Duration) {
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let used = entry.path().join(TARGET_USED);
+        if used
+            .symlink_metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|time| time.elapsed().is_ok_and(|idle| idle > age))
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn inside(path: &Path) -> bool {
@@ -293,11 +348,13 @@ impl Client {
                 if lang.id == "rust"
                     && repo != workspace.checkout()
                     && std::env::var_os("CARGO_TARGET_DIR").is_none()
+                    && let Some(target) =
+                        cache_home().and_then(|cache| cargo_target(&cache, workspace.checkout()))
                 {
                     // Snapshots are replaced on every staging: build the
                     // dependencies once per checkout, not in each copy.
                     command
-                        .env("CARGO_TARGET_DIR", cargo_target(workspace.checkout()))
+                        .env("CARGO_TARGET_DIR", target)
                         .env("CARGO_INCREMENTAL", "0");
                 }
                 let root = &project.root;
@@ -751,7 +808,36 @@ fn run_server(
 mod tests {
     use super::*;
     use crate::git::{Mode, Repo};
-    use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_builds_go_only_to_a_private_directory() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let cache = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = cargo_target(cache.path(), Path::new("/a")).unwrap();
+        assert_eq!(
+            cargo_target(cache.path(), Path::new("/a")),
+            Some(dir.clone())
+        );
+        let other = cargo_target(cache.path(), Path::new("/b")).unwrap();
+        assert_ne!(dir, other);
+        assert_eq!((mode(&dir), mode(dir.parent().unwrap())), (0o700, 0o700));
+        // Writable by others: whoever can write there could run code as us.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(cargo_target(cache.path(), Path::new("/a")), None);
+        fs::remove_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&other, &dir).unwrap();
+        assert_eq!(cargo_target(cache.path(), Path::new("/a")), None);
+        // Cleanup spares what it didn't mark.
+        let parent = other.parent().unwrap();
+        fs::create_dir(parent.join("unmarked")).unwrap();
+        remove_unused(parent, TARGET_AGE);
+        assert!(other.exists());
+        thread::sleep(Duration::from_millis(20));
+        remove_unused(parent, Duration::ZERO);
+        assert!(!other.exists() && parent.join("unmarked").exists());
+    }
 
     /// A workspace whose checkout is `repo`.
     fn workspace(repo: &Path) -> Workspace {

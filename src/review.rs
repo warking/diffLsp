@@ -74,6 +74,12 @@ impl Document {
         let end = self.starts.get(row + 1).copied().unwrap_or(self.text.len());
         self.text[start..end].trim_end_matches(['\n', '\r'])
     }
+    /// The line break `line` leaves out, `None` at the end of the text.
+    fn ending(&self, row: usize) -> Option<&str> {
+        let end = self.starts.get(row + 1).copied().unwrap_or(self.text.len());
+        let start = *self.starts.get(row)? + self.line(row).len();
+        Some(&self.text[start..end]).filter(|ending| ending.ends_with('\n'))
+    }
     pub fn cursor_line(&self) -> &str {
         self.line(self.row)
     }
@@ -384,6 +390,16 @@ impl Review {
             .spans
             .get_or_init(|| changed_spans(self.docs[0].line(old), self.docs[1].line(new)))[side]
     }
+    /// The line ending of patch row `patch` as a symbol, when the line it
+    /// replaces ends differently: the text alone would look unchanged.
+    pub fn ending_mark(&self, patch: usize) -> Option<char> {
+        let row = &self.rows[patch];
+        let lines = self.pairs[row.pair?].lines;
+        let [old, new] = [0, 1].map(|s| self.docs[s].ending(lines[s]));
+        let (old, new) = (old?, new?);
+        let ending = if row.lines[0].is_some() { old } else { new };
+        (old != new).then(|| if ending.contains('\r') { '␍' } else { '␊' })
+    }
     fn aligned_line(&self, row: &Row, side: usize) -> Option<usize> {
         row.lines[side].or_else(|| row.pair.map(|i| self.pairs[i].lines[side]))
     }
@@ -538,6 +554,38 @@ fn nearest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn changed_line_endings_are_marked_on_both_sides() {
+        let marks = |old: &str, new: &str, patch: &str| -> Vec<_> {
+            let review = Review::new(crate::git::Comparison {
+                old: Some(old.into()),
+                new: Some(new.into()),
+                patch: patch.into(),
+            });
+            (0..review.rows.len())
+                .map(|n| review.ending_mark(n))
+                .collect()
+        };
+        assert_eq!(
+            marks(
+                "a\r\nb\r\n",
+                "a\nb\r\n",
+                "@@ -1,2 +1,2 @@\n-a\r\n+a\n b\r\n"
+            ),
+            [None, Some('␍'), Some('␊'), None]
+        );
+        // The same ending, or none at the end of the file, needs no mark.
+        for (old, new, patch) in [
+            ("a\r\n", "b\r\n", "@@ -1 +1 @@\n-a\r\n+b\r\n"),
+            (
+                "a\n",
+                "a",
+                "@@ -1 +1 @@\n-a\n+a\n\\ No newline at end of file\n",
+            ),
+        ] {
+            assert!(marks(old, new, patch).iter().all(Option::is_none));
+        }
+    }
     #[test]
     fn counterparts_skip_changed_lines_and_follow_hunk_offsets() {
         // Old: a b c d e f g h i; new drops c, changes e to E and inserts X after h.

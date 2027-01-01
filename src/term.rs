@@ -120,7 +120,7 @@ pub fn init() -> io::Result<(Terminal, Session)> {
 /// `cell` with a visible one-cell symbol instead of a control char: names,
 /// messages and sources must not send the terminal commands.
 fn visible(cell: &Cell) -> Cow<'_, Cell> {
-    let Some(control) = cell.symbol().chars().find(|c| c.is_control()) else {
+    let Some(control) = cell.symbol().chars().find(|&c| crate::text::is_unsafe(c)) else {
         return Cow::Borrowed(cell);
     };
     let mut cell = cell.clone();

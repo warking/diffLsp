@@ -11,6 +11,10 @@ pub(super) fn preview(note: &Comment, count: usize, cells: usize) -> String {
     if used >= cells {
         return clip_right(&label, cells);
     }
+    if note.outdated {
+        label = clip_right(&format!("{label}outdated · "), cells);
+        used = text::str_width(&label);
+    }
     // Stop at the first wrap, even for very long pasted comments.
     let body = note.text.trim_start();
     for (offset, g) in graphemes(body) {
@@ -41,6 +45,7 @@ pub(super) fn annotate(
         let first = rows[0];
         let end = first.line + first.hidden.max(1);
         let mut marked = false;
+        let mut outdated = true;
         let mut note = None;
         let mut count = 0;
         for (i, n) in a.comments.items.iter().enumerate() {
@@ -49,6 +54,7 @@ pub(super) fn annotate(
                 continue;
             }
             marked = true;
+            outdated &= n.outdated;
             if n.end < end {
                 if note.is_none() || active == Some(i) {
                     note = Some(n);
@@ -59,7 +65,11 @@ pub(super) fn annotate(
         if marked {
             f.buffer_mut()[(rect.x - 1, rect.y)]
                 .set_char('●')
-                .set_fg(palette().added);
+                .set_fg(if outdated {
+                    palette().dim
+                } else {
+                    palette().added
+                });
             if focus == a.focus
                 && first.line == viewport.doc.row
                 && let Some(Modal::Comments(Panel::Here { anchor, .. })) = &a.modal
@@ -355,6 +365,7 @@ fn card<'a>(
             format!("{:>2}  ", index + 1).fg(palette().dim),
             text::sanitize(&note.location).into_owned().bold(),
             format!("  {}", text::sanitize(&note.comparison())).fg(palette().dim),
+            if note.outdated { "  outdated" } else { "" }.fg(palette().warning),
         ])
         .style(if active {
             Style::new().bg(palette().active).fg(palette().bright)

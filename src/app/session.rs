@@ -303,6 +303,7 @@ impl App {
         }
         self.review_mode = self.mode.clone();
         self.loaded = file;
+        self.follow_comments();
         // Servers stay warm across files until the snapshots they read change.
         let read = self
             .read_stamps

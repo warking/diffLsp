@@ -2061,6 +2061,40 @@ mod tests {
     }
 
     #[test]
+    fn comments_follow_their_lines_or_become_outdated() -> Result<()> {
+        let (dir, mut app) = commit_app()?;
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "one\ntwo\nthree\n")?;
+        app.refresh(Mode::Working, None)?;
+        app.key(Enter.into())?;
+        app.focus = Focus::New;
+        app.review.docs[1].set(1, 0);
+        app.key(Char('a').into())?;
+        app.paste("note");
+        app.key(Enter.into())?;
+        let state = |app: &App| {
+            let n = &app.comments.items[0];
+            (n.start, n.end, n.outdated)
+        };
+        assert_eq!(state(&app), (1, 1, false));
+        for (text, expected) in [
+            // Lines added above, then a tie, no match, and the line back again.
+            ("zero\nzero\none\ntwo\nthree\n", (3, 3, false)),
+            ("two\none\ntwo\n", (3, 3, true)),
+            ("one\nTWO\nthree\n", (3, 3, true)),
+            ("one\ntwo\nthree\n", (1, 1, false)),
+        ] {
+            std::fs::write(&path, text)?;
+            app.refresh(Mode::Working, None)?;
+            assert_eq!(state(&app), expected, "{text:?}");
+        }
+        let note = &app.comments.items[0];
+        assert!(note.location.contains("a.txt:2 "), "{}", note.location);
+        assert_eq!(note.numbers, [Some(1)]);
+        Ok(())
+    }
+
+    #[test]
     fn overlapping_comments_keep_their_origin_and_source_position() -> Result<()> {
         let (dir, mut app) = commit_app()?;
         std::fs::write(dir.path().join("a.txt"), "one\ntwo\nthree\n")?;

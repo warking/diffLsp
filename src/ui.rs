@@ -20,6 +20,11 @@ fn caret_style() -> Style {
     Style::new().bg(palette().accent).fg(palette().contrast)
 }
 
+/// Marks a cell holding, or hiding, an invisible char.
+fn hidden_style() -> Style {
+    Style::new().bg(palette().warning).fg(palette().contrast)
+}
+
 fn panel(f: &mut Frame, area: Rect, title: &str, active: bool) -> Rect {
     let block = Block::bordered()
         .border_type(ratatui::widgets::BorderType::Rounded)
@@ -261,6 +266,8 @@ fn code(
     // The last drawn cell, which zero-width clusters (a lone ZWSP) join.
     let mut last = None;
     let mut orphan_caret = None;
+    // A hidden char without a base cell marks the next glyph's.
+    let mut orphan_hidden = None;
     let mut ranges = paint.ranges;
     if start.byte > 0 {
         let byte = start.byte - paint.prefix;
@@ -299,6 +306,8 @@ fn code(
         }
         let caret = cursor.is_some_and(|cursor| (first..chars).contains(&cursor));
         let w = width(g);
+        // A byte-order mark may only start a file.
+        let hidden = text::hides(g) && !(g == "\u{feff}" && offset == paint.prefix);
         if w == 0 {
             if let Some(pos) = last {
                 let cell: &mut ratatui::buffer::Cell = &mut buf[pos];
@@ -306,12 +315,17 @@ fn code(
                     let symbol = format!("{}{g}", cell.symbol());
                     cell.set_symbol(&symbol);
                 }
+                if hidden {
+                    cell.set_style(hidden_style());
+                }
                 if caret {
                     cell.set_style(caret_style());
                 }
             } else if caret && (scroll..right).contains(&x) {
                 // No base cell, e.g. a leading BOM. Paint after the next glyph.
                 orphan_caret = Some((area.x + (x - scroll) as u16, area.y));
+            } else if hidden && (scroll..right).contains(&x) {
+                orphan_hidden = Some((area.x + (x - scroll) as u16, area.y));
             }
             unit += units;
             continue;
@@ -382,12 +396,19 @@ fn code(
                     continue;
                 }
             }
+            let bidi = g.starts_with(text::is_bidi);
+            if hidden || bidi {
+                style = style.patch(hidden_style());
+            }
             if caret {
                 style = style.patch(caret_style());
             }
             let pos = (area.x + (x - scroll) as u16, area.y);
             let cell = &mut buf[pos];
             cell.set_style(style);
+            if bidi {
+                cell.set_char(text::REPLACEMENT);
+            }
             if !text::is_control(g) {
                 cell.set_symbol(g);
                 last = Some(pos);
@@ -398,6 +419,9 @@ fn code(
         }
         x += w;
         unit += units;
+    }
+    if let Some(pos) = orphan_hidden {
+        buf[pos].set_style(hidden_style());
     }
     if let Some(pos) = orphan_caret {
         buf[pos].set_style(caret_style());
@@ -436,7 +460,8 @@ impl EditorRows {
         for (i, g) in graphemes(&input.text).chain(end) {
             let newline = g.ends_with('\n');
             // Other control chars are neither drawn nor given a cell.
-            let cw = if text::is_control(g) && g != "\t" {
+            let bidi = g.starts_with(text::is_bidi);
+            let cw = if text::is_control(g) && g != "\t" && !bidi {
                 0
             } else {
                 width(g)
@@ -458,6 +483,8 @@ impl EditorRows {
             } else {
                 if g == "\t" {
                     rows[y].push_str(text::TAB);
+                } else if bidi {
+                    rows[y].push(text::REPLACEMENT);
                 } else if cw > 0 {
                     rows[y].push_str(g);
                 }
@@ -799,6 +826,17 @@ impl<'a> Viewport<'a> {
             decorate(f, rect, line, rows, overlay, cursor);
         }
     }
+
+    /// Shows a changed line ending in the cell after the text, if it is free.
+    fn end_mark(&self, f: &mut Frame, rect: Rect, rows: &[ScreenRow], mark: char) {
+        let last = rows.last().unwrap();
+        let x = rect.x as usize + self.gutter as usize + last.end.cells - last.start.cells;
+        if last.end.byte == self.doc.line(last.line).len() && x < rect.right() as usize {
+            f.buffer_mut()[(x as u16, rect.bottom() - 1)]
+                .set_char(mark)
+                .set_fg(palette().warning);
+        }
+    }
 }
 
 fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) -> Vec<ScreenRow> {
@@ -900,6 +938,9 @@ fn pane(f: &mut Frame, a: &App, area: Rect, focus: Focus, title: &str) -> Vec<Sc
             active,
             row_paint(a, focus, n, patch, selected, under_cursor),
         );
+        if let Some(mark) = patch.and_then(|p| review.ending_mark(p)) {
+            viewport.end_mark(f, rect, rows, mark);
+        }
     }
     if !a.comments.items.is_empty()
         && let Some(file) = a.current_file()
@@ -2684,6 +2725,24 @@ mod tests {
     }
 
     #[test]
+    fn hidden_characters_are_marked() {
+        let warning = hidden_style().bg;
+        // A direction control takes a cell of its own, never the terminal's.
+        let cells = render("a\u{202e}b", None);
+        assert_eq!(cells[1], (text::REPLACEMENT.to_string(), warning));
+        assert_eq!(cells[2].0, "b");
+        // A zero-width char marks the glyph before it, else the one after.
+        for (line, x) in [("a\u{200b}b", 0), ("a\u{200d}b", 0), ("\u{200b}b", 0)] {
+            let cells = render(line, None);
+            assert_eq!(cells[x].1, warning, "{line:?}");
+            assert_ne!(cells[x + 1].1, warning, "{line:?}");
+        }
+        for line in ["\u{feff}a", "e\u{301}x", "👨\u{200d}👩\u{200d}👧"] {
+            assert_ne!(render(line, None)[0].1, warning, "{line:?}");
+        }
+    }
+
+    #[test]
     fn caret_without_a_base_cell_survives_the_following_glyph() {
         for (line, cursor, x) in [("\u{feff}a", 0, 0), ("\t\u{200b}a", 1, 4)] {
             let cells = render(line, Some(cursor));
@@ -3540,6 +3599,7 @@ mod tests {
             code: "\tcode\nmore".into(),
             numbers: vec![Some(0), Some(1)],
             text: "wrapped words ".repeat(30),
+            outdated: false,
         });
         app.modal = Some(Modal::Comments(crate::app::comments::Panel::List(0)));
         // Sweeping up from one cell covers the narrowest size the app draws at.
